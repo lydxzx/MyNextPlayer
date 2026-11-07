@@ -1,0 +1,120 @@
+// 【P4.4】控制命令总线实现：纯字符串解析，无任何运行时依赖（可独立单测）
+#include "command_bus.h"
+
+#include <cctype>
+#include <cstdlib>
+
+namespace jishi {
+namespace control {
+
+namespace {
+
+std::string trim(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace((unsigned char)s[b])) b++;
+    while (e > b && std::isspace((unsigned char)s[e - 1])) e--;
+    return s.substr(b, e - b);
+}
+
+// 取首个 token，余串去前导空白
+std::string takeToken(const std::string& s, std::string* rest) {
+    size_t b = s.find_first_not_of(" \t");
+    if (b == std::string::npos) {
+        if (rest) rest->clear();
+        return "";
+    }
+    size_t e = s.find_first_of(" \t", b);
+    std::string tok = (e == std::string::npos) ? s.substr(b) : s.substr(b, e - b);
+    if (rest) {
+        if (e == std::string::npos) rest->clear();
+        else {
+            size_t r = s.find_first_not_of(" \t", e);
+            *rest = (r == std::string::npos) ? std::string() : s.substr(r);
+        }
+    }
+    return tok;
+}
+
+bool parseDouble(const std::string& s, double* out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || *end != '\0') return false;
+    *out = v;
+    return true;
+}
+
+}  // namespace
+
+ParsedCommand CommandBus::parse(const std::string& line) {
+    ParsedCommand pc;
+    std::string s = trim(line);
+    if (s.empty()) return pc;
+
+    std::string rest;
+    std::string cmd = takeToken(s, &rest);
+
+    struct Entry { const char* name; ParsedCommand::Type type; bool needs_arg; };
+    static const Entry kTable[] = {
+        {"play",        ParsedCommand::Type::PLAY,        false},
+        {"pause",       ParsedCommand::Type::PAUSE,       false},
+        {"toggle",      ParsedCommand::Type::TOGGLE,      false},
+        {"quit",        ParsedCommand::Type::QUIT,        false},
+        {"seek",        ParsedCommand::Type::SEEK,        true },
+        {"seek_by",     ParsedCommand::Type::SEEK_BY,     true },
+        {"volume",      ParsedCommand::Type::VOLUME,      true },
+        {"speed",       ParsedCommand::Type::SPEED,       true },
+        {"screenshot",  ParsedCommand::Type::SCREENSHOT,  false},
+        {"fullscreen",  ParsedCommand::Type::FULLSCREEN,  false},
+        {"view_mode",   ParsedCommand::Type::VIEW_MODE,   false},
+        {"sub_toggle",  ParsedCommand::Type::SUB_TOGGLE,  false},
+        {"sub_track",   ParsedCommand::Type::SUB_TRACK,   false},
+        {"audio_track", ParsedCommand::Type::AUDIO_TRACK, false},
+        {"frame_step",  ParsedCommand::Type::FRAME_STEP,  false},
+        {"ab_loop",     ParsedCommand::Type::AB_LOOP,     false},
+        {"next",        ParsedCommand::Type::NEXT,        false},
+        {"prev",        ParsedCommand::Type::PREV,        false},
+        {"osd",         ParsedCommand::Type::OSD,         true },
+        // 【蓝牙/多端点实开暴露的缺口】键位表里有 audio_device/audio_device_next
+        // （A 键能用），文本命令表里却没有 ⇒ IPC/Qt/插件能列出设备、能查当前设备，
+        // 却换不了设备。补齐：具名选择 + 循环切换。
+        {"audio_device",       ParsedCommand::Type::AUDIO_DEVICE,      true },
+        {"audio_device_next",  ParsedCommand::Type::AUDIO_DEVICE_NEXT, false},
+        // 拖放的文本命令对等物：IPC/插件也能往播放列表里加歌（T6-① 把拖放接进
+        // 播放列表时，两条路径必须共用同一个 sink，否则只有 GUI 能用）。
+        {"loadfile",           ParsedCommand::Type::LOADFILE,          true },
+    };
+
+    for (const Entry& e : kTable) {
+        if (cmd != e.name) continue;
+        pc.type = e.type;
+        if (e.needs_arg) {
+            if (e.type == ParsedCommand::Type::OSD ||
+                e.type == ParsedCommand::Type::AUDIO_DEVICE ||
+                e.type == ParsedCommand::Type::LOADFILE) {
+                // 这几条的参数是**原文**（文本/设备名/文件路径可能含空格与 `{}:` 等符号），
+                // 不能走数字解析；空参数一律拒。设备名与路径要精确匹配 ⇒ 去尾空白。
+                if (rest.empty()) return pc;
+                pc.str = (e.type == ParsedCommand::Type::OSD) ? rest : trim(rest);
+            } else {
+                if (!parseDouble(trim(rest), &pc.arg)) return pc;  // 缺参数/非法数字
+            }
+        }
+        // 【任务C】范围校验：外部控制接口（C ABI/IPC/Python）须在解析层即拒，
+        // 不能依赖执行层钳位——否则客户端无法感知"值被改"。
+        // 执行层仍保留钳位作为防御（键位路径不受影响）。
+        if (e.type == ParsedCommand::Type::VOLUME) {
+            if (pc.arg < 0.0 || pc.arg > 150.0) return pc;   // 0..150（>100 为 boost）
+        } else if (e.type == ParsedCommand::Type::SPEED) {
+            if (pc.arg < 0.25 || pc.arg > 4.0) return pc;    // 0.25..4
+        } else if (e.type == ParsedCommand::Type::SEEK) {
+            if (pc.arg < 0.0) return pc;                     // 绝对秒不可为负
+        }
+        pc.ok = true;
+        return pc;
+    }
+    return pc;  // 未知命令：type=NONE, ok=false
+}
+
+}  // namespace control
+}  // namespace jishi

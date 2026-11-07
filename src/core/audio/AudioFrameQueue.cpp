@@ -1,0 +1,246 @@
+#include "audio/AudioFrameQueue.h"
+
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+// ─────────────────────────────────────────────────────
+// SPSC 定长环形缓冲（蓝图 Phase 1.2：音频零拷贝）
+//
+// 内存序协议（经典 SPSC）：
+// - 生产者写数据 → release 存 write_pos；消费者 acquire 读 write_pos 后读数据
+// - 消费者读数据 → release 存 read_pos；生产者 acquire 读 read_pos 后覆写
+// 保证消费者永远看到完整写入、生产者永远不覆写未读数据。
+// ─────────────────────────────────────────────────────
+
+AudioFrameQueue::AudioFrameQueue(size_t capacity_bytes) {
+    // 向上取整到 2 的幂（最小 4KB），索引用掩码回绕
+    size_t cap = 4096;
+    while (cap < capacity_bytes) {
+        cap <<= 1;
+    }
+    capacity_ = cap;
+    mask_ = cap - 1;
+    buffer_ = new uint8_t[cap];
+}
+
+AudioFrameQueue::~AudioFrameQueue() {
+    delete[] buffer_;
+}
+
+bool AudioFrameQueue::push(const uint8_t* data, int size, double pts) {
+    if (!data || size <= 0) {
+        return false;
+    }
+    if (static_cast<size_t>(size) >= capacity_) {
+        return false;  // 单块超过容量，无法容纳（PCM 帧不会发生）
+    }
+
+    uint64_t w = write_pos_.load(std::memory_order_relaxed);  // 仅本线程写
+    // 【F1】按逻辑水位算已占用：clear/dropBefore 丢掉的前缀不该再占容量。
+    // 消费端停机（暂停）时 read_pos 不推进，若这里用 w-r 会把"已清空"的
+    // 队列误判为满，pushBlocking 永久等待 ⇒ 暂停→播放后音频永不启动。
+    uint64_t used = usedBytes();
+
+    if (used + static_cast<uint64_t>(size) > capacity_) {
+        // 满：丢弃新数据。仅当音频解码超前播放 >5s 时出现（病态），
+        // 不阻塞解码线程、不引入锁。
+        // 【音频时钟诊断】累计丢弃量：音画失步定界的关键证据——
+        // 若丢弃发生，设备消费的是"有洞"的音频流，媒体时间与设备
+        // 已播样本数将出现恒定偏差。
+        dropped_bytes_ += static_cast<uint64_t>(size);
+        return false;
+    }
+
+    // 写入（环形可能分两段）
+    size_t off = static_cast<size_t>(w & mask_);
+    size_t first = capacity_ - off;
+    size_t n = static_cast<size_t>(size);
+    if (n <= first) {
+        std::memcpy(buffer_ + off, data, n);
+    } else {
+        std::memcpy(buffer_ + off, data, first);
+        std::memcpy(buffer_, data + first, n - first);
+    }
+
+    write_pos_.store(w + n, std::memory_order_release);
+
+    // 【修改328】记录分块 PTS（仅 dropBefore 使用；热路径 pop 不读它）
+    {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        pruneLocked();
+        meta_.push_back({w, static_cast<uint64_t>(n), pts});
+    }
+    return true;
+}
+
+bool AudioFrameQueue::pushBlocking(const uint8_t* data, int bytes,
+                                   const std::function<bool()>& abort,
+                                   double pts) {
+    if (!data || bytes <= 0) {
+        return false;
+    }
+    if (static_cast<size_t>(bytes) >= capacity_) {
+        return false;
+    }
+    // 【音画失步根因 2026-10-28】队列满时绝不能丢：丢掉的是**内容中段**，
+    // 而设备时钟只累计已交付字节 ⇒ 恢复后声音永久超前于画面（5.1 声道
+    // 1MiB 仅 1.8s，seek 门控/设备停顿很容易超过）。这里改为背压等待。
+    // 等待期间发生 clear() ⇒ 本块属于旧位置，直接放弃（与 flush 语义一致）。
+    const uint64_t gen0 = clear_gen_.load(std::memory_order_acquire);
+    const uint64_t mark0 = clear_mark_.load(std::memory_order_acquire);
+    // 【F1】判满用逻辑水位（usedBytes），与 push() 同一口径。消费端停机时
+    // 惰性 clear 后容量立即释放，不再"看起来满"而永久背压。
+    while (usedBytes() + static_cast<size_t>(bytes) > capacity_) {
+        if (abort && abort()) {
+            return false;
+        }
+        if (clear_gen_.load(std::memory_order_acquire) != gen0) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    // 【F1】等满条件解除后仍需复核"clear 是否发生在本次等待期间"：
+    // 世代或用水位任一前移都说明本块属旧位置，必须放弃（否则旧位置 PCM
+    // 会被当成新数据播出）。用水位复核还能覆盖 clear 已发布 clear_mark、
+    // 但世代计数尚未递增的极窄窗口。
+    if (clear_gen_.load(std::memory_order_acquire) != gen0 ||
+        clear_mark_.load(std::memory_order_acquire) > mark0) {
+        return false;
+    }
+    return push(data, bytes, pts);
+}
+
+int AudioFrameQueue::pop(uint8_t* buffer, int buffer_size) {
+    if (!buffer || buffer_size <= 0) {
+        return 0;
+    }
+
+    // 【修复·seek 旧音残留】先处理"上一次 pop 之后发生的 clear"：把 read_pos
+    // 抬到 clear 时刻的写指针快照，丢掉 clear 之前写入的全部旧 PCM。
+    // 只在消费线程执行（read_pos 仅本线程写），不引入任何 CAS 竞态。
+    uint64_t gen0 = clear_gen_.load(std::memory_order_acquire);
+    if (gen0 != read_gen_) {
+        read_gen_ = gen0;
+        uint64_t mark = clear_mark_.load(std::memory_order_acquire);
+        if (mark > read_pos_.load(std::memory_order_relaxed)) {
+            read_pos_.store(mark, std::memory_order_release);
+        }
+    }
+
+    uint64_t r = read_pos_.load(std::memory_order_relaxed);  // 仅本线程写
+    uint64_t w = write_pos_.load(std::memory_order_acquire); // 看生产者进度
+    uint64_t avail = (w >= r) ? (w - r) : 0;
+    if (avail == 0) {
+        // 暂无数据（修改2 铁律：回调不等待）。若期间发生 clear，
+        // 同步丢弃语义：read_pos 推进到 write_pos（本线程独占写，无竞态）
+        if (clear_gen_.load(std::memory_order_acquire) != gen0) {
+            read_pos_.store(write_pos_.load(std::memory_order_acquire),
+                            std::memory_order_release);
+        }
+        return 0;
+    }
+
+    size_t n = (static_cast<size_t>(buffer_size) < avail)
+                   ? static_cast<size_t>(buffer_size)
+                   : static_cast<size_t>(avail);
+
+    size_t off = static_cast<size_t>(r & mask_);
+    size_t first = capacity_ - off;
+    if (n <= first) {
+        std::memcpy(buffer, buffer_ + off, n);
+    } else {
+        std::memcpy(buffer, buffer_ + off, first);
+        std::memcpy(buffer + first, buffer_, n - first);
+    }
+
+    // 【clear 竞态防护】拷贝期间发生 clear：本次数据在 clear 语义下已作废，
+    // 返回 0（调用方填静音）并把 read_pos 推进到 write_pos——绝不返回
+    // 已被 clear 丢弃的旧数据（回归：read_pos 回退导致重读已清数据）。
+    // read_pos 仅由消费线程写（本函数），单调前进，无 CAS 必要。
+    if (clear_gen_.load(std::memory_order_acquire) != gen0) {
+        read_pos_.store(write_pos_.load(std::memory_order_acquire),
+                        std::memory_order_release);
+        return 0;
+    }
+
+    read_pos_.store(r + n, std::memory_order_release);
+    return static_cast<int>(n);
+}
+
+void AudioFrameQueue::clear() {
+    // 丢弃语义由消费者惰性执行：先记下 clear 时刻的写指针（clear 之前写入的
+    // 全是旧位置 PCM），再递增世代。pop() 下次进入时若发现世代变化，就把
+    // read_pos 抬到该快照——**两次 pop 之间发生的 clear 也能生效**。
+    // read_pos 全程仅由消费线程写 → 单调前进，不会重读已清数据。
+    clear_mark_.store(write_pos_.load(std::memory_order_acquire),
+                      std::memory_order_release);
+    clear_gen_.fetch_add(1, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(meta_mu_);
+    meta_.clear();
+}
+
+uint64_t AudioFrameQueue::consumedHorizonLocked() const {
+    const uint64_t r = read_pos_.load(std::memory_order_acquire);
+    const uint64_t m = clear_mark_.load(std::memory_order_acquire);
+    return m > r ? m : r;
+}
+
+// 【F1·2026-11-06】生产者侧占用字节（无锁快照）。与 consumedHorizonLocked
+// 同一水位定义，但不持 meta_mu_：push/pushBlocking 的热路径不引入锁。
+// 该值只用于判满；写入位置仍是 write_pos_，被丢弃的前缀空间可直接复用，
+// 消费线程在下次 pop 看到世代变化时会把 read_pos 抬到 clear_mark_，
+// 读到的刚好是 clear 之后新写入的数据。
+uint64_t AudioFrameQueue::usedBytes() const {
+    const uint64_t w = write_pos_.load(std::memory_order_acquire);
+    const uint64_t r = read_pos_.load(std::memory_order_acquire);
+    const uint64_t m = clear_mark_.load(std::memory_order_acquire);
+    const uint64_t horizon = m > r ? m : r;
+    return (w >= horizon) ? (w - horizon) : 0;
+}
+
+void AudioFrameQueue::pruneLocked() {
+    const uint64_t horizon = consumedHorizonLocked();
+    while (!meta_.empty() &&
+           meta_.front().start + meta_.front().bytes <= horizon) {
+        meta_.pop_front();
+    }
+}
+
+bool AudioFrameQueue::dropBefore(double target_pts, double* first_kept_pts) {
+    std::lock_guard<std::mutex> lk(meta_mu_);
+    pruneLocked();
+    const uint64_t horizon = consumedHorizonLocked();
+    for (const ChunkMeta& c : meta_) {
+        if (c.start + c.bytes <= horizon) {
+            continue;  // 已被消费/丢弃
+        }
+        if (c.pts < target_pts) {
+            continue;  // 落点之前（含未知 PTS）：随前缀一起丢
+        }
+        // 首个保留块：把丢弃水位抬到它的起点，后缀原样留给消费线程。
+        const uint64_t mark = (c.start > horizon) ? c.start : horizon;
+        if (mark > horizon) {
+            // clear() 走另一线程（seek）时可能已把水位推得更高：只许抬高，
+            // 绝不回退（回退会把已清掉的旧 PCM 重新暴露给消费者）。
+            uint64_t cur = clear_mark_.load(std::memory_order_acquire);
+            while (mark > cur &&
+                   !clear_mark_.compare_exchange_weak(cur, mark,
+                                                      std::memory_order_release,
+                                                      std::memory_order_acquire)) {
+            }
+            clear_gen_.fetch_add(1, std::memory_order_release);
+        }
+        if (first_kept_pts) {
+            *first_kept_pts = c.pts;
+        }
+        return true;
+    }
+    return false;
+}
+
+size_t AudioFrameQueue::size() const {
+    uint64_t w = write_pos_.load(std::memory_order_acquire);
+    uint64_t r = read_pos_.load(std::memory_order_acquire);
+    return (w >= r) ? static_cast<size_t>(w - r) : 0;
+}

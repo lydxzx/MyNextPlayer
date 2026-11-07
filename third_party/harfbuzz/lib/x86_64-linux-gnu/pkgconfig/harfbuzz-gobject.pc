@@ -1,0 +1,10 @@
+prefix=/home/admin/Documents/jishi_player/MyNextPlayer/third_party/harfbuzz
+includedir=${prefix}/include
+libdir=${prefix}/lib/x86_64-linux-gnu
+
+Name: harfbuzz-gobject
+Description: HarfBuzz text shaping library GObject integration
+Version: 10.2.0
+Requires: harfbuzz =  10.2.0, gobject-2.0 >=  2.30.0, glib-2.0
+Libs: -L${libdir} -lharfbuzz-gobject
+Cflags: -I${includedir}/harfbuzz

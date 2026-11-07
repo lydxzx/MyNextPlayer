@@ -1,0 +1,751 @@
+cmake_minimum_required(VERSION 3.15)
+project(MyNextPlayer VERSION 1.0 LANGUAGES C CXX)
+
+# 【修改333】默认只构建可用程序（exe/dll/so + SDK）；测试目标需要显式打开。
+option(MNP_BUILD_TESTS "构建单元/设备测试程序（发布构建建议 OFF）" OFF)
+
+# 强制使用 C++17
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# FFmpeg 路径配置：优先使用项目内 THIRD_PARTY，否则自动下载或使用系统 FFmpeg
+set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg")
+
+if(WIN32)
+    # ===================================================================
+    # 【Windows 构建适配（方案A：MSVC + vcpkg）】
+    # FFmpeg 用 BtbN 预编译包（win64-gpl-shared，含 include/ + lib/*.lib）。
+    # 未从 vcpkg 从源码编译的原因：该包需要 msys2 工具链 + 从源码编译，
+    # 本机网络不稳定会反复失败；预编译包一次到位且与 vcpkg 版本对齐（9.0）。
+    # 获取方式：scripts/setup_windows_deps.sh
+    # 注意：shared 构建 → 运行时需把 bin/*.dll 放到 exe 同目录（见该脚本）。
+    # ===================================================================
+    set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-win/ffmpeg-n9.0-latest-win64-gpl-shared-9.0")
+endif()
+
+if(EXISTS "${FFMPEG_ROOT}/include" AND EXISTS "${FFMPEG_ROOT}/lib")
+    # 使用项目内的 FFmpeg
+    message(STATUS "Using bundled FFmpeg from: ${FFMPEG_ROOT}")
+    
+    # 设置 include 路径
+    set(FFMPEG_INCLUDE_DIRS "${FFMPEG_ROOT}/include")
+    
+    # 设置库路径
+    set(FFMPEG_LIBRARY_DIRS "${FFMPEG_ROOT}/lib")
+    
+    # 查找 FFmpeg 库
+    find_library(AVCODEC_LIB avcodec PATHS ${FFMPEG_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    find_library(AVFORMAT_LIB avformat PATHS ${FFMPEG_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    find_library(AVUTIL_LIB avutil PATHS ${FFMPEG_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    find_library(SWSCALE_LIB swscale PATHS ${FFMPEG_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    find_library(SWRESAMPLE_LIB swresample PATHS ${FFMPEG_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    
+    set(FFMPEG_LIBRARIES ${AVCODEC_LIB} ${AVFORMAT_LIB} ${AVUTIL_LIB} ${SWSCALE_LIB} ${SWRESAMPLE_LIB})
+    
+    if(NOT AVCODEC_LIB OR NOT AVFORMAT_LIB OR NOT AVUTIL_LIB)
+        message(FATAL_ERROR "FFmpeg libraries not found in ${FFMPEG_LIBRARY_DIRS}. Please ensure libavcodec, libavformat, and libavutil are present.")
+    endif()
+else()
+    # 尝试使用系统 FFmpeg
+    message(STATUS "Bundled FFmpeg not found, checking system FFmpeg...")
+    
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(FFMPEG QUIET libavcodec libavformat libavutil libswscale libswresample)
+    endif()
+    
+    if(FFMPEG_FOUND)
+        message(STATUS "Using system FFmpeg")
+        set(FFMPEG_INCLUDE_DIRS ${FFMPEG_INCLUDE_DIRS})
+        set(FFMPEG_LIBRARIES ${FFMPEG_LIBRARIES})
+    else()
+        message(WARNING "FFmpeg not found. Please either:")
+        message(WARNING "  1. Copy FFmpeg to third_party/ffmpeg/include and lib")
+        message(WARNING "  2. Install system FFmpeg: sudo apt-get install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev")
+        message(FATAL_ERROR "FFmpeg dependency not satisfied")
+    endif()
+endif()
+
+# 查找其他系统依赖
+find_package(SDL2 REQUIRED)
+find_package(OpenGL REQUIRED)
+
+# ===================================================================
+# 【修改332】libmnp 单文件 SDK：静态链接 FFmpeg（仿 mpv 的静态构建）
+#   - OFF（默认）：与产品一致，链接 third_party/ffmpeg-win 的共享库
+#   - ON：libmnp-1.dll 静态链接 vcpkg x64-windows-static-md 的 FFmpeg，
+#         imports 只剩系统 DLL，第三方只需拷一个文件
+#   vcpkg 依赖安装：
+#     vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl]:x64-windows-static-md"
+# ===================================================================
+option(MNP_STATIC_LIB "libmnp 静态链接 FFmpeg（单文件 SDK 库）" OFF)
+if(MNP_STATIC_LIB)
+    if(WIN32)
+        set(MNP_STATIC_FFMPEG_ROOT "C:/vcpkg/installed/x64-windows-static-md"
+            CACHE PATH "vcpkg x64-windows-static-md 前缀（静态 FFmpeg）")
+        set(MNP_STATIC_FFMPEG_INCLUDE_DIRS "${MNP_STATIC_FFMPEG_ROOT}/include")
+        foreach(_av avcodec avformat avutil swscale swresample)
+            find_library(MNP_STATIC_${_av}_LIB ${_av}
+                PATHS "${MNP_STATIC_FFMPEG_ROOT}/lib" NO_DEFAULT_PATH)
+        endforeach()
+        set(MNP_STATIC_FFMPEG_LIBS
+            ${MNP_STATIC_avcodec_LIB} ${MNP_STATIC_avformat_LIB}
+            ${MNP_STATIC_avutil_LIB} ${MNP_STATIC_swscale_LIB}
+            ${MNP_STATIC_swresample_LIB})
+        # 该 FFmpeg 用 --enable-openssl 构建：https/HLS 需要静态 OpenSSL
+        find_library(MNP_STATIC_ssl_LIB ssl
+            PATHS "${MNP_STATIC_FFMPEG_ROOT}/lib" NO_DEFAULT_PATH)
+        find_library(MNP_STATIC_crypto_LIB crypto
+            PATHS "${MNP_STATIC_FFMPEG_ROOT}/lib" NO_DEFAULT_PATH)
+        if(MNP_STATIC_ssl_LIB AND MNP_STATIC_crypto_LIB)
+            list(APPEND MNP_STATIC_FFMPEG_LIBS
+                ${MNP_STATIC_ssl_LIB} ${MNP_STATIC_crypto_LIB})
+        endif()
+        if(NOT MNP_STATIC_avcodec_LIB OR NOT MNP_STATIC_avformat_LIB OR
+           NOT MNP_STATIC_avutil_LIB)
+            message(FATAL_ERROR
+                "MNP_STATIC_LIB=ON 但找不到静态 FFmpeg（${MNP_STATIC_FFMPEG_ROOT}/lib）。"
+                "先执行 vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl]:x64-windows-static-md\"")
+        endif()
+        # FFmpeg 静态库的系统依赖（vcpkg Usage 所列 + Windows 网络/加密）
+        set(MNP_STATIC_FFMPEG_SYS_LIBS
+            bcrypt ws2_32 secur32 mfuuid strmiids ole32 user32 gdi32 shell32
+            advapi32 crypt32)
+        # 【关键】整棵构建树统一切到静态 FFmpeg：否则 player_core 会把共享
+        # import lib 一起传给 libmnp，链接器混合解析后 DLL 仍依赖 avcodec-63.dll
+        # （实测 24MB + avcodec-63.dll）。统一切换后 exe/测试也变成自带 FFmpeg。
+        set(FFMPEG_INCLUDE_DIRS "${MNP_STATIC_FFMPEG_INCLUDE_DIRS}")
+        set(FFMPEG_LIBRARIES ${MNP_STATIC_FFMPEG_LIBS} ${MNP_STATIC_FFMPEG_SYS_LIBS})
+        message(STATUS "MNP_STATIC_LIB: FFmpeg switched to static ${MNP_STATIC_FFMPEG_ROOT}")
+    else()
+        message(STATUS "MNP_STATIC_LIB ignored on non-Windows (system FFmpeg is used)")
+    endif()
+endif()
+
+# ===================================================================
+# 【Windows 构建适配（MSVC + vcpkg）】平台相关系统库
+#   - pthread / dl：MSVC 无独立库——线程用 std::thread，
+#     动态加载用 LoadLibrary/GetProcAddress（见 cuda_gfx / vk_video_probe）
+#   - m（math）：MSVC 数学函数在 CRT 内，无需单独链接
+#   - vulkan：本项目**运行时** dlopen/LoadLibrary 加载，编译期不链接，
+#     只需 vulkan/vulkan.h 头文件（由 vcpkg vulkan-headers 提供）
+# Linux 侧行为保持不变（pthread / dl / m / vulkan），不影响 CI。
+# ===================================================================
+if(WIN32)
+    # 【编译适配】NOMINMAX / WIN32_LEAN_AND_MEAN 必须在任何源文件 include
+    # <windows.h> 之前生效：windows.h 的 min/max 宏会污染 <chrono>、
+    # <algorithm> 等标准库头（表现为 __msvc_chrono.hpp 报
+    # "error C2226: 语法错误: 意外的 _Clock::rep 类型"）。
+    # /utf-8：源文件为 UTF-8，避免 MSVC 按本机代码页(936) 解析导致
+    #         中文注释/字符串变乱码（warning C4819）。
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+    add_compile_options(/utf-8)
+    # 跨平台时间 API 兼容层（MSVC 无 clock_gettime/localtime_r）。
+    # 用 /FI 强制包含，避免逐个源文件改 include。
+    add_compile_options(/FI"${CMAKE_SOURCE_DIR}/include/common/mnp_time.h")
+    # wglext.h：WGL 3.x 扩展声明（Windows SDK 只带 gl.h，不带 wglext.h），
+    # 来自 Khronos OpenGL-Registry。代码里写的是 #include <GL/wglext.h>，
+    # 故 include 根要指向 third_party/（其下有 GL/wglext.h）。
+    include_directories("${CMAKE_SOURCE_DIR}/third_party")
+
+    # 【蓝图 Q 项·第 2 批】WASAPI 音频后端需要 COM（CoInitializeEx /
+    # CoCreateInstance / CoTaskMemFree）
+    set(MNP_PLATFORM_LIBS ole32 dbghelp)   # 【修改264】MiniDumpWriteDump
+    # vk_renderer.c 是**直接调用** Vulkan API（非 dlopen），故必须链接
+    # vulkan-1.lib（vcpkg vulkan-loader 提供）。仅 vk_video_probe 走 dlopen。
+    set(MNP_VULKAN_LIB   vulkan-1)
+    # vcpkg 静态库的传递依赖（库名对应 installed/<triplet>/lib/*.lib）：
+    #   libexpatMD — fontconfig 的 XML 解析
+    #   zs         — zlib（freetype 的 gzip 支持）
+    #   bz2        — bzip2（freetype 的 bzip2 支持）
+    #   libpng16   — libpng（freetype 的 PNG embedded bitmap）
+    #   brotlidec + brotlicommon — brotli（freetype 的 WOFF2 支持）
+    set(MNP_EXTRA_SYS_LIBS
+        libexpatMD
+        zs
+        bz2
+        libpng16
+        brotlidec
+        brotlicommon)
+else()
+    set(MNP_PLATFORM_LIBS pthread dl m)
+    set(MNP_VULKAN_LIB   vulkan)
+    set(MNP_EXTRA_SYS_LIBS expat z bz2 png16 brotlidec)
+endif()
+
+# 静态编译第三方库（libass 及其依赖）
+include(${CMAKE_SOURCE_DIR}/third_party_libs.cmake)
+
+include_directories(include src ${FFMPEG_INCLUDE_DIRS} ${SDL2_INCLUDE_DIRS}
+    ${LIBASS_INCLUDE_DIR}
+    ${FREETYPE_INCLUDE_DIR}
+    ${FRIBIDI_INCLUDE_DIR}
+    ${HARFBUZZ_INCLUDE_DIR}
+    ${FONTCONFIG_INCLUDE_DIR}
+)
+
+# 【Windows 构建适配】vcpkg 的 include/lib 路径。
+# 项目用 ${SDL2_LIBRARIES} 等变量而非 target（SDL2::SDL2），
+# 因此需显式补 vcpkg 的安装前缀，否则 SDL2/SDL.h 等头文件找不到。
+# 注意 VCPKG_INSTALLED_DIR 只到 installed/，真正的库在
+# installed/<triplet>/ 下，故再拼一层 triplet。
+if(WIN32 AND VCPKG_INSTALLED_DIR)
+    include_directories("${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
+    link_directories("${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib")
+    message(STATUS "vcpkg prefix: ${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
+endif()
+link_directories(${FFMPEG_LIBRARY_DIRS})
+
+# 【蓝图 Q 项·第 3 批】libpulse 检测（Linux 原生音频后端）：
+# 找到 → 全项目定义 MNP_HAVE_PULSE 并链接 libpulse（目录级 link_libraries
+# 自动传播到所有 target，含直接编译 AudioOutput.cpp 的单测目标——
+# 静态库 player_core 内的 pa_simple 符号引用需要显式链接才能解析）；
+# 找不到（极简 CI 镜像）→ 不定义宏，自动回退 SdlAudioBackend，构建不受影响。
+find_library(PULSE_LIB pulse)
+find_library(PULSE_SIMPLE_LIB pulse-simple)
+# 【Q 项·第 3 批踩坑】pa_simple 的实现不在 libpulse.so，而在单独的
+# libpulse-simple.so——只链 -lpulse 会 undefined reference（实测）。
+# 故两者都要；缺任一即视为无 PulseAudio，回退 SdlAudioBackend。
+if(NOT WIN32 AND PULSE_LIB AND PULSE_SIMPLE_LIB)
+    add_definitions(-DMNP_HAVE_PULSE=1)
+    link_libraries(${PULSE_LIB} ${PULSE_SIMPLE_LIB})
+    # 统一出口：所有需要 pulse 的 target 一律用 ${MNP_PULSE_LINK}，
+    # 不要再写裸库名——裸 `pulse pulse-simple` 在 Windows 上会生成
+    # pulse.lib/pulse-simple.lib 并进链接 → LNK1181（本条即为此而改）。
+    set(MNP_PULSE_LINK "${PULSE_LIB};${PULSE_SIMPLE_LIB}")
+    message(STATUS "PulseAudio backend: enabled (${PULSE_LIB};${PULSE_SIMPLE_LIB})")
+else()
+    set(MNP_PULSE_LINK "")
+    message(STATUS "PulseAudio backend: disabled (WIN32=${WIN32} pulse=${PULSE_LIB} pulse-simple=${PULSE_SIMPLE_LIB})")
+endif()
+
+# 核心逻辑库
+add_subdirectory(src/core)
+
+# 主程序入口
+add_executable(jishi_player
+    src/main.cpp
+    src/subtitle/osd_manager.cpp
+    # 【修改334】媒体层直接编进 exe：播放器交付物不再依赖 mnp_media.dll
+    src/media/mnp_media.cpp
+)
+
+# 【修改397·第0步】构建标识（运行时验证跑的是哪份二进制；configure 时取
+# HEAD 哈希，不运行时调 git）：main() 启动打印 head + 编译时刻。
+# Windows 构建机可能没有 git 命令 → 直接解析 .git/HEAD（ref 文件或裸哈希）。
+set(_mnp_build_head "unknown")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD" _mnp_git_head)
+    string(STRIP "${_mnp_git_head}" _mnp_git_head)
+    if(_mnp_git_head MATCHES "^ref:[ \t]*refs/[^ \t]+[ \t]*$")
+        string(REGEX REPLACE "^ref:[ \t]*" "" _mnp_ref_path "${_mnp_git_head}")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/${_mnp_ref_path}")
+            file(READ "${CMAKE_CURRENT_SOURCE_DIR}/.git/${_mnp_ref_path}" _mnp_head_raw)
+            string(STRIP "${_mnp_head_raw}" _mnp_head_raw)
+            string(SUBSTRING "${_mnp_head_raw}" 0 7 _mnp_build_head)
+        endif()
+    elseif(_mnp_git_head MATCHES "^[0-9a-fA-F]{7,40}$")
+        string(SUBSTRING "${_mnp_git_head}" 0 7 _mnp_build_head)
+    endif()
+endif()
+target_compile_definitions(jishi_player PRIVATE
+    MNP_BUILD_HEAD="${_mnp_build_head}")
+# 【修改411】SDK 库也带构建标识：宿主 strings 查 "head=<hash>" 就能确认加载的是哪份
+# libmnp（SDK 交付物跨机分发，光看 player 的启动行不够）。
+target_compile_definitions(libmnp PRIVATE
+    MNP_BUILD_HEAD="${_mnp_build_head}")
+
+# OSD 图标字体（原随 Qt 前端放 qt_remote/fonts/，Qt 前端移除后迁至 assets/fonts/）：
+# 原生 OSD 通过 ass_add_font 注入
+add_custom_command(TARGET jishi_player POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+            "$<TARGET_FILE_DIR:jishi_player>/fonts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/DejaVuSerif.ttf"
+            "$<TARGET_FILE_DIR:jishi_player>/fonts/DejaVuSerif.ttf"
+    COMMENT "copy DejaVu Serif next to jishi_player (native OSD icons)")
+
+# 【媒体层 #148】独立进程：127.0.0.1 行协议，任意语言前端（脚本/C#/Qt）
+# 无需加载共享库即可管理列表；列表持久化由 --state 文件承担。
+add_executable(mnp_media_service src/media/media_service.cpp)
+target_link_libraries(mnp_media_service mnp_media)
+if(WIN32)
+    target_link_libraries(mnp_media_service ws2_32)
+endif()
+if(TARGET mnp_media)
+    add_custom_command(TARGET mnp_media_service POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:mnp_media>" "$<TARGET_FILE_DIR:mnp_media_service>"
+        COMMENT "copy mnp_media runtime next to mnp_media_service")
+endif()
+target_link_libraries(jishi_player
+    player_core
+    # 【蓝图 Q 项·第 3 批】libpulse 必须紧跟 player_core（链接器从左到右
+    # 解析符号，player_core.a 内 PulseAudioBackend.o 的 pa_simple 引用要靠
+    # 其后的 -lpulse 解析；放列表末尾会被 CMake 重排到 player_core 之前
+    # 而失效——实测 undefined reference）。未找到时 MNP_PULSE_LINK 为空串，
+    # 不会污染链接（见上方 find_library 处的 LNK1181 说明）
+    ${MNP_PULSE_LINK}
+    ${SDL2_LIBRARIES}
+    ${OPENGL_LIBRARIES}
+    ${FFMPEG_LIBRARIES}
+    # Vulkan（见上方 MNP_VULKAN_LIB 说明）
+    ${MNP_VULKAN_LIB}
+    # 必须静态链接的核心库
+    ${LIBASS_LIBRARY}
+    ${FONTCONFIG_LIBRARY}
+    ${HARFBUZZ_LIBRARY}
+    ${FRIBIDI_LIBRARY}
+    ${FREETYPE_LIBRARY}
+    # 系统动态库（允许）
+    ${MNP_EXTRA_SYS_LIBS}
+    ${MNP_PLATFORM_LIBS}
+)
+
+# 【修改264】停摆 minidump 里只有 RVA：Release 也产 PDB（函数名/行号），
+# 否则 bench/minidump_stack.py 拿到的现场不可读。/Zi 只加在产品目标与
+# player_core 上（看门狗与渲染循环都在 player_core），测试目标不带。
+# 【修改351】/DEBUG 会把链接器默认从 /OPT:REF,ICF 翻成 NOREF,NOICF，
+# 静态 FFmpeg 的未引用 COMDAT 全被保留（36.4MB -> 29.5MB 实测）。显式写回，
+# PDB 与 minidump 符号化不受影响（/OPT:REF 只丢不可达函数）。
+if(MSVC)
+    target_compile_options(player_core PRIVATE /Zi)
+    target_compile_options(jishi_player PRIVATE /Zi)
+    target_link_options(jishi_player PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+endif()
+
+# 【W 项·Windows 测试目标纳入构建纪律】测试层专属的 MSVC 补丁，一处定义三处用
+# （mnp_add_test 走它，手写 add_executable 的老目标也得走它——否则同类补丁
+#   会因目标创建方式不同而漏挂，test_osd_font 第一次就栽在这上面）：
+#   /FI 强制包含 include/common/mnp_posix_compat.h
+#     （setenv/unsetenv/access+R_OK/unlink/realpath/PATH_MAX/_USE_MATH_DEFINES），
+#     沿用 mnp_time.h 的既有机制，不在 11 个测试文件里各写一套平台分叉；
+#     只挂测试目标，产品二进制一个都不碰。
+#   SDL_MAIN_HANDLED：vcpkg 的 SDL2 配置把 manual-link/SDL2main.lib 排进链接行，
+#     那个 obj 提供 main 并引用 SDL_main；测试自带 int main()，按此宏关掉 SDL
+#     的 main 改写机制即可两清（jishi_player.exe 走 SDL_main 正规路径，不受影响）
+function(mnp_apply_win_test_compat name)
+    if(WIN32)
+        target_compile_options(${name} PRIVATE
+            /FI"${CMAKE_SOURCE_DIR}/include/common/mnp_posix_compat.h")
+        target_compile_definitions(${name} PRIVATE SDL_MAIN_HANDLED)
+    endif()
+endfunction()
+
+if(MNP_BUILD_TESTS)
+
+# 音频模块独立测试程序
+add_executable(test_audio tests/test_audio.cpp)
+target_link_libraries(test_audio ${SDL2_LIBRARIES} ${FFMPEG_LIBRARIES})
+
+# OSD 字体回归测试（中文渲染有效性：libass + fontconfig 静态链，不依赖
+# player_core。历史上该目标曾在"代码覆盖"事件中从 CMakeLists 丢失，本地
+# 靠 build/ 陈旧二进制侥幸工作、全新 configure（CI）必然缺失——
+# auto_verify / verify_p1.4 / ci_gate 均引用，2026-10-16 补回）
+add_executable(test_osd_font tests/test_osd_font.cpp)
+mnp_apply_win_test_compat(test_osd_font)
+target_link_libraries(test_osd_font
+    ${LIBASS_LIBRARY}
+    ${FONTCONFIG_LIBRARY}
+    ${HARFBUZZ_LIBRARY}
+    ${FRIBIDI_LIBRARY}
+    ${FREETYPE_LIBRARY}
+    ${MNP_EXTRA_SYS_LIBS}
+    ${MNP_PLATFORM_LIBS}
+)
+
+# 【任务B/P4.3】Vulkan Video 能力探测（独立可执行文件，CI/排障用）
+add_executable(test_vkprobe tests/test_vkprobe.cpp src/core/decoder/vk_video_probe.cpp)
+target_include_directories(test_vkprobe PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_vkprobe ${CMAKE_DL_LIBS})
+
+# 【真机诊断】libass OSD 文本渲染最小复现（Windows/MSVC 专用）
+# 用途：用 7 个用法变体矩阵定位"ass_render_frame 返回空 image 链表"的根因，
+#       区分 libass 构建问题与项目用法问题。Linux 下 libass OSD 本就正常，
+#       故仅注册到 Windows 构建，避免给 Linux CI 增加无意义用例。
+if(WIN32)
+    add_executable(test_libass_min tests/test_libass_min.cpp)
+    target_include_directories(test_libass_min PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(test_libass_min
+        ${LIBASS_LIBRARY} ${FREETYPE_LIBRARY} ${FRIBIDI_LIBRARY}
+        ${HARFBUZZ_LIBRARY} ${FONTCONFIG_LIBRARY}
+        ${MNP_EXTRA_SYS_LIBS} ${MNP_PLATFORM_LIBS})
+    enable_testing()
+    add_test(NAME test_libass_min COMMAND test_libass_min)
+endif()
+
+# 字幕功能测试程序（已移除，使用 libass）
+# add_executable(test_subtitle tests/test_subtitle.cpp)
+# target_link_libraries(test_subtitle player_core ${SDL2_LIBRARIES} ${OPENGL_LIBRARIES} ${FFMPEG_LIBRARIES} ${SDL2_TTFLIBRARIES})
+
+# =========================================================================
+# 单元测试统一纳管（2026-10-17 工程地基）
+#
+# 背景：修改56 修过 test_osd_font 目标从 CMakeLists 丢失、CI 全新 configure
+# 必挂的问题——当时其余 15 个测试仍靠 bench/verify_*.sh 现场 g++ 编译，
+# 不受构建系统保护（源文件重命名/目标丢失都不会被 fresh configure 发现）。
+# 此处把 tests/*.cpp 全部纳入 CMake + ctest：
+#   LABELS logic  —— 纯逻辑单测，无窗口/音频设备要求（ctest -L logic）
+#   LABELS device —— 需 SDL 视频/音频子系统与 DISPLAY
+# 全新目录预检（防陈旧 build/ 掩盖）：bash bench/fresh_precheck.sh
+# =========================================================================
+enable_testing()
+
+set(MNP_SUBTITLE_DEPS
+    ${LIBASS_LIBRARY}
+    ${FONTCONFIG_LIBRARY}
+    ${HARFBUZZ_LIBRARY}
+    ${FRIBIDI_LIBRARY}
+    ${FREETYPE_LIBRARY}
+    # 【W 项】原先硬编码 Linux 库名 `expat z bz2 png16 brotlidec` → Windows 下
+    # 链接器报 `LNK1181 无法打开输入文件 expat.lib`（vcpkg 的对应名是
+    # libexpatMD/zs/bz2/libpng16/brotlidec/brotlicommon）。改用已在 WIN32/else
+    # 两支分别定义好的 MNP_EXTRA_SYS_LIBS：Linux 侧取值与原来逐字相同（零变化），
+    # Windows 侧拿到正确库名。
+    ${MNP_EXTRA_SYS_LIBS}
+)
+set(MNP_TEST_DEPS
+    ${FFMPEG_LIBRARIES} ${SDL2_LIBRARIES} ${OPENGL_LIBRARIES}
+    ${MNP_VULKAN_LIB} ${MNP_PLATFORM_LIBS}
+)
+
+# 标准测试片源（seek/播放类单测用）：优先 bench 生成片，回退标准 4K 片源
+set(MNP_TEST_MEDIA "" CACHE FILEPATH "单测用标准片源")
+if(NOT MNP_TEST_MEDIA)
+    foreach(_c "${CMAKE_SOURCE_DIR}/bench/media/bench_1080p_h264.mp4"
+               "/mnt/d/迅雷下载/1.mkv")
+        if(EXISTS "${_c}")
+            set(MNP_TEST_MEDIA "${_c}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+# mnp_add_test(<name> <mode> <sources...> [ARGS <arg>...])
+#   mode=logic  只编译被测模块，不链引擎
+#   mode=engine 链 player_core（demux/解码级，无窗口）
+#   mode=device 链 player_core + osd_manager，需 DISPLAY/音频设备
+# 注：参数直接写进 add_test 的 COMMAND（不用 ARGS 属性——实测 CMake 4.2 下
+#     set_tests_properties(... ARGS ...) 会被 ctest 忽略，导致测试按无参运行）
+function(mnp_add_test name mode)
+    cmake_parse_arguments(MT "" "" "ARGS" ${ARGN})
+    add_executable(${name} ${MT_UNPARSED_ARGUMENTS})
+    target_include_directories(${name} PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+    # 【W 项】测试层 MSVC 补丁（机制说明见 mnp_apply_win_test_compat 定义处）
+    mnp_apply_win_test_compat(${name})
+    if(mode STREQUAL "device")
+        target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/subtitle/osd_manager.cpp)
+        # pulse + pulse-simple：player_core 静态库内的 pa_simple 符号需要显式链接
+        target_link_libraries(${name} player_core ${MNP_TEST_DEPS} ${MNP_SUBTITLE_DEPS} ${MNP_PULSE_LINK})
+        set(_label device)
+        set(_timeout 300)
+    elseif(mode STREQUAL "engine")
+        target_link_libraries(${name} player_core ${MNP_TEST_DEPS} ${MNP_PULSE_LINK})
+        set(_label logic)
+        set(_timeout 180)
+    else()
+        target_link_libraries(${name} ${MNP_TEST_DEPS} ${MNP_PULSE_LINK})
+        set(_label logic)
+        set(_timeout 120)
+    endif()
+    add_test(NAME ${name} COMMAND ${name} ${MT_ARGS})
+    # 工作目录统一为项目根：部分用例内部仍用相对片源路径（bench/media/...）
+    set_tests_properties(${name} PROPERTIES
+        LABELS "${_label}" TIMEOUT ${_timeout}
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endfunction()
+
+# ── 纯逻辑单测（秒级，任何环境可跑） ──
+mnp_add_test(test_hls_abr   logic  tests/test_hls_abr.cpp
+    src/pipeline/hls_abr.cpp)
+mnp_add_test(test_dash_abr  logic  tests/test_dash_abr.cpp
+    src/pipeline/dash_abr.cpp src/pipeline/hls_abr.cpp)
+mnp_add_test(test_plugin_bus logic tests/test_plugin_bus.cpp
+    src/core/plugin/command_bus.cpp src/core/plugin/telemetry.cpp)
+# 【#144】媒体层 C ABI 稳定性：纯 C 编译消费者（头文件/符号/错误码/回调）
+mnp_add_test(test_media_abi logic tests/test_media_abi.c)
+target_link_libraries(test_media_abi mnp_media)
+set_tests_properties(test_media_abi PROPERTIES
+    ENVIRONMENT "MNP_TEST_STATE_DIR=${CMAKE_BINARY_DIR}")
+if(WIN32 AND TARGET mnp_media)
+    add_custom_command(TARGET test_media_abi POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:mnp_media>" "$<TARGET_FILE_DIR:test_media_abi>"
+        COMMENT "copy mnp_media runtime next to test_media_abi")
+endif()
+# 【内核 API v1】类型化门面 → CommandBus 映射、状态提供者/回退、事件、错误码
+mnp_add_test(test_player_api logic tests/test_player_api.cpp
+    src/control/mnp_player.cpp src/control/mnp_control.cpp
+    src/core/plugin/command_bus.cpp)
+# 【媒体层 v1】内核外列表：CRUD/上下曲/循环/排序/随机/持久化/恢复
+mnp_add_test(test_media_list logic tests/test_media_list.cpp
+    src/media/mnp_media.cpp)
+mnp_add_test(test_loudnorm  logic  tests/test_loudnorm.cpp
+    src/core/audio/LoudnessNormalizer.cpp)
+mnp_add_test(test_eq_drc logic tests/test_eq_drc.cpp
+    src/core/audio/Equalizer.cpp src/core/audio/DynamicsCompressor.cpp)
+mnp_add_test(test_net_resilience logic tests/test_net_resilience.cpp
+    src/pipeline/network_resilience.cpp)
+# 【#83】首帧停摆的形状判据：现场门禁验"链走通了"，这一支验"边界画在哪"
+#（停摆与弱网起播在"等了多久"上同读数，只能靠形状区分 ⇒ 每个形状都要有正例与反例）
+mnp_add_test(test_firstframe_shape logic tests/test_firstframe_shape.cpp
+    src/pipeline/firstframe_shape.cpp)
+mnp_add_test(test_frame_scheduler logic tests/test_frame_scheduler.cpp
+    src/pipeline/frame_scheduler.cpp)
+# 【修改353】直播起播对齐决策：δ 的容差/方向/纪元差边界（现场 143~395ms）
+mnp_add_test(test_live_start_align logic tests/test_live_start_align.cpp)
+mnp_add_test(test_hw_fallback logic tests/test_hw_fallback.cpp)  # 【修改71】HW 回退决策
+# 【#91 修改207】顶栏"解码路径"标签的映射：Windows 默认后端是 D3D11（同 API 直采=mode 3），
+# 而这段映射原来只认 mode 2 为零拷贝 ⇒ 屏幕上常年写着 "HW·DtoH"。纯头文件函数，无依赖。
+mnp_add_test(test_path_tag logic tests/test_path_tag.cpp)
+# 【#104 第一步】确定性 2/3 节拍（纯头文件，无依赖）。它先离线回答"照 Bresenham 排布
+# 能不能把 #103 量到的 41.6% 同值游程压到 <2%"，答"能"才允许去动渲染循环。
+mnp_add_test(test_vsync_pacer logic tests/test_vsync_pacer.cpp)
+# 【W-⑨】音频端点匹配规则（纯函数）：本机只有 1 个活动渲染端点，多候选/同名消歧
+# 无法端到端证，故把决策拆成纯函数用合成列表覆盖。无依赖 → 归 logic，CI 也能跑。
+mnp_add_test(test_audio_resolve logic tests/test_audio_resolve.cpp)
+mnp_add_test(test_osd_lifecycle engine tests/test_osd_lifecycle.cpp)
+# engine 模式链 player_core（含 subtitle_renderer）；OSD 门禁另需 libass/
+# freetype/fontconfig（与 device 模式的 MNP_SUBTITLE_DEPS 同集）。
+# 无 SDL 窗口需求 → 归 logic（headless CI 也可跑）。
+target_link_libraries(test_osd_lifecycle ${MNP_SUBTITLE_DEPS})
+mnp_add_test(test_audio_ring logic tests/test_audio_ring.cpp
+    src/core/audio/AudioFrameQueue.cpp)
+# 【修改332】C ABI 布局金值：结构体只能尾部追加，破坏性变更必须升 major
+mnp_add_test(test_abi_layout logic tests/test_abi_layout.cpp)
+# 【修改338】控制条命中测试/动作/显隐（纯逻辑，不依赖窗口）
+mnp_add_test(test_control_bar logic tests/test_control_bar.cpp src/ui/control_bar.cpp)
+mnp_add_test(test_spectrum  logic  tests/test_spectrum.cpp
+    src/core/audio/SpectrumAnalyzer.cpp)
+mnp_add_test(test_audio_wsola logic tests/test_audio_wsola.cpp
+    src/core/audio/AudioOutput.cpp src/core/audio/AudioFrameQueue.cpp
+    # 【Q 项】AudioOutput 经 IAudioSystem 持后端，单测需带上后端实现；
+    # MNP_HAVE_PULSE 全局定义后 AudioOutput 会引用 PulseAudioBackend，须同编
+    src/core/audio/SdlAudioBackend.cpp src/core/audio/PulseAudioBackend.cpp
+    # 【W 项】同理补 WASAPI：WasapiAudioBackend.cpp 整体在 #ifdef _WIN32 内，
+    # Linux 下编成空 TU 无副作用——与上面 PulseAudioBackend 的 #ifndef _WIN32
+    # 是对称写法。此前 Windows 链接报 WasapiAudioBackend 构造函数未解析，
+    # 就是这个源文件没跟着 Q 项重构加进来。
+    src/core/audio/WasapiAudioBackend.cpp
+    src/core/audio/LoudnessNormalizer.cpp src/core/audio/SpectrumAnalyzer.cpp
+    src/core/audio/Equalizer.cpp src/core/audio/DynamicsCompressor.cpp
+    # 【常开自诊断】AudioOutput 的 start/stop/flush 会记 diag 事件，单测须同编
+    src/pipeline/diag_ring.cpp)
+
+# ── 引擎级（demux/解码，无窗口） ──
+if(MNP_TEST_MEDIA)
+    mnp_add_test(test_seek engine tests/test_seek.cpp ARGS "${MNP_TEST_MEDIA}" 5)
+    set_tests_properties(test_seek PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+else()
+    mnp_add_test(test_seek engine tests/test_seek.cpp)
+    set_tests_properties(test_seek PROPERTIES DISABLED TRUE)
+endif()
+
+# ── 设备级（SDL 窗口/音频） ──
+mnp_add_test(test_p3_1 device tests/test_p3_1.cpp ARGS "${MNP_TEST_MEDIA}")
+mnp_add_test(test_p3_2 device tests/test_p3_2.cpp ARGS "${MNP_TEST_MEDIA}")
+mnp_add_test(test_keybind device tests/test_keybind.cpp ARGS "${MNP_TEST_MEDIA}")
+mnp_add_test(test_render_backend plain tests/test_render_backend.cpp)
+mnp_add_test(test_playlist_switch device tests/test_playlist_switch.cpp
+    ARGS "${MNP_TEST_MEDIA}")
+mnp_add_test(test_subtitle_switch device tests/test_subtitle_switch.cpp
+    ARGS "${MNP_TEST_MEDIA}"
+         "${CMAKE_SOURCE_DIR}/bench/media/subtest.srt"
+         "${CMAKE_SOURCE_DIR}/bench/media/subtest.ass")
+mnp_add_test(test_seek_e2e device tests/test_seek_e2e.cpp
+    ARGS "${MNP_TEST_MEDIA}" 3)
+# 【F1/F2 回归·2026-11-06】暂停/播放/双向 seek 循环（MNP_TEST_PAUSE_CYCLE=1）。
+# 判据：音频钟连续 5×100ms 不变 / 视频呈现不前进 / 包队列 overflow 递增 → 判红。
+# 先例：真实硬件日志里 pause → 暂停态 seek → play 后音频再也起不来（死亡链）。
+mnp_add_test(test_pause_seek_cycle device tests/test_seek_e2e.cpp
+    ARGS "${MNP_TEST_MEDIA}" 10)
+mnp_add_test(test_audio_device device tests/test_audio_device.cpp)
+# 【#85】默认后端的进程内 e2e 变体（仅 Windows：d3d11 是 Windows 后端）
+# 上面那批 device 测试把 RENDER_BACKEND 钉在 gl，而产品默认自修改164 起已是 d3d11
+# （main.cpp:377-386 在 CLI 层写 env）→ 默认那条路径在进程内 e2e 里覆盖为 0。
+# 身份走**编译期**（MNP_TEST_BACKEND）而不是运行期 env：exe 名字自带后端，存档日志
+# 不会被"谁设了什么环境变量"污染，Linux 侧也不会误跑。
+if(WIN32 AND MNP_TEST_MEDIA)
+    mnp_add_test(test_p3_1_d3d11 device tests/test_p3_1.cpp ARGS "${MNP_TEST_MEDIA}")
+    mnp_add_test(test_p3_2_d3d11 device tests/test_p3_2.cpp ARGS "${MNP_TEST_MEDIA}")
+    mnp_add_test(test_seek_e2e_d3d11 device tests/test_seek_e2e.cpp
+        ARGS "${MNP_TEST_MEDIA}" 3)
+    mnp_add_test(test_pause_seek_cycle_d3d11 device tests/test_seek_e2e.cpp
+        ARGS "${MNP_TEST_MEDIA}" 10)
+    foreach(_t test_p3_1_d3d11 test_p3_2_d3d11 test_seek_e2e_d3d11
+              test_pause_seek_cycle_d3d11)
+        target_compile_definitions(${_t} PRIVATE MNP_TEST_BACKEND="d3d11")
+    endforeach()
+endif()
+
+# 【修改274】device 测试也产 PDB：停摆/崩溃 dump 的主模块是测试 exe，没有它的 PDB
+# 就只能看 RVA。只给 device 类目标（会起窗口/管线/音频），不给 30+ 个纯单测；
+# 每个 PDB 约 65MB（player_core 调试信息占大头），D: 有充足空间。
+option(MNP_TEST_PDB "Build device test executables with /Zi+/DEBUG (PDB for dumps)" ON)
+if(MSVC AND MNP_TEST_PDB)
+    foreach(_t test_p3_1 test_p3_2 test_keybind test_playlist_switch
+               test_subtitle_switch test_seek_e2e test_pause_seek_cycle
+               test_audio_device test_p3_1_d3d11 test_p3_2_d3d11
+               test_seek_e2e_d3d11 test_pause_seek_cycle_d3d11)
+        if(TARGET ${_t})
+            target_compile_options(${_t} PRIVATE /Zi)
+            target_link_options(${_t} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+        endif()
+    endforeach()
+endif()
+
+
+# 【#86】启动关键路径上那 ~278ms 的设备创建：一次性的驱动载入，还是每次都要付？
+# 只在 Windows 注册（d3d11 是 Windows 后端，Linux 上这条路不存在），不建窗口、不放管线。
+if(WIN32)
+    mnp_add_test(test_d3d11_devprobe logic tests/test_d3d11_devprobe.cpp)
+    target_link_libraries(test_d3d11_devprobe d3d11 dxgi)
+    # 它是**探针**不是断言（两种判定都是有意义的读数），所以退出码不能当判据；
+    # 真正要防的是"调用失败却像跑过了" ⇒ 收尾行 DEVPROBE|done 必须出现。
+    set_tests_properties(test_d3d11_devprobe PROPERTIES
+        PASS_REGULAR_EXPRESSION "DEVPROBE\\|done")
+endif()
+
+# ── 既有目标补 ctest 登记 ──
+if(TARGET test_audio)
+    add_test(NAME test_audio COMMAND test_audio ${MNP_TEST_MEDIA})
+    set_tests_properties(test_audio PROPERTIES LABELS "device" TIMEOUT 120
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+if(TARGET test_osd_font)
+    add_test(NAME test_osd_font COMMAND test_osd_font)
+    set_tests_properties(test_osd_font PROPERTIES LABELS "logic" TIMEOUT 120)
+endif()
+if(TARGET test_vkprobe)
+    add_test(NAME test_vkprobe COMMAND test_vkprobe)
+    # 探测程序在无 VK_KHR_video_* 的环境（如 llvmpipe）按设计返回非 0，
+    # 判据改为"必须打印出判定行 USABLE"，崩溃/无输出才算失败。
+    # 【修改91】原判据 "device=" 随探测改成多设备遍历（输出行为 "#0 <名> ..."）
+    # 失配——判据要跟输出一起搬，否则测试会假红。
+    set_tests_properties(test_vkprobe PROPERTIES
+        LABELS "logic" TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "USABLE"
+        FAIL_REGULAR_EXPRESSION "SELFTEST FAIL")
+endif()
+
+# 【修改422·第5档】vk 设备丢失会话内重建门禁：MNP_FAKE_VK_FAULT=N 注入一次
+# VK_ERROR_DEVICE_LOST，断言"设备重建完成"行出现（不需要真 TDR）。硬件前提=Vulkan
+# ICD（HD 630/UHD 实测可用）；无 Vulkan 的 Windows 机器与 d3d11 devprobe 同属设备级
+# 用例，会红——这是能力门禁不是逻辑门禁。媒体来自 bench/（gitignored），缺失则不登记。
+if(WIN32 AND TARGET jishi_player)
+    set(_mnp_vk_gate_media "${CMAKE_SOURCE_DIR}/bench/media/bench_pq10_4s.mp4")
+    if(NOT EXISTS "${_mnp_vk_gate_media}")
+        set(_mnp_vk_gate_media "${CMAKE_SOURCE_DIR}/bench/media/bench_1080p_10bit.mp4")
+    endif()
+    if(EXISTS "${_mnp_vk_gate_media}")
+        add_test(NAME test_vk_recover COMMAND $<TARGET_FILE:jishi_player>
+                 --backend vk --hwdec none "${_mnp_vk_gate_media}")
+        set_tests_properties(test_vk_recover PROPERTIES
+            LABELS "device" TIMEOUT 180
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            ENVIRONMENT "MNP_WINDOW=native;MNP_LOG_LEVEL=info;MNP_VK_RECOVER=1;MNP_FAKE_VK_FAULT=3"
+            PASS_REGULAR_EXPRESSION "设备重建完成")
+    endif()
+endif()
+
+# device 级测试的公共运行环境（WSLg + 静态 fontconfig；音频用 dummy 驱动免设备）
+set(_mnp_device_env
+    "DISPLAY=:0"
+    "WAYLAND_DISPLAY=wayland-0"
+    "GALLIUM_DRIVER=d3d12"
+    "SDL_AUDIODRIVER=dummy"
+    "FONTCONFIG_FILE=${CMAKE_SOURCE_DIR}/third_party/fontconfig/etc/fonts/fonts.conf"
+)
+foreach(_t test_p3_1 test_p3_2 test_keybind test_playlist_switch
+           test_subtitle_switch test_seek_e2e test_pause_seek_cycle
+           test_audio_device test_audio
+           test_p3_1_d3d11 test_p3_2_d3d11 test_seek_e2e_d3d11
+           test_pause_seek_cycle_d3d11)
+    if(TARGET ${_t})
+        set_tests_properties(${_t} PROPERTIES ENVIRONMENT "${_mnp_device_env}")
+    endif()
+endforeach()
+# test_keybind 依赖自定义键位文件（原由 verify_p3.6b.sh 在 /tmp 生成，
+# 改为仓库内 fixture，保证 fresh 环境可复现）
+if(TARGET test_keybind)
+    set_tests_properties(test_keybind PROPERTIES ENVIRONMENT
+        "${_mnp_device_env};MNP_INPUT_CONF=${CMAKE_SOURCE_DIR}/tests/data/input_test.conf")
+endif()
+# 【修改421·门禁】视频 e2e 用例在 `ctest -j` 全量并行时会互相抢 CPU：test_p3_1 的
+# "3s 内 ≥30 帧 / ≥20 个心跳采样"判据会被压到 <10fps 而假红（实测单跑 41/41，并行
+# 各出现 1 次）。已核对：这些用例之间**没有端口/共享文件/全局状态冲突**（无 socket、
+# 无固定 TEMP 文件名），只是 CPU 争用 —— 用 CTest 资源锁把"重解码视频"这一段串行化，
+# 判据本身不放水。音频设备用例不在锁内（它们不解码视频，且需要设备时序）。
+foreach(_t test_p3_1 test_p3_2 test_keybind test_playlist_switch
+           test_subtitle_switch test_seek_e2e test_pause_seek_cycle
+           test_p3_1_d3d11 test_p3_2_d3d11 test_seek_e2e_d3d11
+           test_pause_seek_cycle_d3d11)
+    if(TARGET ${_t})
+        set_tests_properties(${_t} PROPERTIES RESOURCE_LOCK mnp_video_e2e)
+    endif()
+endforeach()
+
+# 【F1/F2 回归】暂停/播放/seek 循环用例：打开循环模式，并放宽超时
+#（10 轮 × ~5s；TSan 构建按 10x 放大时间预算）
+foreach(_t test_pause_seek_cycle test_pause_seek_cycle_d3d11)
+    if(TARGET ${_t})
+        set_tests_properties(${_t} PROPERTIES
+            ENVIRONMENT "${_mnp_device_env};MNP_TEST_PAUSE_CYCLE=1"
+            TIMEOUT 900)
+    endif()
+endforeach()
+
+# 【乱序长按验收 2026-11-06】乱序/大跨度/长按 seek 压测：耗时（单种子
+# 几十秒到几分钟），默认不注册；显式 -DMNP_STRESS_MEDIA=<长片> 才进入 ctest，
+# 单独作为 stress_random_seek 目标跑。判据与取证口径见脚本头注释。
+set(MNP_STRESS_MEDIA "" CACHE FILEPATH
+    "乱序长按压测用长片源（给出时才注册 stress_random_seek）")
+if(MNP_STRESS_MEDIA)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME stress_random_seek COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/stress_random_seek.py
+        --exe $<TARGET_FILE:jishi_player>
+        --media ${MNP_STRESS_MEDIA}
+        --seed 1001 --seed 2002 --seed 3003
+        --duration 90
+        --logdir ${CMAKE_BINARY_DIR}/stress_ctest)
+    set_tests_properties(stress_random_seek PROPERTIES
+        LABELS "stress" TIMEOUT 3600 ENVIRONMENT "${_mnp_device_env}")
+endif()
+
+# 【日志契约】静态检查：阶段编号/双前缀/未知标签/std::endl（规则见 docs/LOGGING.md）。
+# 历史违规在 tools/log_baseline.txt（只减不增）；无 Python 时跳过而不是让 ctest 红。
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_log_contract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/check_logs.py
+                --root ${CMAKE_SOURCE_DIR})
+    set_tests_properties(test_log_contract PROPERTIES LABELS "logic" TIMEOUT 120)
+    # 规则自检：每条规则（含"白名单只减不增"预算锚点）都必须能判负，
+    # 防止检查脚本本身退化成永远绿。
+    add_test(NAME test_log_contract_selftest
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/check_logs.py --selftest)
+    set_tests_properties(test_log_contract_selftest PROPERTIES LABELS "logic" TIMEOUT 60)
+endif()
+
+endif()  # MNP_BUILD_TESTS
+
+# ===================================================================
+# 【修改334】dist：最终交付物只有两份——player 与 SDK（单文件库）
+#   Windows: dist/player/jishi_player.exe(+fonts)；dist/sdk/libmnp-1.dll(+include)
+#   Linux  : dist/player/jishi_player(+fonts)；dist/sdk/libmnp.so(+include)
+# 构建树（.dir/obj/中间库）只是增量编译缓存，不属于交付物。
+# ===================================================================
+set(MNP_DIST_DIR "${CMAKE_BINARY_DIR}/dist")
+add_custom_target(dist DEPENDS jishi_player libmnp sdk
+    COMMAND ${CMAKE_COMMAND} -E remove_directory "${MNP_DIST_DIR}/player"
+    COMMAND ${CMAKE_COMMAND} -E remove_directory "${MNP_DIST_DIR}/sdk"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${MNP_DIST_DIR}/player"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:jishi_player>" "${MNP_DIST_DIR}/player/"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_BINARY_DIR}/sdk/libmnp-1" "${MNP_DIST_DIR}/sdk"
+    COMMENT "dist: player + SDK -> ${MNP_DIST_DIR}")

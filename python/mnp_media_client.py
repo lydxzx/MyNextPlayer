@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+# =====================================================================
+# mnp_media_client.py — 媒体层独立进程（mnp_media_service）的 Python 客户端
+#
+# 媒体层不依赖内核；本客户端只走 127.0.0.1 行协议，不加载任何共享库。
+# 协议见 src/media/media_service.cpp（PING/ADD/GET/NEXT/.../QUIT）。
+#
+# 用法：
+#   from mnp_media_client import MediaClient
+#   m = MediaClient(port=9190)
+#   m.add('/media/a.mkv'); m.next(); m.position(12.5)
+#   m.quit()
+# =====================================================================
+from __future__ import annotations
+
+import os
+import socket
+from typing import Optional
+
+
+class MediaError(RuntimeError):
+    def __init__(self, code: int, message: str):
+        super().__init__("media error %d: %s" % (code, message))
+        self.code = code
+        self.message = message
+
+
+class MediaClient:
+    """mnp_media_service 的行协议客户端（线程不安全，单连接顺序调用）。"""
+
+    def __init__(self, host: str = "127.0.0.1",
+                 port: Optional[int] = None, timeout: float = 5.0):
+        if port is None:
+            port = int(os.environ.get("MNP_MEDIA_PORT", "9190"))
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = b""
+
+    def _readline(self) -> str:
+        while b"\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("media service closed the connection")
+            self._buf += chunk
+        line, self._buf = self._buf.split(b"\n", 1)
+        return line.decode("utf-8", errors="replace").rstrip("\r")
+
+    def request(self, line: str) -> str:
+        self._sock.sendall((line + "\n").encode("utf-8"))
+        resp = self._readline()
+        if resp.startswith("ERR "):
+            parts = resp.split(" ", 2)
+            code = int(parts[1]) if len(parts) > 1 else -1
+            msg = parts[2] if len(parts) > 2 else ""
+            raise MediaError(code, msg)
+        if not resp.startswith("OK"):
+            raise MediaError(-1, "unexpected response: " + resp)
+        return resp[3:] if len(resp) > 3 else ""
+
+    # ── 列表 ──
+    def ping(self) -> str:
+        return self.request("PING")
+
+    def version(self) -> int:
+        return int(self.request("VERSION"))
+
+    def add(self, url: str) -> int:
+        return int(self.request("ADD " + url))
+
+    def add_titled(self, url: str, title: str) -> int:
+        return int(self.request("ADD_TITLED %s\t%s" % (title, url)))
+
+    def insert(self, index: int, url: str) -> int:
+        return int(self.request("INSERT %d %s" % (index, url)))
+
+    def remove(self, index: int) -> None:
+        self.request("REMOVE %d" % index)
+
+    def clear(self) -> None:
+        self.request("CLEAR")
+
+    def count(self) -> int:
+        return int(self.request("COUNT"))
+
+    def get(self, index: int) -> str:
+        return self.request("GET %d" % index)
+
+    def title(self, index: int) -> str:
+        return self.request("TITLE %d" % index)
+
+    def current(self) -> int:
+        return int(self.request("CURRENT"))
+
+    def set_current(self, index: int) -> None:
+        self.request("SET_CURRENT %d" % index)
+
+    def next(self) -> int:
+        return int(self.request("NEXT"))
+
+    def prev(self) -> int:
+        return int(self.request("PREV"))
+
+    def move(self, src: int, dst: int) -> None:
+        self.request("MOVE %d %d" % (src, dst))
+
+    def sort(self) -> None:
+        self.request("SORT")
+
+    def shuffle(self, seed: int = 0) -> None:
+        self.request("SHUFFLE %d" % seed)
+
+    def repeat(self, mode: Optional[int] = None) -> Optional[int]:
+        if mode is None:
+            return int(self.request("REPEAT"))
+        self.request("REPEAT %d" % mode)
+        return None
+
+    def position(self, seconds: Optional[float] = None) -> Optional[float]:
+        if seconds is None:
+            return float(self.request("POSITION"))
+        self.request("POSITION %.6f" % seconds)
+        return None
+
+    def save(self, path: str) -> None:
+        self.request("SAVE " + path)
+
+    def load(self, path: str) -> int:
+        return int(self.request("LOAD " + path))
+
+    def load_m3u(self, path: str) -> int:
+        return int(self.request("LOAD_M3U " + path))
+
+    def quit(self) -> None:
+        try:
+            self.request("QUIT")
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> "MediaClient":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()

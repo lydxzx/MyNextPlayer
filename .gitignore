@@ -1,0 +1,79 @@
+# ===== 构建产物 =====
+build/
+build-tsan/
+# 覆盖 build-asan/、build-win/、build_win_vcpkg/ 等
+build*/
+build_win_vcpkg*
+build_win_*.log*
+dist/
+
+# ===== 测试/门禁/私有资产 =====
+# 目录级忽略（替代逐文件白名单）
+tests/
+bench/
+tools/
+BLUEPRINT.md
+OPTIMIZATION_RECORD.md
+SUBTITLE_IMPLEMENTATION.md
+AGENTS.md
+LIBASS_INTEGRATION.md
+docs/LOGGING.md
+docs/TSAN.md
+BENCHMARK_REPORT_*.md
+REPO_AUDIT_*.md
+auto_verify.sh
+compare_benchmark.sh
+monitor_player.sh
+test_render_backends.sh
+test_subtitle.srt
+.github/
+
+# ===== 日志/截图/dump =====
+log/
+*.log
+screenshot_*.ppm
+*.ppm
+*.dump
+*.core
+.trae/
+.screenshots/
+
+# ===== 播放源/媒体样本（红线）=====
+*.m3u
+*.m3u8
+*.ts
+*.m4s
+*.mpd
+*.mp4
+*.mkv
+*.flv
+
+# ===== 本地脚本/配置 =====
+play_hls.sh
+play_hls.bat
+mnp_win_play.bat
+run_linux_player.bat
+.jishi_player.conf
+.jishi_player.conf.example
+
+# ===== 凭据 =====
+gh_token.txt
+.env
+*.pem
+*.key
+
+# ===== Python =====
+__pycache__/
+*.pyc
+
+# ===== 第三方获取目录/脚手架 =====
+third_party/ffmpeg/
+third_party/ffmpeg-win/
+third_party/ffmpeg.deepin-bundled/
+third_party/**/tmp/
+third_party/**/src/*-stamp/
+third_party/fontconfig/var/cache/
+third_party/fontconfig/bin/
+
+# ===== 临时文件 =====
+*.tmp

@@ -1,0 +1,10 @@
+prefix=/home/admin/Documents/jishi_player/MyNextPlayer/third_party/harfbuzz
+includedir=${prefix}/include
+libdir=${prefix}/lib/x86_64-linux-gnu
+
+Name: harfbuzz-subset
+Description: HarfBuzz font subsetter
+Version: 10.2.0
+Requires: harfbuzz =  10.2.0
+Libs: -L${libdir} -lharfbuzz-subset -lm
+Cflags: -I${includedir}/harfbuzz

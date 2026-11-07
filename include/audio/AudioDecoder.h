@@ -1,0 +1,83 @@
+#ifndef AUDIO_DECODER_H
+#define AUDIO_DECODER_H
+
+#include "audio/AudioFrameQueue.h"
+
+#include <atomic>
+#include <functional>
+
+extern "C" {
+    #include <libavcodec/avcodec.h>
+    #include <libavformat/avformat.h>
+    #include <libswresample/swresample.h>
+    #include <libavutil/opt.h>
+}
+
+class AudioDecoder {
+public:
+    AudioDecoder();
+    ~AudioDecoder();
+    
+    // 初始化解码器
+    bool init(int streamIndex, AVFormatContext* fmtCtx);
+    
+    // 设置帧队列
+    void setQueue(AudioFrameQueue* queue) { queue_ = queue; }
+
+    // 【音频背压 2026-10-28】队列满时是否放弃本帧（返回 true = 退出/seek/flush）。
+    // 由管线注入（running_/is_seeking_/audio_flush_req_）；未设置时阻塞等待。
+    void setQueueAbortCheck(std::function<bool()> fn) { queue_abort_ = std::move(fn); }
+
+    // 【修改317】精确 seek：丢弃 PTS 小于该值的音频帧（秒；<0=关闭）。
+    // 与视频端同一阈值 ⇒ 队列里的首个音频帧就落在落点附近，不再需要
+    // "按字节跳过"（那个方案在 seek 连击/门控乱序时会把跳过量算成几十秒）。
+    void setTrimUntil(double pts) {
+        trim_until_pts_.store(pts, std::memory_order_relaxed);
+    }
+    
+    // 解码音频包，结果推送到队列，返回帧的PTS值
+    bool decode(AVPacket* pkt, double* out_pts = nullptr);
+    
+    // 刷新解码器缓冲区（SEEK 时调用）
+    void flush();
+
+    // 【#120】display-tempo：按 tempo 倍消费源（48Hz 下 23.976→24.0）。
+    // 实现为 swr 输入率虚标 tempo 倍：输出率不变，每输出秒消费 tempo 源秒。
+    // 必须在 init() 前设置；init 后 appliedTempo() 返回**实际**取整后的倍率
+    //（媒体时钟必须用实际值，否则重采样与时钟各差一点会长期漂移）。
+    void setTempo(double tempo) {
+        tempo_req_ = (tempo > 0.0) ? tempo : 1.0;
+        applied_tempo_ = 1.0;
+    }
+    double appliedTempo() const { return applied_tempo_; }
+
+    // 【修改340】固定输出采样率：控制条切轨时设备不重开，所有轨由 swr
+    // 重采样到同一输出率（0 = 跟随源流采样率，load 时的默认语义）。
+    void setOutputRate(int rate) { out_rate_req_ = (rate > 0) ? rate : 0; }
+    
+    // 获取音频参数
+    int getSampleRate() const { return sample_rate_; }
+    int getChannels() const { return channels_; }
+    AVSampleFormat getSampleFormat() const { return sample_format_; }
+    
+private:
+    AVCodecContext* codec_ctx_ = nullptr;
+    SwrContext* swr_ctx_ = nullptr;  // 重采样上下文
+    AudioFrameQueue* queue_ = nullptr;
+    std::function<bool()> queue_abort_;
+    std::atomic<double> trim_until_pts_{-1.0};
+
+    // 【seek 音频 PTS 单位错】解码帧继承的是**容器流时基**下的包时间戳
+    // （MKV 常见 1/1000），并非 codec_ctx_->time_base（音频常为 1/sample_rate）。
+    // 之前用 codec 时基换算，seek 后锚点会差 sample_rate/1000 倍（实测 48000×）。
+    AVRational stream_time_base_ = {0, 1};
+
+    int sample_rate_ = 0;
+    int channels_ = 0;
+    AVSampleFormat sample_format_ = AV_SAMPLE_FMT_NONE;
+    double tempo_req_ = 1.0;
+    double applied_tempo_ = 1.0;
+    int out_rate_req_ = 0;   // 【修改340】0=跟随源流；>0=固定设备输出率
+};
+
+#endif

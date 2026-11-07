@@ -1,0 +1,58 @@
+#ifndef JISHI_MNP_IPC_H
+#define JISHI_MNP_IPC_H
+
+// =====================================================================
+// 【任务C 续】跨进程控制通道（行文本协议 over TCP/Unix socket）
+//
+// 背景：C ABI（mnp_control.h）只解决"同进程/同库"调用；外部进程
+// （Python ctypes 脚本、Qt 前端、遥控器 App）需要跨进程通道。
+// 本实现最小化：非阻塞 accept/read，主线程每轮 tick() 驱动（无额外线程），
+// 协议与 CommandBus 文本命令一致，另加 state/poll 查询。
+//
+// 协议（一问一答，行以 \n 结尾）：
+//   <command text>        → "OK" | "ERR <reason>"
+//   state <key>           → "<value>" | "ERR unknown"
+//   set <key> <value>     → "OK"
+//   poll                  → "EVENT <type> <arg> <str>" | "NONE"
+// 安全：TCP 仅绑定 127.0.0.1；默认不启用（需 MNP_IPC_PORT / MNP_IPC_SOCK）。
+// =====================================================================
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace jishi {
+namespace control {
+
+class IpcServer {
+public:
+    IpcServer() = default;
+    ~IpcServer();
+
+    // port=0 且 path 为空 → 不启用。返回是否成功监听。
+    bool start(uint16_t port, const std::string& unix_path = std::string());
+    void stop();
+    bool running() const { return listen_fd_ >= 0; }
+
+    // 非阻塞驱动（主循环每轮调用；内部 poll timeout=0）
+    void tick();
+
+    uint16_t port() const { return port_; }
+
+private:
+    void acceptNew();
+    void service(int fd);
+    std::string handleLine(const std::string& line);
+
+    int listen_fd_ = -1;
+    uint16_t port_ = 0;
+    std::string unix_path_;
+    std::vector<int> clients_;
+    // 每个客户端的半包缓冲（与 clients_ 同下标）
+    std::vector<std::string> inbuf_;
+};
+
+}  // namespace control
+}  // namespace jishi
+
+#endif  // JISHI_MNP_IPC_H

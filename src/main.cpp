@@ -1,0 +1,1101 @@
+#include "pipeline/async_pipeline.h"
+#include "core/config/mnp_env.h"
+#include "subtitle/osd_manager.h"
+#include "core/config/config.h"
+#include "core/plugin/plugin_manager.h"
+#include "pipeline/startup_probe.h"
+#include "pipeline/diag_ring.h"        // 【常开自诊断】首行 head 注入（落盘文件名用）
+#include "render/render_backend.h"   // 【#81】收口日志要说清"到底哪个后端在画"，用那份唯一的表
+#include "platform/platform_window.h"  // 【蓝图 K 项】窗口系统（GL 探测）
+#include "media/mnp_media.h"          // 【媒体层】历史/续播在内核外
+#include "util/log.h"                  // 【修改320】日志分级/环形缓冲/出错落盘
+
+#include <string>
+#include <vector>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <iostream>   // 【修改397】构建标识行
+
+extern "C" {
+    #include <libavutil/log.h>
+    #include <SDL2/SDL.h>
+    #include <string.h>
+    #include <signal.h>
+    #include <fcntl.h>
+    #include <time.h>
+}
+
+// 【媒体层】内核外历史文件：与配置文件分开，内核不读不写。
+static std::string mediaHistoryPath() {
+#ifdef _WIN32
+    // Git Bash 的 HOME 是 /c/Users/...（POSIX 形），Windows 原生进程用它会写错盘；
+    // USERPROFILE 才是原生路径。
+    const char* home = getenv("USERPROFILE");
+    if (!home || !*home) home = getenv("HOME");
+#else
+    const char* home = getenv("HOME");
+#endif
+    return std::string(home ? home : ".") + "/.mnp_media_history";
+}
+
+// 【媒体层】原生宿主与 Qt 共用 mnp_media：这里是宿主侧的小工具，不复制列表状态。
+static std::string mediaUrlAt(MnpMediaList* list, int index) {
+    char buf[65536] = {0};
+    if (!list || index < 0) return std::string();
+    if (mnp_media_get(list, index, buf, sizeof(buf)) <= 0) return std::string();
+    return std::string(buf);
+}
+
+static std::string mediaCurrentUrl(MnpMediaList* list) {
+    return mediaUrlAt(list, mnp_media_current(list));
+}
+
+
+// ===================================================================
+// 【Windows 构建适配】POSIX I/O 在 MSVC 下带下划线前缀
+// （_open / _write / _close / _unlink），且没有 <unistd.h>。
+// 这里用**内联函数**收口而不是宏：宏会把 STL / SDL 头文件内部的同名
+// 符号一并替换掉，造成难以定位的编译错误。
+// ===================================================================
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>   // _exit
+#include <direct.h>
+#include <stdlib.h>    // _putenv_s
+#include <windows.h>   // GetModuleFileNameA
+#include <objbase.h>   // CoInitializeEx（【F2】渲染线程自己初始化 COM）
+namespace {
+inline int mnp_open_w(const char* p, int flags, int mode) { return _open(p, flags, mode); }
+inline int mnp_write_fd(int fd, const void* b, unsigned n) { return _write(fd, b, n); }
+inline int mnp_close_fd(int fd) { return _close(fd); }
+inline int mnp_unlink(const char* p) { return _unlink(p); }
+// setenv(name, value, overwrite) → MSVC 的 _putenv_s（本身就是覆盖语义）
+inline int mnp_setenv(const char* name, const char* value) { return _putenv_s(name, value); }
+// 删除环境变量（MSVC 用 _putenv_s(name, "") 移除，语义同 unsetenv）
+inline void mnp_unsetenv(const char* name) { _putenv_s(name, ""); }
+
+// exe 所在目录（用于定位项目根的 third_party/...）
+inline std::string mnp_exe_dir() {
+    char buf[MAX_PATH];
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return "";
+    std::string p(buf, n);
+    size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? "" : p.substr(0, slash);
+}
+}  // namespace
+#else
+#include <unistd.h>
+#include <limits.h>
+namespace {
+inline int mnp_open_w(const char* p, int flags, int mode) { return open(p, flags, mode); }
+inline int mnp_write_fd(int fd, const void* b, unsigned n) { return (int)write(fd, b, n); }
+inline int mnp_close_fd(int fd) { return close(fd); }
+inline int mnp_unlink(const char* p) { return unlink(p); }
+inline int mnp_setenv(const char* name, const char* value) { return setenv(name, value, 1); }
+inline void mnp_unsetenv(const char* name) { unsetenv(name); }
+
+inline std::string mnp_exe_dir() {
+    char buf[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return "";
+    buf[n] = '\0';
+    std::string p(buf);
+    size_t slash = p.find_last_of('/');
+    return slash == std::string::npos ? "" : p.substr(0, slash);
+}
+}  // namespace
+#endif
+
+// 【真机修复】定位项目根的 fontconfig 配置：从 exe 目录逐级向上找
+// third_party/fontconfig/etc/fonts/fonts.win.conf（最多 4 层）。
+// exe 在 <root>/build-win/Release/，向上 3 级即到项目根。
+static std::string findFontconfigConf() {
+    std::string dir = mnp_exe_dir();
+    if (dir.empty()) return "";
+    const char* rel = "/third_party/fontconfig/etc/fonts/fonts.win.conf";
+    for (int i = 0; i < 4 && !dir.empty(); ++i) {
+        std::string cand = dir + rel;
+        FILE* f = fopen(cand.c_str(), "rb");
+        if (f) { fclose(f); return cand; }
+        size_t slash = dir.find_last_of("/\\");
+        if (slash == std::string::npos) break;
+        dir = dir.substr(0, slash);
+    }
+    return "";
+}
+
+// 启动分段计时：见 include/pipeline/startup_probe.h（跨文件共用，
+// async_pipeline.cpp 内的细粒度阶段也走同一打点器）
+#define startupTimerInit() mnpStartupProbeInit()
+#define startupTick(phase) mnpStartupProbeTick(phase)
+
+// ===================================================================
+// 【P4.4】崩溃自恢复：信号处理器记录崩溃现场（信号号 + 当前文件），
+// 下次启动提示并可自动续播（进度已由 3s 节流落盘保存）。
+// 处理器内只使用 async-signal-safe 调用（open/write/close/_exit）。
+// ===================================================================
+namespace {
+
+char g_current_file[4096] = {0};
+
+void crashHandler(int sig) {
+    const char* home = getenv("HOME");
+    if (home) {
+        char p[4200];
+        snprintf(p, sizeof(p), "%s/.jishi_player.crash", home);
+        int fd = mnp_open_w(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            char buf[4200];
+            int n = snprintf(buf, sizeof(buf), "signal=%d\nfile=%s\n", sig, g_current_file);
+            (void)!mnp_write_fd(fd, buf, (unsigned)n);  // 忽略返回值（信号处理器内）
+            mnp_close_fd(fd);
+        }
+    }
+    _exit(128 + sig);
+}
+
+void installCrashHandlers() {
+    signal(SIGSEGV, crashHandler);
+    signal(SIGABRT, crashHandler);
+    signal(SIGFPE, crashHandler);
+    signal(SIGILL, crashHandler);
+    // Windows 无 SIGBUS（该信号属 POSIX/UNIX），崩溃处理器跳过它即可
+#ifndef _WIN32
+    signal(SIGBUS, crashHandler);
+#endif
+}
+
+// ===================================================================
+// 【信号收尾】SIGINT/SIGTERM 原先走**默认动作＝直接死**：
+// `plugins.shutdown("app exit")`、遥测 flush、线程 join 一条都不跑
+// （观测：verify_p4.4 的 `[EXPLUGIN] shutdown` / `[Plugin] shutting down` 两项恒红，
+// 日志末行停在播放中途；kill -INT 与 kill -TERM 表现相同）。
+// 处理器里只做异步信号安全的一步：给当前管线置停止位（两次 relaxed store，不加锁、
+// 不 join、不打日志）。真正的收尾由被中断的那个线程按正常退出路径完成。
+// ===================================================================
+std::atomic<jishi::pipeline::AsyncPipeline*> g_quit_target{nullptr};
+volatile sig_atomic_t g_quit_sig = 0;
+
+void quitHandler(int sig) {
+    g_quit_sig = sig;
+    jishi::pipeline::AsyncPipeline* p = g_quit_target.load(std::memory_order_relaxed);
+    if (p) {
+        p->requestQuitFromSignal();
+    }
+    // 同类信号第二次回到默认动作：本项目有"收尾卡在 join"的前科，
+    // 必须给使用者留着硬退出的路（不能让一个坏掉的收尾把进程彻底锁死）。
+    signal(sig, SIG_DFL);
+}
+
+void installQuitHandlers() {
+    // SDL 会在 SDL_Init(VIDEO/EVENTS) 时装自己的 SIGINT/SIGTERM 处理器并派 SDL_QUIT；
+    // 本机实测那条路**没有生效**（进程照样直接死），所以先关掉 SDL 的信号接管，
+    // 让上面这个"置停止位"的处理器成为唯一入口——收尾路径与 ESC/关窗完全一致。
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    signal(SIGINT, quitHandler);
+    signal(SIGTERM, quitHandler);
+}
+
+// 读取并清除崩溃标记；返回提示文本（无标记返回空）
+std::string takeCrashNotice() {
+    const char* home = getenv("HOME");
+    if (!home) {
+        return "";
+    }
+    std::string path = std::string(home) + "/.jishi_player.crash";
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) {
+        return "";
+    }
+    char sig_line[64] = {0};
+    char file_line[4096] = {0};
+    if (fgets(sig_line, sizeof(sig_line), f)) {
+        if (fgets(file_line, sizeof(file_line), f)) {
+            size_t n = strlen(file_line);
+            while (n > 0 && (file_line[n - 1] == '\n' || file_line[n - 1] == '\r')) {
+                file_line[--n] = '\0';
+            }
+        }
+    }
+    fclose(f);
+    mnp_unlink(path.c_str());  // 只提示一次
+
+    std::string notice = "上次会话异常退出（";
+    notice += (strstr(sig_line, "signal=") == sig_line) ? (sig_line + 7) : "?";
+    size_t sl = strlen(notice.c_str());
+    if (sl && notice[sl - 1] == '\n') notice.erase(sl - 1);
+    notice += "），已自动恢复播放进度";
+    return notice;
+}
+
+}  // namespace
+
+// ===================================================================
+// 【P3.5】播放历史：最近 10 条（去重，最新在前），持久化到配置
+// ===================================================================
+namespace {
+
+constexpr int HISTORY_MAX = 10;
+
+// 打印历史并退出（--history）
+void printHistory() {
+    auto& cfg = jishi::config::ConfigManager::getInstance();
+    printf("播放历史（最多 %d 条，最新在前）：\n", HISTORY_MAX);
+    bool any = false;
+    for (int i = 0; i < HISTORY_MAX; i++) {
+        std::string p = cfg.getString(("history_" + std::to_string(i)).c_str(), "");
+        if (p.empty()) {
+            continue;
+        }
+        any = true;
+        printf("  %2d. %s\n", i + 1, p.c_str());
+    }
+    if (!any) {
+        printf("  （空）\n");
+    }
+}
+
+// 记录一条历史：若已存在则提到最前，否则插入队首并截断到 HISTORY_MAX
+void recordHistory(const std::string& path) {
+    if (path.empty()) {
+        return;
+    }
+    auto& cfg = jishi::config::ConfigManager::getInstance();
+    std::vector<std::string> items;
+    for (int i = 0; i < HISTORY_MAX; i++) {
+        std::string p = cfg.getString(("history_" + std::to_string(i)).c_str(), "");
+        if (!p.empty() && p != path) {
+            items.push_back(p);
+        }
+    }
+    items.insert(items.begin(), path);
+    if ((int)items.size() > HISTORY_MAX) {
+        items.resize(HISTORY_MAX);
+    }
+    for (int i = 0; i < HISTORY_MAX; i++) {
+        std::string key = "history_" + std::to_string(i);
+        if (i < (int)items.size()) {
+            cfg.setString(key.c_str(), items[i]);
+        } else {
+            cfg.setString(key.c_str(), "");
+        }
+    }
+    cfg.save();
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    // 【修改397·第0步】构建标识：用户核对"跑的是哪份二进制"的唯一入口。
+    // head 为 configure 时 git HEAD 短哈希；built 为本翻译单元编译时刻。
+    std::cout << "[Build] head=" << MNP_BUILD_HEAD
+              << " built=" << __DATE__ << " " << __TIME__ << "\n";
+    // 【常开自诊断】落盘文件名/首行标注本二进制 head（须早于首次 record）
+    jishi::pipeline::diag::set_build_head(MNP_BUILD_HEAD);
+#ifdef _WIN32
+    // 【修改335】把视频拖到 exe 上启动时不会经过 .bat，控制台保持默认 936(GBK)，
+    // 而日志/路径是 UTF-8 → 中文显示成乱码（"迅雷下载"变"杩呴浄涓嬭浇"）。
+    // 这里主动把控制台输入/输出切到 UTF-8；输出被重定向时失败无副作用。
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+    jishi::log::init();   // 【修改320】先定级别/环形缓冲，再打第一条日志
+    startupTimerInit();   // 冷启动计时起点（必须早于任何初始化）
+    // 解析命令行参数
+    // 【P3.5】多个位置参数构成播放列表（.m3u 结尾的参数按 M3U 清单加载）
+    const char* backend = nullptr;
+    // 【#66】用户是否**明确**选过后端（--backend 或配置里 backend=）。选过就不替他换后端，
+    // 那种情况下"静默换个能用的"才是错；只有默认路径才需要"建不起来也要能放"。
+    bool user_pinned_backend = false;
+    std::string hwdec_req;   // 【T6-④】--hwdec：<后端名>|none（解码后端偏好，load 前生效）
+    std::string cli_scale;   // 【P2.5】--scale：lanczos|lanczos3|bilinear（上采样算法）
+    std::string cli_sharpen; // 【P2.5】--sharpen：0~2（亮度 unsharp 强度）
+    std::string adapter_req; // 【#46】--gpu-adapter：#idx | 0x10de | 卡名子串
+    std::vector<std::string> media_args;
+    int cli_w = 0, cli_h = 0;
+    bool cli_resume = false;  // 【P4.4】--resume：本次会话从上次进度续播
+    std::vector<std::string> forced_subtitles;  // 【P3.2】--subtitle 可重复指定
+    std::vector<std::string> forced_plugins;    // 【P4.4】--plugin 可重复指定
+    int seek_stress = 0;      // 【缺陷修复】--seek-stress：seek 键压测键数（门禁）
+    bool cli_verbose = false; // 【修改320】-v/--verbose：本次进程输出 debug 行
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            backend = argv[++i];
+            user_pinned_backend = true;
+        } else if (strcmp(argv[i], "--list-gpu-adapters") == 0) {
+            // 【#46】可观测出口：没有这行，"选到哪张卡"只能靠猜（门禁也判不了）
+            std::string lst = jishi::core::listGpuAdapters();
+            if (lst.empty()) puts("[Renderer] no DXGI enumeration on this platform");
+            else fputs(lst.c_str(), stdout);
+            return 0;
+        } else if (strcmp(argv[i], "--gpu-adapter") == 0 && i + 1 < argc) {
+            adapter_req = argv[++i];
+        } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+            // 【P2.5】上采样算法：lanczos|lanczos3|bilinear（等价于 MNP_SCALE，CLI 优先）
+            cli_scale = argv[++i];
+        } else if (strcmp(argv[i], "--sharpen") == 0 && i + 1 < argc) {
+            // 【P2.5】亮度 unsharp 强度 0~2（等价于 MNP_SHARP，CLI 优先）
+            cli_sharpen = argv[++i];
+        } else if (strcmp(argv[i], "--hwdec") == 0 && i + 1 < argc) {
+            // 【T6-④】打错名字必须当场拒，不能静默退回 AUTO——那样每次硬解实验
+            // 都可能测的是"其实没生效"的配置（修改120 的对手配置教训同源）。
+            jishi::core::HwBackend hb;
+            if (!jishi::core::hwBackendFromName(argv[i + 1], &hb)) {
+                fprintf(stderr,
+                        "[ERROR] --hwdec: 未知后端名 '%s'（可用：auto|none|software|"
+                        "d3d11va|cuda|vaapi|vulkan|dxva2|vdpau）\n", argv[i + 1]);
+                return 1;
+            }
+            hwdec_req = argv[++i];
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
+            cli_verbose = true;   // 【修改320】只影响本进程日志级别，不是产品状态
+        } else if (strcmp(argv[i], "--resume") == 0) {
+            // 【P4.4 缺陷修复】本次会话从上次进度续播（默认关：避免片头被跳过）
+            cli_resume = true;
+        } else if (strcmp(argv[i], "--audio-devices") == 0) {
+            // 【W-⑨】可观测出口：打印**当前后端能选中的**输出端点（不初始化窗口）。
+            // 门禁与用户都需要它——没有这行，"选到哪个端点"只能靠猜。
+            const auto devs = AudioOutput::listDevicesDetailed();
+            for (const auto& d : devs) {
+                printf("[Audio] %s%-40s | %s\n",
+                       d.is_default ? "* " : "  ", d.name.c_str(), d.id.c_str());
+            }
+            printf("[Audio] count=%zu（* = 系统默认；setDevice 接受 name 或 id）\n",
+                   devs.size());
+            return 0;
+        } else if (strcmp(argv[i], "--history") == 0) {
+            // 【P3.5】打印播放历史后退出（不初始化 SDL/窗口）
+            jishi::config::ConfigManager::getInstance().load("");  // 空路径→默认配置
+            printHistory();
+            return 0;
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: %s [OPTIONS] <video_file> [more_files | playlist.m3u ...]\n", argv[0]);
+            printf("Options:\n");
+            printf("  --backend <d3d11|gl|vk|sw>  Set render backend (default: d3d11 on Windows, gl otherwise)\n");
+            printf("  --scale <lanczos|lanczos3|bilinear>  Upscale filter (default: bilinear)\n");
+            printf("  --sharpen <0..2>   Luma unsharp strength (default: off)\n");
+            printf("  --hwdec <name>     Prefer decode backend: auto|none|d3d11va|cuda|"
+                   "vaapi|vulkan|dxva2|vdpau (unknown name is rejected)\n");
+            printf("  --gpu-adapter <#idx|0xvendor|name>  Select DXGI adapter (diagnostic)\n");
+            printf("  --list-gpu-adapters  List DXGI adapters and exit\n");
+            printf("  --subtitle <file>  Specify subtitle file\n");
+            printf("  --plugin <path>    Load plugin (.so/.dll or dir); repeatable\n");
+            printf("  --seek-stress <n>  Simulate n rapid Left/Right key presses (gate)\n");
+            printf("  --loop <none|list|single>  Playlist loop mode (default: none)\n");
+            printf("  --width <px> --height <px>  Window geometry (default: video size)\n");
+            printf("  --history             Print recent playback history and exit\n");
+            printf("  --audio-devices       List selectable audio output endpoints and exit\n");
+            printf("  --resume              Resume from last position this session\n");
+            printf("                        (default off; config auto_resume=1 to always)\n");
+            printf("  -v, --verbose         Print diagnostic logs (same as MNP_LOG_LEVEL=debug)\n");
+            printf("  PGUP / PGDN           Previous / next playlist item\n");
+            printf("  --help, -h         Show this help\n");
+            return 0;
+        } else if (strcmp(argv[i], "--loop") == 0 && i + 1 < argc) {
+            // 循环模式稍后应用（playlist 构建后）
+            media_args.push_back(std::string("--loop=") + argv[++i]);
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            cli_w = atoi(argv[++i]);    // 【P3.5】窗口几何
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            cli_h = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--subtitle") == 0 && i + 1 < argc) {
+            // 【P3.2 缺陷修复】须在主循环消费参数值：旧实现把 --subtitle 及其
+            // 值漏进 media_args → 字幕文件被当成播放列表媒体项（加载失败刷屏）
+            forced_subtitles.push_back(argv[++i]);
+        } else if (strcmp(argv[i], "--plugin") == 0 && i + 1 < argc) {
+            // 【P4.4】强制加载插件（.so/.dll 或目录）；另可经 MNP_PLUGINS 环境变量
+            forced_plugins.push_back(argv[++i]);
+        } else if (strcmp(argv[i], "--seek-stress") == 0 && i + 1 < argc) {
+            // 【缺陷修复】seek 键压测（门禁用）：模拟连续敲击左右键 n 次
+            seek_stress = atoi(argv[++i]);
+        } else {
+            media_args.push_back(argv[i]);
+        }
+    }
+
+    if (cli_verbose) {
+        jishi::log::setLevel(jishi::log::Level::Debug);
+    }
+    // FFmpeg 默认只报 error；debug 时恢复 info（MNP_FFMPEG_LOG 可单独覆盖）。
+    {
+        const char* fl = mnp_env("MNP_FFMPEG_LOG");
+        int avl = jishi::log::debugEnabled() ? AV_LOG_INFO : AV_LOG_ERROR;
+        if (fl && *fl) {
+            if (strcmp(fl, "info") == 0) avl = AV_LOG_INFO;
+            else if (strcmp(fl, "warning") == 0) avl = AV_LOG_WARNING;
+            else if (strcmp(fl, "debug") == 0) avl = AV_LOG_DEBUG;
+            else if (strcmp(fl, "error") == 0) avl = AV_LOG_ERROR;
+        }
+        av_log_set_level(avl);
+    }
+    // 媒体参数检查移至播放列表构建后（playlist.empty() 判定）
+
+    // 【P4.4】崩溃自恢复：安装信号处理器 + 读取上次崩溃标记
+    installCrashHandlers();
+    installQuitHandlers();   // 【信号收尾】Ctrl+C / kill 也要走正常收尾
+    std::string crash_notice = takeCrashNotice();
+    // 【#64 首帧看门狗】回退只允许一次：换到 gl 之后还是不出帧就是另一件事，
+    // 再换一次只会变成"无限重载同一条媒体"——用户看到的是重启而不是报错。
+    bool ffwd_used = false;
+    std::string ffwd_notice;
+    int session_exit = 0;   // 【#81/#84】会话级失败的退出码：0=正常播完/用户退出
+    if (!crash_notice.empty()) {
+        fprintf(stderr, "[IPC] %s\n", crash_notice.c_str());
+    }
+
+    // 【蓝图 K 项】SDL_Init 移除：窗口系统在 Renderer::init 懒初始化
+    // （sdl 兜底构造函数内 SDL_Init；原生后端不碰 SDL），音频由 AudioOutput
+    // 懒开（SDL_InitSubSystem(SDL_INIT_AUDIO)）。此处保留启动打点锚。
+    startupTick("sdl_init");
+
+    // 只有在用户明确指定 --backend 时才设置环境变量
+    // 否则进行自动检测
+    if (backend) {
+        // 【复检·白名单】--backend 是用户输入，只放行白名单值（vk 必须显式选，
+        // 不参与默认/自动；MVP 的能力边界见 vk_renderer.c 顶部注释）。
+        if (!jishi::render::renderBackendNameValid(backend)) {
+            fprintf(stderr, "未知 --backend '%s'（可选 gl|d3d11|vk|sw）\n", backend);
+            return 2;
+        }
+        mnp_setenv("RENDER_BACKEND", backend);
+#ifdef _WIN32
+    } else if (!getenv("RENDER_BACKEND")) {
+        // 【第9章 R 项/转默认】Windows 默认走 D3D11（解码与渲染同一个 API）。
+        // 依据（同轮配对，Intel HD 630）：CPU 0.42~0.51 倍、RSS 168→123 / 330→279 /
+        // 1047→950MB、4K 与 10bit/HDR 逐像素平价（verify_r_d3d11 **75/0**，含 ⑭ 色彩矩阵
+        // 选择平价——修改194 补的；这一格在转默认时其实没测过，见该条记录）。
+        // 两道保险：①首帧 8s 不到 => 看门狗换 gl 重开（#64/#65）；②渲染器建不起来 =>
+        // 当场换 gl 重开（#66）。都只退一次，且都在 OSD/日志里说出来，不静默。
+        // 这里**不做** GL 探测：那是多建一个隐藏窗口+上下文的纯开销（启动时间门禁盯着它），
+        // GL 现在是回退与显式选项，不是默认。
+        mnp_setenv("RENDER_BACKEND", "d3d11");
+        MNP_LOGD_OUT("Diag", "Windows 默认后端 = d3d11（gl 作为回退与显式选项；--backend 可指定）");
+#endif
+    } else {
+        // 【蓝图 K 项】GL 探测走窗口系统 probeGl33：
+        //   native 后端 = X11 PBuffer / Win32 隐藏窗（不再建 SDL 测试窗口）
+        //   sdl 兜底    = 1x1 隐藏窗口（原行为）
+        MNP_LOGD_OUT("Diag", "Starting GPU backend detection...");
+        jishi::platform::IWindowSystem* probe_ws =
+            jishi::platform::createWindowSystem();
+        if (probe_ws) {
+            if (probe_ws->probeGl33()) {
+                mnp_setenv("RENDER_BACKEND", "gl");
+            } else {
+                MNP_LOGD_OUT("Diag", "OpenGL 3.3 unavailable, using Software");
+            }
+            delete probe_ws;
+        }
+    }
+
+    startupTick("gl_probe");
+
+    // 【Windows 真机修复】字体配置兜底：Linux 侧 fontconfig 配置由 bench 脚本
+    // export FONTCONFIG_FILE 指向打包的 fonts.conf，但**程序自身从不设置**该变量
+    // —— 于是直接运行（尤其 Windows，无 bench 脚本）时 fontconfig 用默认配置扫
+    // 不到字体。
+    //
+    // ⚠️ Windows 下**故意不设**：vcpkg 的 libass 同时编译了 fontconfig 与
+    // DirectWrite 两个 provider，一旦设置 FONTCONFIG_FILE，libass 会优先走
+    // fontconfig 分支；而 Windows 上 fontconfig 扫描 C:/Windows/Fonts 后
+    // 对 "Sans"/"SimSun" 的匹配不可靠（真机实测：ass_render_frame 返回空
+    // image 链表 → OSD 一个字都不渲染）。不设时 libass 走 DirectWrite，
+    // 直接查系统字体表，最可靠。
+    // （FreeType 那条路径是硬编码字体文件路径，不依赖本变量，故不受影响。）
+#ifndef _WIN32
+    if (!getenv("FONTCONFIG_FILE")) {
+        std::string fc = findFontconfigConf();
+        if (!fc.empty()) {
+            mnp_setenv("FONTCONFIG_FILE", fc.c_str());
+            MNP_LOGD_OUT("Config", "FONTCONFIG_FILE = %s", fc.c_str());
+        }
+    }
+#endif
+
+    // 创建 OSD 管理器
+    jishi::subtitle::OsdManager osd_manager;
+
+    // 【P3.6】加载配置文件（~/.jishi_player.conf；CLI 参数优先于配置）
+    auto& cfg = jishi::config::ConfigManager::getInstance();
+    cfg.load("");
+    if (!backend && !cfg.getString(CONFIG_KEY_BACKEND, "").empty()) {
+        std::string b = cfg.getString(CONFIG_KEY_BACKEND, "gl");
+        // 【复检·白名单】配置文件同 --backend 一样只放行白名单值（vk 必须显式写，
+        // 告警后忽略，保持配置里其余键生效——不 return，配置是长生命周期文件）
+        if (!jishi::render::renderBackendNameValid(b.c_str())) {
+            MNP_LOGW_ERR("Config", "未知 backend '%s'（gl|d3d11|vk|sw），忽略", b.c_str());
+        } else {
+            mnp_setenv("RENDER_BACKEND", b.c_str());
+            user_pinned_backend = true;   // 【#66】配置里写死过后端 => 不替他换
+            MNP_LOGD_OUT("Config", "backend = %s", b.c_str());
+        }
+    }
+    // 【VK-R1】Vulkan MVP 只接 CPU 上传路径：用户没显式写 --hwdec 时用软解，
+    // 避免 d3d11va/cuda 的 GPU 帧落进 GL interop（vk 路径没有 GL 上下文）。
+    // 显式 --hwdec 仍然尊重（管线会在回读失败时自行降级）。
+    if (jishi::render::renderBackendIsVk() && hwdec_req.empty()) {
+        hwdec_req = "none";
+        MNP_LOGD_OUT("Config", "vk 后端 MVP：未指定 --hwdec ⇒ 软解（CPU 上传）");
+    }
+    // 【VK-P3】显式硬解在 vk 下**不是被忽略**：GPU 帧会走 CPU 回读（vk 没有
+    // interop_present 槽），可能比软解更慢。只提示代价，不覆盖用户显式指定的意图。
+    if (jishi::render::renderBackendIsVk() && !hwdec_req.empty() &&
+        hwdec_req != "none" && hwdec_req != "software" && hwdec_req != "sw") {
+        MNP_LOGW_ERR("Config",
+                     "vk 后端无硬解互操作（interop_present=NULL）：--hwdec %s 的帧将回读 CPU，"
+                     "可能比软解更慢；如无特殊需要建议 --hwdec none",
+                     hwdec_req.c_str());
+    }
+    // 【修改415】MNP_SCALE 环境变量入口也做白名单：非法值（如 cubic）一次性
+    // 告警后忽略并回落默认 bilinear，不再被后端静默当作 lanczos2——与
+    // --scale/配置"告警后忽略"同语义。合法值保持原行为：lanczos / lanczos3 /
+    // bilinear / 空串(=bilinear)，并兼容旧的 0(=bilinear) / 1(=lanczos2)。
+    bool scale_env_invalid = false;
+    {
+        const char* sc = mnp_env("MNP_SCALE");
+        if (sc && sc[0] && strcmp(sc, "lanczos") != 0 &&
+            strcmp(sc, "lanczos3") != 0 && strcmp(sc, "bilinear") != 0 &&
+            strcmp(sc, "0") != 0 && strcmp(sc, "1") != 0) {
+            MNP_LOGW_ERR("Config",
+                         "环境变量 MNP_SCALE='%s' 非法（lanczos|lanczos3|bilinear），"
+                         "忽略并回落默认 bilinear", sc);
+            mnp_unsetenv("MNP_SCALE");
+            scale_env_invalid = true;
+        }
+    }
+    // 【P2.5】画面增强：CLI > 环境变量 > 配置（后端在 init 时读这两个 env）。
+    {
+        std::string scale_val = cli_scale;
+        // 环境变量已被判非法并忽略时不再回落配置（与 --scale 非法值一致：回落默认值）
+        if (scale_val.empty() && !mnp_env("MNP_SCALE") && !scale_env_invalid) {
+            scale_val = cfg.getString("scale", "");
+        }
+        if (!scale_val.empty()) {
+            // 【P1-1】lanczos3 与 MNP_SCALE 语义对齐（GL/D3D11 后端都能读）
+            if (scale_val == "lanczos" || scale_val == "lanczos3" ||
+                scale_val == "bilinear") {
+                mnp_setenv("MNP_SCALE", scale_val.c_str());
+                MNP_LOGD_OUT("Config", "scale = %s", scale_val.c_str());
+            } else {
+                MNP_LOGW_ERR("Config", "未知 scale '%s'（lanczos|lanczos3|bilinear），忽略",
+                             scale_val.c_str());
+            }
+        }
+        std::string sharp_val = cli_sharpen;
+        if (sharp_val.empty() && !mnp_env("MNP_SHARP")) sharp_val = cfg.getString("sharpen", "");
+        if (!sharp_val.empty()) {
+            mnp_setenv("MNP_SHARP", sharp_val.c_str());
+            MNP_LOGD_OUT("Config", "sharpen = %s", sharp_val.c_str());
+        }
+    }
+    int volume = cfg.getInt("volume", 100);
+    if (volume != 100) {
+        MNP_LOGD_OUT("Config", "volume = %d", volume);
+    }
+    // 【P3.3】音频输出设备（空 = 系统默认）
+    std::string audio_device = cfg.getString(CONFIG_KEY_AUDIO_DEVICE, "");
+    if (!audio_device.empty()) {
+        MNP_LOGD_OUT("Config", "audio-device = %s", audio_device.c_str());
+    }
+    int win_w = cfg.getInt(CONFIG_KEY_WINDOW_WIDTH, 0);
+    int win_h = cfg.getInt(CONFIG_KEY_WINDOW_HEIGHT, 0);
+    if (cli_w > 0) win_w = cli_w;  // CLI 覆盖配置
+    if (cli_h > 0) win_h = cli_h;
+
+    startupTick("config_load");
+
+    // 【P4.4】插件管理器：--plugin 强制项 + MNP_PLUGINS 环境 + 默认目录
+    jishi::core::plugin::PluginManager plugins;
+    for (const std::string& p : forced_plugins) {
+        plugins.loadOne(p);
+    }
+    plugins.loadFromEnvironment();
+    if (!plugins.empty()) {
+        fprintf(stderr, "[IPC] %zu plugin(s) active\n", plugins.count());
+    }
+    // 【#76 定段】config_load→playlist_built 这段实测有 265~470ms 落在"静置后首启"上，
+    //   而两个累计 tick 之间混着插件目录扫描、Playlist 构建与几个 setter。这一刀把它劈成
+    //   "插件段/目录首触"与"其余"，一轮就能看出是哪半段在花钱。
+    startupTick("plugins_done");
+
+    // 【媒体层】构建播放列表：原生宿主与 Qt 共用 mnp_media（不再有第二份列表实现）
+    MnpMediaList* media_list = mnp_media_create();
+    if (!media_list) {
+        MNP_LOGE_ERR("ERROR", "media list create failed");
+        SDL_Quit();
+        return 1;
+    }
+    std::string forced_subtitle;
+    int repeat_mode = MNP_MEDIA_REPEAT_OFF;
+    {
+        // 循环模式：CLI --loop 优先，否则取配置（none/list/single）
+        std::string cli_loop;
+        for (const std::string& arg : media_args) {
+            if (arg.rfind("--loop=", 0) == 0) {
+                cli_loop = arg.substr(7);
+            }
+        }
+        std::string m = !cli_loop.empty() ? cli_loop : cfg.getString("loop", "none");
+        if (m == "list") repeat_mode = MNP_MEDIA_REPEAT_LIST;
+        else if (m == "single") repeat_mode = MNP_MEDIA_REPEAT_ONE;
+    }
+    for (const std::string& arg : media_args) {
+        if (arg.rfind("--loop=", 0) == 0) {
+            continue;
+        }
+        if (mnp_media_is_playlist_file(arg.c_str())) {
+            int n = mnp_media_load_m3u(media_list, arg.c_str());
+            if (n < 0) {
+                fprintf(stderr, "[Playlist] M3U load failed rc=%d: %s\n", n,
+                        arg.c_str());
+            } else {
+                printf("[Playlist] M3U loaded %d item(s): %s\n", n, arg.c_str());
+            }
+        } else if (mnp_media_add(media_list, arg.c_str()) < 0) {
+            fprintf(stderr, "[Playlist] add failed: %s\n", arg.c_str());
+        }
+    }
+    mnp_media_set_repeat(media_list, repeat_mode);
+    if (mnp_media_count(media_list) == 0) {
+        MNP_LOGE_ERR("ERROR", "No media file provided!");
+        mnp_media_destroy(media_list);
+        SDL_Quit();
+        return 1;
+    }
+    if (mnp_media_current(media_list) < 0) {
+        mnp_media_set_current(media_list, 0);
+    }
+    {
+        const int n = mnp_media_count(media_list);
+        const int cur = mnp_media_current(media_list);
+        MNP_LOGD_OUT("Playlist", "=== Playlist (size=%d, current=%d, repeat=%d) ===",
+                     n, cur, mnp_media_get_repeat(media_list));
+        for (int i = 0; i < n; ++i) {
+            char title[1024] = {0};
+            mnp_media_get_title(media_list, i, title, sizeof(title));
+            MNP_LOGD_OUT("Playlist", "%s %d: %s", i == cur ? ">>>" : "   ", i + 1,
+                         title);
+        }
+        MNP_LOGD_OUT("Playlist", "============================================");
+    }
+    // 【#76 定段第二刀】playlist_built 这个 tick 打在 AsyncPipeline 构造**之后**，所以它的
+    //   名字并不说明它的内容：上一轮 281ms 的停顿究竟是建列表还是建管线，看不出来。
+    //   这里补两个点把它劈开（只在 MNP_STARTUP_PROFILE=1 时打印）。
+    startupTick("playlist_ready");
+
+    // 【媒体层】历史/续播：内核只播当前 URL，不读配置、不落盘进度。
+    // main 负责"上次播到哪"，并通过 setStartPosition 把起始位置交给内核。
+    MnpMediaHistory* media_hist =
+        mnp_media_history_create(mediaHistoryPath().c_str());
+    std::string hist_url;
+    double hist_pos = 0.0;
+    if (media_hist) {
+        char hb[4096] = {0};
+        double hp = 0.0;
+        if (mnp_media_history_get(media_hist, hb, sizeof(hb), &hp) == 1) {
+            hist_url = hb;
+            hist_pos = hp;
+            MNP_LOGD_ERR("Media", "history: %s @ %.1fs",
+                         hist_url.c_str(), hist_pos);
+        }
+    }
+    const bool crash_resume = !crash_notice.empty();
+    const bool auto_resume_cfg = cfg.getInt("auto_resume", 0) != 0;
+
+    // 【修改343】切台复用同一管线：窗口/渲染器/控制条/列表面板不重建。
+    // 只有首次启动、后端回退、加载失败才换新实例。
+    std::atomic<int> nav_req{0};
+    std::unique_ptr<jishi::pipeline::AsyncPipeline> pipeline_holder;
+    bool build_new_pipeline = true;
+
+    // 【P3.5】顺序播放循环：EOF → 下一曲；用户退出（ESC/关窗）→ 终止全部
+    while (true) {
+        // 【信号收尾】信号若落在 load/上一曲收尾期间（此刻没有管线可通知），
+        // 在这里收口：不再起下一曲，直接走 main 的正常清理路径
+        if (g_quit_sig != 0) {
+            break;
+        }
+
+        const int current_index = mnp_media_current(media_list);
+        const std::string item_path = mediaUrlAt(media_list, current_index);
+        if (item_path.empty()) break;
+        MNP_LOGI_OUT("Playlist", "(%d/%d) playing: %s", current_index + 1,
+                     mnp_media_count(media_list), item_path.c_str());
+
+        // 【修改343】同一实例换源：load/start 二次进入，窗口与面板保留
+        nav_req.store(0);
+        if (!pipeline_holder) build_new_pipeline = true;
+        if (build_new_pipeline) {
+            build_new_pipeline = false;
+            pipeline_holder =
+                std::make_unique<jishi::pipeline::AsyncPipeline>(&osd_manager);
+            startupTick("pipeline_ctor");
+            jishi::pipeline::AsyncPipeline* raw = pipeline_holder.get();
+            // 【媒体边界】next/prev 由媒体层（本函数的 playlist）处理：控制器
+            // 只把意图转给 handler；handler 停当前会话，列表循环再选下一条 URL。
+            raw->setMediaNavHandler([raw, &nav_req](int delta) {
+                nav_req.store(delta);
+                raw->requestStopPlayback();
+            });
+            // 【#81】"这是回退后的会话"必须由 main 在构造处交给它
+            raw->setFirstFrameRetryUsed(ffwd_used);
+            raw->setPluginManager(&plugins);  // 【P4.4】注入插件总线（load 前生效）
+            // 【T6-①】拖放与 loadfile 文本命令汇入播放列表：插在"当前之后"，
+            // 因此正在播的这首播完就接到；不重启管线、不打断当前播放。
+            raw->setOnDroppedFile([media_list](const std::string& path) {
+                if (path.empty()) return false;
+                const int cur = mnp_media_current(media_list);
+                const int at = cur < 0 ? mnp_media_count(media_list) : cur + 1;
+                if (mnp_media_is_playlist_file(path.c_str())) {
+                    const int n =
+                        mnp_media_load_playlist_at(media_list, at, path.c_str());
+                    if (n > 0) {
+                        printf("[Playlist] playlist expanded: +%d (size=%d)\n", n,
+                               mnp_media_count(media_list));
+                        fflush(stdout);
+                        return true;
+                    }
+                    fprintf(stderr, "[Playlist] playlist empty/unreadable: %s\n",
+                            path.c_str());
+                    return false;
+                }
+                const int rc = cur < 0 ? mnp_media_add(media_list, path.c_str())
+                                       : mnp_media_insert(media_list, at, path.c_str());
+                if (rc < 0) return false;
+                printf("[Playlist] size=%d after insert\n",
+                       mnp_media_count(media_list));
+                fflush(stdout);
+                return true;
+            });
+            // 【修改341】控制条播放列表面板：读标题/当前项；选中项由宿主切歌
+            raw->setPlaylistSource(
+                [media_list](std::vector<std::string>* titles, int* current) {
+                    if (!titles) return false;
+                    const int n = mnp_media_count(media_list);
+                    titles->clear();
+                    if (n <= 0) return false;
+                    titles->reserve((size_t)n);
+                    for (int i = 0; i < n; ++i) {
+                        char t[512] = {0};
+                        if (mnp_media_get_title(media_list, i, t, sizeof(t)) < 0 ||
+                            !t[0]) {
+                            titles->push_back("?");
+                        } else {
+                            titles->push_back(t);
+                        }
+                    }
+                    if (current) *current = mnp_media_current(media_list);
+                    return true;
+                });
+            raw->setPlaylistSelect([raw, media_list, &nav_req](int index) {
+                if (mnp_media_set_current(media_list, index) < 0) return;
+                nav_req.store(2);   // 2=已指定当前项，main 不再自动推进
+                raw->requestStopPlayback();
+            });
+            if (seek_stress > 0) {
+                raw->setSeekStress(seek_stress);  // 【缺陷修复】seek 键压测（门禁）
+            }
+            if (win_w > 0 && win_h > 0) {
+                raw->setWindowSize(win_w, win_h);  // 【P3.6】窗口几何（须在 load 前）
+            }
+            if (!adapter_req.empty()) {
+                raw->setGpuAdapter(adapter_req);   // 【#46】须在 load 前
+                MNP_LOGD_OUT("Config", "--gpu-adapter=%s", adapter_req.c_str());
+            }
+            if (!hwdec_req.empty()) {
+                // 【T6-④】解析已在参数阶段验过，这里只取枚举值（须在 load 前）
+                jishi::core::HwBackend hb = jishi::core::HwBackend::AUTO;
+                if (jishi::core::hwBackendFromName(hwdec_req.c_str(), &hb)) {
+                    raw->setHwBackend(hb);
+                }
+            }
+        }
+        jishi::pipeline::AsyncPipeline& pipeline = *pipeline_holder;
+
+        startupTick("playlist_built");
+        if (!pipeline.load(item_path)) {
+            // 【#66 后端回退·初始化失败这一支】"这一档后端在这台机器上建不起来"不能等于
+            // "播放器不放"。只在**默认路径**上自动换 gl 重开：用户写了 --backend 或配置里
+            // 固定了后端就尊重它（那种情况下静默换后端才是错），把失败如实报出来。
+            if (pipeline.rendererInitFailed() && !ffwd_used && !user_pinned_backend) {
+                ffwd_used = true;
+                fprintf(stderr, "[Pipeline] %s 渲染器初始化失败 => 本条媒体改用 gl 重开\n",
+                        getenv("RENDER_BACKEND") ? getenv("RENDER_BACKEND") : "-");
+                fflush(stderr);
+                ffwd_notice = "默认后端不可用：已自动改用 gl";
+                mnp_setenv("RENDER_BACKEND", "gl");
+                pipeline_holder.reset();
+                build_new_pipeline = true;
+                continue;   // 不推进播放列表：重播同一条
+            }
+            MNP_LOGE_ERR("ERROR", "Failed to load video file: %s", item_path.c_str());
+            pipeline_holder.reset();
+            build_new_pipeline = true;
+            if (mnp_media_next(media_list) < 0) break;
+            continue;  // 单文件加载失败 → 跳到下一曲
+        }
+
+        // 字幕（【P3.2】多外挂）：--subtitle 可重复指定；否则按视频文件名
+        // 自动探测全部候选（同基名 .srt/.ass/.ssa/.sub）。
+        // 第一个加载并激活，其余注册待切换（T 键循环）。
+        std::vector<std::string> subtitle_files = forced_subtitles;
+        if (subtitle_files.empty()) {
+            size_t last_dot = item_path.find_last_of('.');
+            if (last_dot != std::string::npos) {
+                std::string base_path = item_path.substr(0, last_dot);
+                const char* subtitle_exts[] = {".srt", ".ass", ".ssa", ".sub"};
+                for (const char* ext : subtitle_exts) {
+                    std::string candidate = base_path + ext;
+                    FILE* f = fopen(candidate.c_str(), "r");
+                    if (f) {
+                        fclose(f);
+                        subtitle_files.push_back(candidate);
+                        MNP_LOGD_ERR("Diag", "Auto-detected subtitle: %s",
+                                     candidate.c_str());
+                    }
+                }
+            }
+        }
+        for (size_t si = 0; si < subtitle_files.size(); ++si) {
+            if (si == 0) {
+                pipeline.loadSubtitle(subtitle_files[si]);  // 首个：加载并激活
+            } else {
+                pipeline.addSubtitle(subtitle_files[si]);   // 其余：注册待切换
+            }
+        }
+        // 【修改320】没有字幕时不加载 /dev/null 占位符：旧行为会打印一次假的
+        // "Failed to open subtitle file: /dev/null"，还会注册一条幽灵字幕。
+        pipeline.setVolume(volume);  // 【P3.6】配置音量
+
+        // 【P3.3】音频输出设备：播放开始前设定，首次 start() 时按此名打开设备
+        if (!audio_device.empty()) {
+            pipeline.setAudioDevice(audio_device);
+        }
+
+        // 【P4.4】当前文件（崩溃处理器写入现场用）
+        snprintf(g_current_file, sizeof(g_current_file), "%s", item_path.c_str());
+        // 【媒体层】续播策略在这里：URL 匹配 + 位置窗口，再把起点交给内核。
+        const bool allow_resume = cli_resume || crash_resume || auto_resume_cfg;
+        if (media_hist && allow_resume && !hist_url.empty() &&
+            hist_url == item_path) {
+            const double dur = pipeline.getDuration();
+            if (hist_pos > 5.0 && dur > 10.0 && hist_pos < dur - 5.0) {
+                pipeline.setStartPosition(hist_pos);
+                fprintf(stderr, "[Media] resume %s at %.1fs\n",
+                        item_path.c_str(), hist_pos);
+            }
+        }
+        if (!crash_notice.empty()) {
+            pipeline.setStartupNotice(crash_notice);  // 首次启动提示异常退出
+            crash_notice.clear();
+        }
+        if (!ffwd_notice.empty()) {
+            // 换过后端必须让用户看见"现在播的是回退路径"：画面突然正常了而原因被藏起来，
+            // 就是修改129/155 那条"静默降级最贵"的老形状。
+            pipeline.setStartupNotice(ffwd_notice);
+            ffwd_notice.clear();
+        }
+
+        startupTick("pipeline_loaded");
+        // 【修复 2026-10-17】启动 OSD 移到首帧呈现后显示（见 releaseAudioGateAfterFirstPresent）：
+        // showOsd 的过期时间从调用时刻起算，而冷启动到首帧 ~3s > OSD 时限 2s，
+        // 在这里调用 = OSD 首帧出来前就已过期 → 播放开头永远看不到播放 OSD。
+        startupTick("subtitle_ready");
+        recordHistory(item_path);  // 【P3.5】播放历史（最近 10 条，去重）
+        // 【信号收尾】把当前管线交给 SIGINT/SIGTERM 处理器；start() 返回后**立刻摘掉**：
+        // pipeline 是循环内的局部对象，离开作用域就析构，留着指针会让下一次信号打到
+        // 已释放内存上。
+        g_quit_target.store(&pipeline, std::memory_order_relaxed);
+        // SDL 的窗口/事件子系统在 pipeline.load() 里才懒初始化，可能覆盖早先装好的
+        // 处理器（SDL 自己也要 SIGINT/SIGTERM 去派 SDL_QUIT）⇒ 每次开播前重新声明一次
+        installQuitHandlers();
+        // 【媒体层】3s 节流记录历史；与内核解耦（内核不知道列表/续播）。
+        std::atomic<bool> hist_stop{false};
+        std::thread hist_thread;
+        if (media_hist) {
+            hist_thread = std::thread(
+                [&pipeline, media_hist, item_path, &hist_stop]() {
+                    while (!hist_stop.load(std::memory_order_relaxed)) {
+                        for (int i = 0;
+                             i < 30 && !hist_stop.load(std::memory_order_relaxed);
+                             ++i) {
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(100));
+                        }
+                        if (hist_stop.load(std::memory_order_relaxed)) break;
+                        const double cur = pipeline.getCurrentTime();
+                        if (cur > 0.0 && pipeline.getDuration() > 0.0) {
+                            mnp_media_history_set(media_hist, item_path.c_str(),
+                                                  cur);
+                        }
+                    }
+                });
+        }
+        // 【F2】窗口消息泵与渲染循环解耦（原生 Win32）。
+        // 为什么：拖动边框/标题栏时系统进入**模态 resize/move 循环**，旧单线程
+        // 架构下 PeekMessage+渲染+输入全在同一线程 ⇒ 拖拽期间画面/控制栏/空格
+        // 全部停摆，松开后 demux 背压再把音频拖成欠载。VLC（独立 vout 线程 +
+        // Win32 事件线程）、GStreamer d3d11videosink（独立 GThread 泵窗口消息）、
+        // MPC-HC（PresentThread）都是同一拆法：owner 线程只泵消息，渲染另起线程。
+        // 能力门控：只有窗口后端声明 supportsEventThread()（当前为 Win32 原生）
+        // 才拆；X11 无系统模态循环、SDL 有线程亲和，两者继续单线程旧路径。
+        // MNP_RENDER_THREAD=0 退回单线程（诊断/对照门禁用）。
+        static const bool render_thread_off = [] {
+            const char* s = mnp_env("MNP_RENDER_THREAD");
+            return s && s[0] == '0';
+        }();
+        if (pipeline.supportsRenderThreadSplit() && !render_thread_off) {
+            std::atomic<bool> render_done{false};
+            pipeline.setExternalWindowPump(true);
+            MNP_LOGD_ERR("Pipeline", "render thread split ON (%s): owner thread pumps messages, "
+                               "render loop on dedicated thread",
+                         backend ? backend : "-");
+            // GL 上下文先从 main 解绑：WGL 上下文同一时刻只能绑定一条线程。
+            pipeline.releaseRenderThreadContext();
+            std::thread render_thread([&pipeline, &render_done]() {
+#ifdef _WIN32
+                // WASAPI 等 COM 调用在 start() 里可能首次发生在渲染线程上：
+                // 每条使用 COM 的线程都要自报套间（与 WASAPI 后端自身一致）。
+                const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+#endif
+                pipeline.start();   // 阻塞至 EOF / 用户退出 / 切曲请求 / 终止信号
+                pipeline.releaseRenderThreadContext();
+#ifdef _WIN32
+                if (SUCCEEDED(co)) CoUninitialize();
+#endif
+                render_done.store(true, std::memory_order_release);
+            });
+            // main 只做 owner 线程的事：泵消息、等消息。不 Sleep 轮询——
+            // waitWindowEvents 在新消息到达时立即返回（Windows 默认 15.6ms
+            // 定时器粒度会让空格/尺寸响应变钝）。
+            while (!render_done.load(std::memory_order_acquire)) {
+                pipeline.pumpWindowEvents();
+                if (render_done.load(std::memory_order_acquire)) break;
+                pipeline.waitWindowEvents(4);
+            }
+            render_thread.join();
+            // 渲染线程已退出，上下文交回 main：换台/下次 load/cleanup 仍在
+            // 创建窗口的线程上做（Win32 窗口 API 的线程归属不变）。
+            pipeline.adoptCurrentThreadContext();
+        } else {
+            MNP_LOGD_ERR("Pipeline", "render thread split OFF (single-thread path; %s)",
+                         render_thread_off ? "MNP_RENDER_THREAD=0"
+                                           : "window backend has no modal message loop");
+            pipeline.start();  // 单线程旧路径（X11/SDL/诊断开关）
+        }
+        hist_stop.store(true, std::memory_order_relaxed);
+        if (hist_thread.joinable()) hist_thread.join();
+        g_quit_target.store(nullptr, std::memory_order_relaxed);
+        const int req = nav_req.exchange(0);
+        // 自然播完清历史；用户退出/切曲/停摆/故障/OOM 保留现场。
+        if (media_hist && req == 0 && !pipeline.userQuitRequested() &&
+            g_quit_sig == 0 && pipeline.renderFaultReason().empty() &&
+            !pipeline.firstFrameStalled() && !pipeline.startAllocFailed()) {
+            mnp_media_history_clear(media_hist);
+            MNP_LOGD_ERR("Media", "history cleared (natural EOF)");
+        }
+
+        if (pipeline.userQuitRequested() || g_quit_sig != 0) {
+            break;  // 用户主动退出（含信号）→ 终止整个播放列表
+        }
+
+        // 【修改271】start() 内部 AVPacket 分配失败（OOM）：已收尾，按失败退出。
+        if (pipeline.startAllocFailed()) {
+            MNP_LOGE_ERR("ERROR", "启动失败：内存不足（AVPacket 分配）");
+            fflush(stderr);
+            session_exit = 1;
+            break;
+        }
+
+        // 【修改269】渲染设备移除/TDR：管线已停止本次播放并带回原因。这里明确报错
+        // 并以非零码退出，不尝试静默回退/重播——设备都可能不在了，重开只会再撞一次。
+        if (!pipeline.renderFaultReason().empty()) {
+            MNP_LOGE_ERR("ERROR", "本次会话因渲染设备丢失而终止：%s",
+                         pipeline.renderFaultReason().c_str());
+            fflush(stderr);
+            session_exit = 1;
+            break;
+        }
+
+        // 【#64 首帧看门狗】管线判定停摆 ⇒ 换后端原地重开同一条媒体，而不是让用户对着一
+        // 个静止窗口无限等。放在 userQuit 之后：用户主动退出/发信号的意图优先于我们的自动决定。
+        // 这条重开在修改162 之前是坏的：WM_DESTROY 的 PostQuitMessage 会留在**线程**队列里，
+        // 把下一场在渲染循环第一步就判成"用户退出"（0 帧、立刻收尾）——#65 在窗口层把
+        // 那颗 WM_QUIT 弹掉了，才让"自动回退"真的有资格上线。
+        // 【#82 用户决定】显式钉过后端（--backend 或配置 backend=）时**不做静默回退**：
+        // 停摆就停住并报错。这与 修改164/#66 给 rendererInitFailed 那条已经立好的规矩一致
+        //（那边早就检查了 !user_pinned_backend，这边漏了 ⇒ 同一种"尊重显式选择"在两条
+        // 回退路径上行为不同）。回退只属于默认路径。
+        if (pipeline.firstFrameStalled() && !ffwd_used && !user_pinned_backend) {
+            ffwd_used = true;
+            fprintf(stderr, "[Pipeline] 首帧超时：本条媒体改用 gl 重开（原后端=%s）\n",
+                    backend ? backend : "-");
+            fflush(stderr);
+            ffwd_notice = "首帧超时：已自动改用 gl 后端";
+            mnp_setenv("RENDER_BACKEND", "gl");
+            // 【#81】"下一次是回退后的会话"由上面构造处的 setFirstFrameRetryUsed(ffwd_used)
+            // 交给新管线——这里不要再设第二次（对象每场全新构造，挂在这里反而会被丢掉）。
+            pipeline_holder.reset();
+            build_new_pipeline = true;
+            continue;   // 不推进播放列表：重播同一条
+        }
+        if (pipeline.firstFrameStalled()) {
+            // 【#81】这条从"写了但不可达"变成真会走到：回退后的会话现在也会声明停摆。
+            // 【#82】它现在有第二个入口：用户钉了后端 ⇒ 不回退，直接走到这里收口。
+            // 两种来路的措辞必须分开——对钉过卡的人说"已回退过一次"是假的（从没回退过）。
+            // 后端名走 render_backend.h 那张表：`backend` 是 CLI 上那一个词，回退之后它早就
+            // 不是真相了（实测第一版就在这里把实际在跑的 gl 打印成了 d3d11）。
+            const char* now = jishi::render::renderBackendIsD3D11() ? "d3d11"
+                              : (jishi::render::renderBackendIsGl() ? "gl"
+                                                                    : (backend ? backend : "-"));
+            fprintf(stderr, "[Pipeline] 首帧超时%s ⇒ 停止本次运行（后端=%s）\n",
+                    ffwd_used ? "且已回退过一次" : "（用户指定后端，不做静默回退）", now);
+            fflush(stderr);
+            session_exit = 1;   // 非零退出：静默 return 0 会让脚本/门禁把"一帧都没画"读成"正常播完"
+            break;
+        }
+        // 【#84】"流读到了结尾"不等于"用户看见了画面"。这一条走的是自然 EOF 路径，
+        // 所以停摆分支（要求 firstFrameStalled()）接不住它：帧从来没进过渲染队列时，
+        // 背压消失 ⇒ demux 一路冲到文件尾 ⇒ 管线报 natural EOF、进程 rc=0。
+        // 这里把它记成失败但**不打断播放列表**（这一条确实已经读完了），退出码留给最后。
+        if (pipeline.zeroPresentation()) {
+            MNP_LOGE_ERR("ERROR", "本次会话 0 帧呈现（有视频流、非无头）"
+                         "——文件读到了结尾但屏幕上什么都没有，按失败处理");
+            fflush(stderr);
+            session_exit = 1;
+        }
+
+        // 【P3.5】PGUP/PGDN 切曲请求优先于自然推进（req 已在 start 返回后取走）
+        if (req == 2) {
+            continue;   // 【修改341】播放列表面板指定了当前项：按已设置的 current 重开
+        }
+        if (req < 0) {
+            mnp_media_prev(media_list);  // 已是首项（repeat OFF）返回 -1：原地重播
+            continue;
+        }
+        if (mnp_media_next(media_list) < 0) {
+            // 【修改341】用户显式点“下一频道”但已是末项：停在本条重播，
+            // 不能像自然播完那样退出整个播放器
+            if (req > 0) {
+                printf("[Playlist] already last item; staying on current\n");
+                fflush(stdout);
+                continue;
+            }
+            break;  // 列表播完（不循环）
+        }
+    }
+
+    // 清理资源
+    if (media_hist) {
+        mnp_media_history_destroy(media_hist);
+        media_hist = nullptr;
+    }
+    mnp_media_destroy(media_list);
+    plugins.shutdown("app exit");  // 【P4.4】逆序卸载插件（引擎仍在，安全回调）
+    SDL_Quit();
+
+    return session_exit;   // 【#81/#84】只有"回退后仍停摆"或"0 帧呈现的播完"会置非零
+}
