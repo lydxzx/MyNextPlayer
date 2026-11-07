@@ -24,9 +24,11 @@ ZIP="$DEST/ffmpeg-win64.zip"
 
 mkdir -p "$DEST"
 
-if [ -d "$DEST/$PKG_NAME/include" ] && [ -d "$DEST/$PKG_NAME/lib" ]; then
-    echo "FFmpeg 已存在：$DEST/$PKG_NAME（如需重装请先删除该目录）"
+if [ -d "$DEST/$PKG_NAME/include" ] && [ -d "$DEST/$PKG_NAME/lib" ] && [ -d "$DEST/$PKG_NAME/bin" ]; then
+    echo "FFmpeg 已存在（含 bin）：$DEST/$PKG_NAME"
 else
+    # 仓库只提交 include/ 与 lib/，bin/（DLL）需由本脚本下载补齐，
+    # 否则构建出的 exe 会在运行期找不到 avcodec-*.dll。
     if [ ! -f "$ZIP" ]; then
         echo "下载 $PKG_URL"
         curl -L --fail -o "$ZIP" "$PKG_URL"

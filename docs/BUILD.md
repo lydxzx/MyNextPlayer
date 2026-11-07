@@ -27,11 +27,13 @@ C:\vcpkg\vcpkg.exe install `
   vulkan-loader:x64-windows-static-md
 
 # 2) FFmpeg 9.0 预编译包（BtbN win64-gpl-shared，含 include + .lib）
-#    scripts/fetch_ffmpeg_win.sh 负责下载、SHA256 校验、解压到
+#    仓库只带 include/ 与 lib/，bin/（运行时 DLL）由脚本下载补齐；
+#    脚本同时做 SHA256 校验，解压到
 #    third_party/ffmpeg-win/ffmpeg-n9.0-latest-win64-gpl-shared-9.0/
+#    注意：PowerShell 里通常没有 bash，请在 WSL 或 Git Bash 中执行：
 bash scripts/fetch_ffmpeg_win.sh
 
-# 3) 运行时 DLL（构建后复制到 exe 同目录）
+# 3) 运行时 DLL（构建完后再执行一次上面的脚本，或手动复制）
 #    copy third_party\ffmpeg-win\ffmpeg-n9.0-latest-win64-gpl-shared-9.0\bin\*.dll build-win\Release\
 ```
 
