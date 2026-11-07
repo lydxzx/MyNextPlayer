@@ -16,11 +16,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PKG_NAME="ffmpeg-n9.0-latest-win64-gpl-shared-9.0"
-PKG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/${PKG_NAME}.zip"
-PKG_SHA256="0FD38515F7DD366980DC49CEAFECE254F21257445DC754CDDE2FB4F525E3C0E7"
+PKG_ASSET="ffmpeg-n9.0.2-48-gd4070a14ce-win64-gpl-shared-9.0.zip"
+# 固定到不可变的 autobuild 标签：BtbN 的 latest 是滚动地址，内容每天变，
+# 无法用于可复现构建。
+PKG_TAG="autobuild-2026-11-07-12-47"
+PKG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/${PKG_TAG}/${PKG_ASSET}"
+PKG_SHA256="43F3DA864A1BDFC89926FA250183593C301CED599F22AD5BFCB3D18D45CAEB3F"
 
 DEST="$PROJECT/third_party/ffmpeg-win"
-ZIP="$DEST/ffmpeg-win64.zip"
+ZIP="$DEST/$PKG_ASSET"
 
 mkdir -p "$DEST"
 
@@ -43,7 +47,28 @@ else
     fi
 
     echo "解压到 $DEST"
-    unzip -q -o "$ZIP" -d "$DEST"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -q -o "$ZIP" -d "$DEST"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$ZIP" "$DEST"
+    else
+        echo "需要 unzip 或 python3 才能解压 $ZIP" >&2
+        exit 1
+    fi
+
+    # 上游解压目录带具体构建号；仓库和 CMake 使用固定目录名，
+    # 这里把各子目录并入规范目录后删掉多余目录。
+    SRC_DIR="$DEST/${PKG_ASSET%.zip}"
+    if [ ! -d "$SRC_DIR" ]; then
+        SRC_DIR="$(find "$DEST" -maxdepth 1 -type d -name 'ffmpeg-*' ! -name "$PKG_NAME" | head -1)"
+    fi
+    if [ -n "$SRC_DIR" ] && [ -d "$SRC_DIR" ] && [ "$SRC_DIR" != "$DEST/$PKG_NAME" ]; then
+        mkdir -p "$DEST/$PKG_NAME"
+        for part in include lib bin LICENSE.txt; do
+            [ -e "$SRC_DIR/$part" ] && cp -a "$SRC_DIR/$part" "$DEST/$PKG_NAME/"
+        done
+        rm -rf "$SRC_DIR"
+    fi
 fi
 
 # shared 构建运行时需要 bin/*.dll 与 exe 同目录
