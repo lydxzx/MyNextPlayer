@@ -33,16 +33,26 @@ if [ -d "$DEST/$PKG_NAME/include" ] && [ -d "$DEST/$PKG_NAME/lib" ] && [ -d "$DE
 else
     # 仓库只提交 include/ 与 lib/，bin/（DLL）需由本脚本下载补齐，
     # 否则构建出的 exe 会在运行期找不到 avcodec-*.dll。
-    if [ ! -f "$ZIP" ]; then
+    download() {
         echo "下载 $PKG_URL"
-        curl -L --fail -o "$ZIP" "$PKG_URL"
-    fi
+        # 断点续传 + 重试：大文件在弱网下容易中断
+        curl -L --fail --retry 5 --retry-delay 3 --retry-all-errors -C - -o "$ZIP" "$PKG_URL"
+    }
+
+    [ -f "$ZIP" ] || download
 
     echo "校验 SHA256 ..."
     ACTUAL="$(sha256sum "$ZIP" | awk '{print toupper($1)}')"
     if [ "$ACTUAL" != "$PKG_SHA256" ]; then
+        # 常见原因：上次下载中断留下残包。删掉重下一次再判。
+        echo "校验不符（可能是残包），重新下载 ..."
+        rm -f "$ZIP"
+        download
+        ACTUAL="$(sha256sum "$ZIP" | awk '{print toupper($1)}')"
+    fi
+    if [ "$ACTUAL" != "$PKG_SHA256" ]; then
         echo "校验失败：期望 $PKG_SHA256，实际 $ACTUAL" >&2
-        echo "删除 $ZIP 后重试，或确认上游包是否已变更（变更需同步更新本脚本与 THIRD_PARTY_NOTICES.md）" >&2
+        echo "确认上游包是否已变更（变更需同步更新本脚本与 THIRD_PARTY_NOTICES.md）" >&2
         exit 1
     fi
 
