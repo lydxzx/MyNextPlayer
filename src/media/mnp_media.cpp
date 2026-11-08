@@ -5,6 +5,7 @@
 #include "media/mnp_media.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
 namespace {
@@ -98,59 +101,152 @@ std::string trim_cr(std::string s) {
     return s;
 }
 
-std::string lower_copy(std::string s) {
-    for (char& c : s) {
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    }
-    return s;
+// 去掉行首尾空白（含制表符与行尾 CR）。真实清单里常见缩进，缩进不能算进路径。
+std::string trim_space(const std::string& s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) --e;
+    return s.substr(b, e - b);
 }
 
-bool has_playlist_ext(const std::string& path) {
-    const std::string low = lower_copy(path);
-    auto ends = [&](const char* ext) {
-        const size_t n = std::strlen(ext);
-        return low.size() >= n && low.compare(low.size() - n, n, ext) == 0;
-    };
-    return ends(".m3u") || ends(".m3u8") || ends(".txt");
+// 单行条目本身就是网络地址时，不按"相对清单目录"解析。
+bool has_url_scheme(const std::string& s) {
+    static const char* const kSchemes[] = {"http://",  "https://", "udp://",
+                                           "rtp://",   "rtsp://",  "mms://",
+                                           "file://"};
+    for (const char* scheme : kSchemes) {
+        const size_t n = std::strlen(scheme);
+        if (s.size() >= n && s.compare(0, n, scheme) == 0) return true;
+    }
+    return false;
+}
+
+// #EXTINF 的标题在第一个**引号外**逗号之后：tvg-id="a,b" 里的逗号不是分隔符。
+std::string extinf_title(const std::string& line) {
+    bool quoted = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (c == '"') {
+            quoted = !quoted;
+        } else if (c == ',' && !quoted) {
+            return line.substr(i + 1);
+        }
+    }
+    return std::string();
+}
+
+// 清单规模上限：超限整体拒绝（不静默截断），避免把任意大文本/二进制噪声
+// 当作清单吃进列表。取值只挡异常输入，远高于真实 IPTV 清单。
+constexpr std::uintmax_t kPlaylistMaxBytes = 16u * 1024u * 1024u;  // 16 MiB
+constexpr size_t kPlaylistMaxLineBytes = 8u * 1024u;               // 8 KiB
+constexpr size_t kPlaylistMaxEntries = 100000u;                    // 10 万条
+
+enum class ParseStatus {
+    Ok,
+    IoError,         // 打不开 / 读失败
+    FileTooLarge,    // 清单文件超过 kPlaylistMaxBytes
+    LineTooLong,     // 单行超过 kPlaylistMaxLineBytes
+    TooManyEntries,  // 条目数超过 kPlaylistMaxEntries
+};
+
+// 控制字符（除制表符）说明这是二进制内容，不是清单条目。
+bool has_control_char(const std::string& s) {
+    for (unsigned char c : s) {
+        if (c < 0x20 && c != '\t') return true;
+    }
+    return false;
 }
 
 // 解析 m3u/m3u8/纯文本清单：每行一个地址；#EXTINF 标题；相对路径按清单目录解析。
-bool parse_playlist_file(const char* path, std::vector<MediaEntry>* out) {
-    if (!path || !path[0] || !out) return false;
+// 扩展名不参与判定——能不能当清单看由调用方（mnp_media_is_playlist_file）按内容决定。
+ParseStatus parse_playlist_file(const char* path, std::vector<MediaEntry>* out) {
+    if (!path || !path[0] || !out) return ParseStatus::IoError;
     const std::filesystem::path list_path = pathFromUtf8(path);
+
+    std::error_code ec;
+    const std::uintmax_t bytes = std::filesystem::file_size(list_path, ec);
+    if (!ec && bytes > kPlaylistMaxBytes) return ParseStatus::FileTooLarge;
+
     std::ifstream f(list_path, std::ios::binary);
-    if (!f) return false;
+    if (!f) return ParseStatus::IoError;
 
     const std::filesystem::path base = list_path.parent_path();
-    std::string line;
+    std::string raw;
     std::string pending_title;
-    while (std::getline(f, line)) {
-        line = trim_cr(line);
+    while (std::getline(f, raw)) {
+        if (raw.size() > kPlaylistMaxLineBytes) return ParseStatus::LineTooLong;
+        std::string line = trim_space(raw);
         if (line.size() >= 3 && (unsigned char)line[0] == 0xEF &&
             (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) {
-            line.erase(0, 3);   // UTF-8 BOM
+            line = trim_space(line.substr(3));   // UTF-8 BOM
         }
         if (line.empty()) continue;
-        if (line.rfind("#EXTINF:", 0) == 0) {
-            const size_t comma = line.find(',');
-            if (comma != std::string::npos) {
-                pending_title = line.substr(comma + 1);
-            } else {
-                pending_title.clear();
-            }
+        if (line.rfind("#EXTINF", 0) == 0) {
+            pending_title = trim_space(extinf_title(line));
             continue;
         }
-        if (line[0] == '#') continue;
-        std::filesystem::path entry = pathFromUtf8(line);
-        if (line.find("://") == std::string::npos && entry.is_relative() &&
-            !base.empty()) {
-            entry = base / entry;
+        if (line[0] == '#') continue;   // #EXTM3U / #EXTVLCOPT / 普通注释
+        if (has_control_char(line)) continue;   // 二进制噪声不当作条目
+        if (out->size() >= kPlaylistMaxEntries) return ParseStatus::TooManyEntries;
+        if (has_url_scheme(line)) {
+            out->push_back({line, pending_title});
+        } else {
+            std::filesystem::path entry = pathFromUtf8(line);
+            if (entry.is_relative() && !base.empty()) entry = base / entry;
+            out->push_back({entry.u8string(), pending_title});
         }
-        out->push_back({entry.u8string(), pending_title});
         pending_title.clear();
     }
-    if (!f.eof() && f.fail()) return false;
-    return true;
+    if (!f.eof() && f.fail()) return ParseStatus::IoError;
+    return ParseStatus::Ok;
+}
+
+// 解析状态 → 公开错误码：IO 失败与"超限拒收"分开，宿主日志能给出确定原因。
+int parse_status_error(ParseStatus st) {
+    switch (st) {
+        case ParseStatus::Ok: return MNP_MEDIA_OK;
+        case ParseStatus::IoError: return MNP_MEDIA_ERR_IO;
+        default: return MNP_MEDIA_ERR_LIMIT;
+    }
+}
+
+// 读文件头部按行判定"内容像不像清单"（扩展名完全不看）：
+//   - 出现 #EXTM3U / #EXTINF 标记 ⇒ 是清单；
+//   - 整份头部是纯文本、且至少有一行是受支持的 URL ⇒ 是清单；
+//   - 第一行实质内容既不是标记也不是 URL ⇒ 不是清单（二进制媒体首行含控制字符、
+//     .srt 首行是序号，都会在这里判负）。
+bool looks_like_playlist(const std::string& path) {
+    std::ifstream f(pathFromUtf8(path), std::ios::binary);
+    if (!f) return false;
+    std::string head(65536, '\0');
+    f.read(&head[0], static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<size_t>(f.gcount()));
+    if (head.empty()) return false;
+
+    bool has_url = false;
+    size_t pos = 0;
+    while (pos < head.size()) {
+        size_t nl = head.find('\n', pos);
+        const size_t end = (nl == std::string::npos) ? head.size() : nl;
+        std::string line = trim_space(head.substr(pos, end - pos));
+        pos = (nl == std::string::npos) ? head.size() : nl + 1;
+        if (line.size() >= 3 && (unsigned char)line[0] == 0xEF &&
+            (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) {
+            line = trim_space(line.substr(3));
+        }
+        if (line.empty()) continue;
+        if (line.rfind("#EXTM3U", 0) == 0 || line.rfind("#EXTINF", 0) == 0) {
+            return true;
+        }
+        if (line[0] == '#') continue;
+        for (unsigned char c : line) {
+            if (c < 0x20 && c != '\t') return false;   // 二进制 ⇒ 不是清单
+        }
+        if (!has_url_scheme(line)) return false;       // 首行实质内容不是地址
+        has_url = true;
+    }
+    return has_url;
 }
 
 }  // namespace
@@ -228,7 +324,8 @@ int mnp_media_add_titled(MnpMediaList* list, const char* url,
 int mnp_media_load_m3u(MnpMediaList* list, const char* path) {
     if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
     std::vector<MediaEntry> added;
-    if (!parse_playlist_file(path, &added)) return MNP_MEDIA_ERR_IO;
+    const ParseStatus st = parse_playlist_file(path, &added);
+    if (st != ParseStatus::Ok) return parse_status_error(st);
 
     auto* im = impl_of(list);
     std::lock_guard<std::mutex> lk(im->mu);
@@ -250,23 +347,15 @@ int mnp_media_is_playlist_file(const char* path) {
     // mnp_media_load_m3u 用本地文件路径打开必然失败 → "No media file provided"。
     // URL 交给媒体层（AsyncPipeline 会先抓 master、再选 variant 给 lavf）。
     if (p.rfind("http://", 0) == 0 || p.rfind("https://", 0) == 0) return 0;
-    if (has_playlist_ext(p)) return 1;
-    std::ifstream f(pathFromUtf8(p), std::ios::binary);
-    if (!f) return 0;
-    char head[64] = {0};
-    f.read(head, sizeof(head) - 1);
-    const char* s = head;
-    if ((unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB &&
-        (unsigned char)s[2] == 0xBF) {
-        s += 3;
-    }
-    return std::strncmp(s, "#EXTM3U", 7) == 0 ? 1 : 0;
+    // 只看内容：扩展名不参与判定，.txt 与 .m3u 的判定结果必须一致。
+    return looks_like_playlist(p) ? 1 : 0;
 }
 
 int mnp_media_load_playlist_at(MnpMediaList* list, int index, const char* path) {
     if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
     std::vector<MediaEntry> added;
-    if (!parse_playlist_file(path, &added)) return MNP_MEDIA_ERR_IO;
+    const ParseStatus st = parse_playlist_file(path, &added);
+    if (st != ParseStatus::Ok) return parse_status_error(st);
     auto* im = impl_of(list);
     std::lock_guard<std::mutex> lk(im->mu);
     if (index < 0 || index > static_cast<int>(im->items.size())) {
@@ -654,6 +743,11 @@ int mnp_media_history_set(MnpMediaHistory* h, const char* url,
     f << pbuf << "\n";
     f << im->url << "\n";
     if (!f) return MNP_MEDIA_ERR_IO;
+    f.close();
+#ifndef _WIN32
+    // 历史里存的是带查询串的完整地址：文件只给属主读写。
+    chmod(im->path.c_str(), 0600);
+#endif
     return MNP_MEDIA_OK;
 }
 

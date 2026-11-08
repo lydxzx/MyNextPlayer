@@ -18,8 +18,10 @@
 #include <system_error>
 
 #ifdef _WIN32
+#include <io.h>
 #include <process.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -36,6 +38,8 @@ struct Entry {
 };
 
 inline constexpr size_t kRingCap = 8192;
+// 单个日志文件上限 8MB：长时间播放时滚动一份 <name>.1，避免无限增长。
+inline constexpr long long kLogMaxBytes = 8LL * 1024 * 1024;
 
 inline std::atomic<int>& levelRef() { static std::atomic<int> v{static_cast<int>(Level::Info)}; return v; }
 inline std::atomic<bool>& ringEnabledRef() { static std::atomic<bool> v{true}; return v; }
@@ -44,6 +48,10 @@ inline std::mutex& mutexRef() { static std::mutex m; return m; }
 inline std::deque<Entry>& ringRef() { static std::deque<Entry> r; return r; }
 inline std::ofstream& fileRef() { static std::ofstream f; return f; }
 inline std::string& filePathRef() { static std::string p; return p; }
+inline std::string& fileHeaderRef() { static std::string h; return h; }
+inline long long& fileBytesRef() { static long long n = 0; return n; }
+inline bool& fileOpenedRef() { static bool b = false; return b; }
+inline bool& headerWrittenRef() { static bool b = false; return b; }
 inline std::chrono::steady_clock::time_point& startRef() {
     static std::chrono::steady_clock::time_point t{};
     return t;
@@ -68,6 +76,109 @@ inline Level parseLevel(const char* s) {
     return Level::Info;
 }
 
+// 平台差异之一：日志目录按系统规范取，不硬编码用户路径。
+//   Windows: %LOCALAPPDATA%\MyNextPlayer\logs\
+//   Linux  : $XDG_STATE_HOME/MyNextPlayer/logs/，未设置回落 ~/.local/state/...
+inline std::filesystem::path defaultLogDir() {
+#ifdef _WIN32
+    const char* lad = std::getenv("LOCALAPPDATA");
+    std::error_code ec;
+    const std::filesystem::path base =
+        (lad && *lad) ? std::filesystem::path(lad)
+                      : std::filesystem::temp_directory_path(ec);
+    return base / "MyNextPlayer" / "logs";
+#else
+    const char* xdg = std::getenv("XDG_STATE_HOME");
+    std::error_code ec;
+    std::filesystem::path base;
+    if (xdg && *xdg) {
+        base = std::filesystem::path(xdg);
+    } else {
+        const char* home = std::getenv("HOME");
+        base = (home && *home) ? std::filesystem::path(home)
+                               : std::filesystem::current_path(ec);
+        base /= ".local/state";
+    }
+    return base / "MyNextPlayer" / "logs";
+#endif
+}
+
+// 平台差异之二：控制台这一路是否要写。
+// Windows：GUI 双击时标准输出句柄不存在；有句柄（控制台/重定向/管道）就写。
+// Linux：TTY 或有效重定向都写——门禁脚本靠管道抓输出，不能只认 isatty。
+inline bool consoleAvailable() {
+    static const bool v = [] {
+#ifdef _WIN32
+        const intptr_t out = _get_osfhandle(_fileno(stdout));
+        const intptr_t err = _get_osfhandle(_fileno(stderr));
+        return (out != -1 && out != 0) || (err != -1 && err != 0);
+#else
+        if (isatty(STDOUT_FILENO) || isatty(STDERR_FILENO)) return true;
+        struct stat st {};
+        return fstat(STDOUT_FILENO, &st) == 0;
+#endif
+    }();
+    return v;
+}
+
+// 以下三个函数在持有 mutexRef() 时调用。
+inline void writeHeaderLocked() {
+    if (!fileRef().is_open()) return;
+    if (fileHeaderRef().empty() || headerWrittenRef()) return;
+    fileRef() << fileHeaderRef() << '\n';
+    fileBytesRef() += static_cast<long long>(fileHeaderRef().size()) + 1;
+    headerWrittenRef() = true;
+    fileRef().flush();
+}
+
+inline void rotateLocked() {
+    const std::string path = filePathRef();
+    if (path.empty()) return;
+    fileRef().close();
+    std::error_code ec;
+    const std::string rolled = path + ".1";
+    std::filesystem::remove(rolled, ec);
+    std::filesystem::rename(path, rolled, ec);
+    fileRef().open(path, std::ios::out | std::ios::app | std::ios::binary);
+    if (!fileRef().is_open()) return;
+    fileBytesRef() = 0;
+    headerWrittenRef() = false;
+    writeHeaderLocked();   // 新文件仍以构建标识开头
+}
+
+inline void openLogFileLocked(const char* buildLine) {
+    if (buildLine && *buildLine) fileHeaderRef() = buildLine;
+    if (fileOpenedRef()) {
+        writeHeaderLocked();   // 文件已由别的入口打开：补写本进程首行
+        return;
+    }
+    fileOpenedRef() = true;
+
+    const char* fp = std::getenv("MNP_LOG_FILE");
+    std::string path;
+    if (fp && *fp) {
+        path = fp;
+    } else if (buildLine) {
+        // 播放器默认落盘；测试/工具未显式指定时维持"不落盘"的旧行为。
+        path = (defaultLogDir() / "jishi_player.log").string();
+    } else {
+        return;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path p(path);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    fileRef().open(p, std::ios::out | std::ios::app | std::ios::binary);
+    if (!fileRef().is_open()) return;
+    filePathRef() = p.string();
+    fileBytesRef() = 0;
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (!ec) fileBytesRef() = static_cast<long long>(sz);
+    writeHeaderLocked();
+}
+
 inline void init() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -81,14 +192,22 @@ inline void init() {
         }
         const char* ring = std::getenv("MNP_LOG_RING");
         if (ring && ring[0] == '0') ringEnabledRef().store(false, std::memory_order_relaxed);
-        const char* fp = std::getenv("MNP_LOG_FILE");
-        if (fp && *fp) {
-            filePathRef() = fp;
-            fileRef().open(std::filesystem::path(fp),
-                           std::ios::out | std::ios::app | std::ios::binary);
+        // MNP_LOG_FILE 仍在任意进程里生效（测试/门禁指定路径）。
+        if (std::getenv("MNP_LOG_FILE")) {
+            std::lock_guard<std::mutex> lock(mutexRef());
+            openLogFileLocked(nullptr);
         }
     });
 }
+
+// 播放器入口：接管默认日志文件（首行写构建标识），控制台另行按条件输出。
+inline void initPlayer(const char* buildLine) {
+    init();
+    std::lock_guard<std::mutex> lock(mutexRef());
+    openLogFileLocked(buildLine);
+}
+
+inline const std::string& filePath() { return filePathRef(); }
 
 inline void setLevel(Level lv) {
     init();
@@ -119,7 +238,10 @@ inline void storeLine(Level lv, Sink sink, std::string&& line) {
         char stamp[48];
         std::snprintf(stamp, sizeof(stamp), "[+%9.3fs] ", sec);
         fileRef() << stamp << line << '\n';
+        fileBytesRef() += static_cast<long long>(std::strlen(stamp)) +
+                          static_cast<long long>(line.size()) + 1;
         fileRef().flush();
+        if (fileBytesRef() >= kLogMaxBytes) rotateLocked();
     }
 }
 
@@ -132,7 +254,7 @@ inline void emitText(Level lv, Sink sink, const char* tag, std::string text) noe
     line += "] ";
     line += text;
     storeLine(lv, sink, std::string(line));
-    if (enabled(lv)) {
+    if (enabled(lv) && consoleAvailable()) {
         std::FILE* f = (sink == Sink::Err) ? stderr : stdout;
         std::fprintf(f, "%s\n", line.c_str());
         std::fflush(f);

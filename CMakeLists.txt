@@ -1,8 +1,28 @@
 cmake_minimum_required(VERSION 3.15)
+
+# Windows 默认零参数配置：本机已有 C:/vcpkg 时自动挂 toolchain 与 triplet，
+# 这样 docs/BUILD.md 里“不带任何 -D”的 configure 也能找到 SDL2/libass 等依赖。
+# 显式传 -DCMAKE_TOOLCHAIN_FILE=... 时以用户为准。
+if(WIN32 AND NOT DEFINED CMAKE_TOOLCHAIN_FILE AND EXISTS "C:/vcpkg/scripts/buildsystems/vcpkg.cmake")
+    set(CMAKE_TOOLCHAIN_FILE "C:/vcpkg/scripts/buildsystems/vcpkg.cmake" CACHE STRING "vcpkg toolchain")
+    set(VCPKG_TARGET_TRIPLET "x64-windows-static-md" CACHE STRING "vcpkg triplet")
+endif()
+
 project(MyNextPlayer VERSION 1.0 LANGUAGES C CXX)
 
 # 【修改333】默认只构建可用程序（exe/dll/so + SDK）；测试目标需要显式打开。
 option(MNP_BUILD_TESTS "构建单元/设备测试程序（发布构建建议 OFF）" OFF)
+
+# MNP_STATIC_LIB 的默认值必须在 FFmpeg 依赖解析之前确定：
+# Windows 默认 ON（单文件 exe，运行时不需要 FFmpeg DLL）；
+# OFF 则 exe 约 6.8MB，但必须随包分发 avcodec/avformat/avutil/swscale/swresample
+# 五个 DLL（合计约 146MB），缺一个启动即 0xc0000135。Linux 保持 OFF（行为不变）。
+if(WIN32)
+    set(_MNP_STATIC_LIB_DEFAULT ON)
+else()
+    set(_MNP_STATIC_LIB_DEFAULT OFF)
+endif()
+option(MNP_STATIC_LIB "libmnp 静态链接 FFmpeg（Windows 默认 ON，单文件 exe）" ${_MNP_STATIC_LIB_DEFAULT})
 
 # 强制使用 C++17
 set(CMAKE_CXX_STANDARD 17)
@@ -23,7 +43,12 @@ if(WIN32)
     set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-win/ffmpeg-n9.0-latest-win64-gpl-shared-9.0")
 endif()
 
-if(EXISTS "${FFMPEG_ROOT}/include" AND EXISTS "${FFMPEG_ROOT}/lib")
+# 静态模式（Windows 默认）不使用 third_party/ffmpeg-win 的 shared 包，
+# FFmpeg 的 include/lib 全部由下面的静态块从 MNP_STATIC_FFMPEG_ROOT 解析；
+# 非静态模式仍按原来的 bundled / 系统 pkg-config 顺序查找。
+if(WIN32 AND MNP_STATIC_LIB)
+    message(STATUS "FFmpeg: static mode (MNP_STATIC_LIB=ON), skip bundled shared package")
+elseif(EXISTS "${FFMPEG_ROOT}/include" AND EXISTS "${FFMPEG_ROOT}/lib")
     # 使用项目内的 FFmpeg
     message(STATUS "Using bundled FFmpeg from: ${FFMPEG_ROOT}")
     
@@ -78,11 +103,31 @@ find_package(OpenGL REQUIRED)
 #   vcpkg 依赖安装：
 #     vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl]:x64-windows-static-md"
 # ===================================================================
-option(MNP_STATIC_LIB "libmnp 静态链接 FFmpeg（单文件 SDK 库）" OFF)
+# Windows 默认 ON：产物是单文件 exe，运行时不需要 FFmpeg DLL；
+# OFF 则 exe 约 6.8MB，但必须随包分发 avcodec/avformat/avutil/swscale/swresample
+# 五个 DLL（合计约 146MB），缺一个启动即 0xc0000135。Linux 保持 OFF（不动）。
+# 具体默认值与静态库搜索逻辑见文件开头（option 与静态块）。
+# ===================================================================
 if(MNP_STATIC_LIB)
     if(WIN32)
-        set(MNP_STATIC_FFMPEG_ROOT "C:/vcpkg/installed/x64-windows-static-md"
-            CACHE PATH "vcpkg x64-windows-static-md 前缀（静态 FFmpeg）")
+        # 静态 FFmpeg 搜索顺序（“能下就不编”）：
+        #   1) 显式 -DMNP_STATIC_FFMPEG_ROOT=...（用户指定优先）
+        #   2) third_party/static-deps-win（scripts/fetch_static_deps_win.sh 解压的预编译包）
+        #   3) 本次构建的 vcpkg manifest 安装树（<build>/vcpkg_installed/<triplet>）
+        #   4) 构建机全局 vcpkg 安装树 C:/vcpkg/installed/<triplet>
+        # 都找不到时由下面的 find_library 报错，错误信息里给出三种获取方式。
+        if(NOT DEFINED MNP_STATIC_FFMPEG_ROOT)
+            foreach(_mnp_candidate
+                    "${CMAKE_SOURCE_DIR}/third_party/static-deps-win"
+                    "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}"
+                    "C:/vcpkg/installed/x64-windows-static-md")
+                if(EXISTS "${_mnp_candidate}/lib/avcodec.lib")
+                    set(MNP_STATIC_FFMPEG_ROOT "${_mnp_candidate}"
+                        CACHE PATH "静态 FFmpeg 前缀（vcpkg triplet 布局）")
+                    break()
+                endif()
+            endforeach()
+        endif()
         set(MNP_STATIC_FFMPEG_INCLUDE_DIRS "${MNP_STATIC_FFMPEG_ROOT}/include")
         foreach(_av avcodec avformat avutil swscale swresample)
             find_library(MNP_STATIC_${_av}_LIB ${_av}
@@ -104,8 +149,12 @@ if(MNP_STATIC_LIB)
         if(NOT MNP_STATIC_avcodec_LIB OR NOT MNP_STATIC_avformat_LIB OR
            NOT MNP_STATIC_avutil_LIB)
             message(FATAL_ERROR
-                "MNP_STATIC_LIB=ON 但找不到静态 FFmpeg（${MNP_STATIC_FFMPEG_ROOT}/lib）。"
-                "先执行 vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl]:x64-windows-static-md\"")
+                "MNP_STATIC_LIB=ON（Windows 默认）但找不到静态 FFmpeg（${MNP_STATIC_FFMPEG_ROOT}/lib）。"
+                "按耗时从短到长依次选一种：\n"
+                "  1) 已有 vcpkg 安装：确认 C:/vcpkg/installed/x64-windows-static-md/lib/avcodec.lib 存在\n"
+                "  2) 预编译包：bash scripts/fetch_static_deps_win.sh\n"
+                "  3) 现编（较慢）：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3]:x64-windows-static-md\"\n"
+                "若只需要共享 FFmpeg 的 6.8MB exe（需随包 5 个 DLL），可显式 -DMNP_STATIC_LIB=OFF。")
         endif()
         # FFmpeg 静态库的系统依赖（vcpkg Usage 所列 + Windows 网络/加密）
         set(MNP_STATIC_FFMPEG_SYS_LIBS
@@ -170,7 +219,7 @@ if(WIN32)
 else()
     set(MNP_PLATFORM_LIBS pthread dl m)
     set(MNP_VULKAN_LIB   vulkan)
-    set(MNP_EXTRA_SYS_LIBS expat z bz2 png16 brotlidec)
+    set(MNP_EXTRA_SYS_LIBS expat z bz2 png16 brotlidec brotlicommon)
 endif()
 
 # 静态编译第三方库（libass 及其依赖）
@@ -222,13 +271,65 @@ endif()
 # 核心逻辑库
 add_subdirectory(src/core)
 
-# 主程序入口
-add_executable(jishi_player
+# 主程序入口（两个 target 共用同一份源列表：以后加文件只改这里）
+# 【双二进制】Windows 同源链接两次：
+#   jishi_player.exe —— GUI 子系统，双击/拖文件无黑窗
+#   jishi_player.com —— 控制台子系统，命令行敲 jishi_player 由 PATHEXT 命中
+# 必须独立链接第二个 target；复制改名只能改文件名，PE 头里的子系统标志仍是 GUI。
+set(MNP_PLAYER_SOURCES
     src/main.cpp
     src/subtitle/osd_manager.cpp
     # 【修改334】媒体层直接编进 exe：播放器交付物不再依赖 mnp_media.dll
     src/media/mnp_media.cpp
 )
+add_executable(jishi_player ${MNP_PLAYER_SOURCES})
+
+set(MNP_PLAYER_TARGETS jishi_player)
+if(WIN32)
+    add_executable(jishi_player_console ${MNP_PLAYER_SOURCES})
+    set_target_properties(jishi_player_console PROPERTIES
+        OUTPUT_NAME "jishi_player"
+        SUFFIX ".com"
+        WIN32_EXECUTABLE FALSE)
+    set_target_properties(jishi_player PROPERTIES WIN32_EXECUTABLE TRUE)
+    list(APPEND MNP_PLAYER_TARGETS jishi_player_console)
+
+    # 应用图标：.rc 把 assets/icons 的 7 档 .ico 编进可执行文件。exe 与 .com
+    # 都挂同一图标（dist/player 下两个文件并列，否则 .com 会顶着默认图标）。
+    # RC 编译器只在 Windows 可用，故在此分支内启用，Linux 分支不受影响。
+    enable_language(RC)
+    foreach(_t jishi_player jishi_player_console)
+        target_sources(${_t} PRIVATE
+            "${CMAKE_SOURCE_DIR}/assets/icons/jishi_player.rc")
+    endforeach()
+
+    # 单文件 exe：vulkan-1.dll 无法静态链接（vcpkg 端口写死 dynamic，上游
+    # Windows 分支固定 SHARED），所以把 loader 作为 RCDATA 编进 exe。
+    # 启动早期由 src/platform/vk_loader_win32.cpp 释放到本进程专属临时目录后
+    # LoadLibraryW；链接侧再补 /DELAYLOAD，释放失败时回退系统 loader。
+    # DLL 路径取 vcpkg 安装树（同一变量也用于导入库），不硬编码绝对路径。
+    find_file(MNP_VULKAN_DLL_PATH NAMES vulkan-1.dll
+        PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin"
+              "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/debug/bin"
+        NO_DEFAULT_PATH)
+    if(NOT MNP_VULKAN_DLL_PATH)
+        message(FATAL_ERROR
+            "找不到 vulkan-1.dll（vcpkg 的 vulkan-loader 未安装？路径："
+            "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin）")
+    endif()
+    # rc.exe 会把字符串里的反斜杠当转义（\x64 会被吃掉），所以统一用正斜杠。
+    file(TO_CMAKE_PATH "${MNP_VULKAN_DLL_PATH}" _mnp_vk_dll_native)
+    set(_mnp_vk_rc "${CMAKE_BINARY_DIR}/generated/vulkan_dll.rc")
+    file(WRITE "${_mnp_vk_rc}"
+        "// 由 CMake 生成：把 vulkan-1.dll 作为 RCDATA 编进 exe。\n"
+        "// 资源 ID 必须与 src/platform/vk_loader_win32.cpp 的 kIdrVulkanDll 一致。\n"
+        "1001 RCDATA \"${_mnp_vk_dll_native}\"\n")
+    foreach(_t ${MNP_PLAYER_TARGETS})
+        target_sources(${_t} PRIVATE "${_mnp_vk_rc}")
+        target_link_options(${_t} PRIVATE "/DELAYLOAD:vulkan-1.dll")
+        target_link_libraries(${_t} delayimp)
+    endforeach()
+endif()
 
 # 【修改397·第0步】构建标识（运行时验证跑的是哪份二进制；configure 时取
 # HEAD 哈希，不运行时调 git）：main() 启动打印 head + 编译时刻。
@@ -244,26 +345,23 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
             string(STRIP "${_mnp_head_raw}" _mnp_head_raw)
             string(SUBSTRING "${_mnp_head_raw}" 0 7 _mnp_build_head)
         endif()
-    elseif(_mnp_git_head MATCHES "^[0-9a-fA-F]{7,40}$")
+    elseif(_mnp_git_head MATCHES "^[0-9a-fA-F]+$")
+        # 分离头指针（CI 里常见：clone 后 checkout 某 commit）时 HEAD 直接是裸哈希。
+        # CMake 正则不支持 {7,40} 这类限定重复，故只判“全十六进制”，长度由 SUBSTRING 自然截断。
         string(SUBSTRING "${_mnp_git_head}" 0 7 _mnp_build_head)
     endif()
 endif()
-target_compile_definitions(jishi_player PRIVATE
-    MNP_BUILD_HEAD="${_mnp_build_head}")
+foreach(_t ${MNP_PLAYER_TARGETS})
+    target_compile_definitions(${_t} PRIVATE
+        MNP_BUILD_HEAD="${_mnp_build_head}")
+endforeach()
 # 【修改411】SDK 库也带构建标识：宿主 strings 查 "head=<hash>" 就能确认加载的是哪份
 # libmnp（SDK 交付物跨机分发，光看 player 的启动行不够）。
 target_compile_definitions(libmnp PRIVATE
     MNP_BUILD_HEAD="${_mnp_build_head}")
 
-# OSD 图标字体（原随 Qt 前端放 qt_remote/fonts/，Qt 前端移除后迁至 assets/fonts/）：
-# 原生 OSD 通过 ass_add_font 注入
-add_custom_command(TARGET jishi_player POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory
-            "$<TARGET_FILE_DIR:jishi_player>/fonts"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/DejaVuSerif.ttf"
-            "$<TARGET_FILE_DIR:jishi_player>/fonts/DejaVuSerif.ttf"
-    COMMENT "copy DejaVu Serif next to jishi_player (native OSD icons)")
+# OSD 图标字体在构建期编进二进制（src/core/CMakeLists.txt 生成字节数组），
+# 产物不再需要 fonts/ 目录，也没有任何"复制 ttf 到输出目录"的步骤。
 
 # 【媒体层 #148】独立进程：127.0.0.1 行协议，任意语言前端（脚本/C#/Qt）
 # 无需加载共享库即可管理列表；列表持久化由 --state 文件承担。
@@ -278,7 +376,8 @@ if(TARGET mnp_media)
                 "$<TARGET_FILE:mnp_media>" "$<TARGET_FILE_DIR:mnp_media_service>"
         COMMENT "copy mnp_media runtime next to mnp_media_service")
 endif()
-target_link_libraries(jishi_player
+foreach(_t ${MNP_PLAYER_TARGETS})
+target_link_libraries(${_t}
     player_core
     # 【蓝图 Q 项·第 3 批】libpulse 必须紧跟 player_core（链接器从左到右
     # 解析符号，player_core.a 内 PulseAudioBackend.o 的 pa_simple 引用要靠
@@ -301,6 +400,7 @@ target_link_libraries(jishi_player
     ${MNP_EXTRA_SYS_LIBS}
     ${MNP_PLATFORM_LIBS}
 )
+endforeach()
 
 # 【修改264】停摆 minidump 里只有 RVA：Release 也产 PDB（函数名/行号），
 # 否则 bench/minidump_stack.py 拿到的现场不可读。/Zi 只加在产品目标与
@@ -310,8 +410,10 @@ target_link_libraries(jishi_player
 # PDB 与 minidump 符号化不受影响（/OPT:REF 只丢不可达函数）。
 if(MSVC)
     target_compile_options(player_core PRIVATE /Zi)
-    target_compile_options(jishi_player PRIVATE /Zi)
-    target_link_options(jishi_player PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+    foreach(_t ${MNP_PLAYER_TARGETS})
+        target_compile_options(${_t} PRIVATE /Zi)
+        target_link_options(${_t} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+    endforeach()
 endif()
 
 # 【W 项·Windows 测试目标纳入构建纪律】测试层专属的 MSVC 补丁，一处定义三处用
@@ -492,6 +594,9 @@ mnp_add_test(test_net_resilience logic tests/test_net_resilience.cpp
 #（停摆与弱网起播在"等了多久"上同读数，只能靠形状区分 ⇒ 每个形状都要有正例与反例）
 mnp_add_test(test_firstframe_shape logic tests/test_firstframe_shape.cpp
     src/pipeline/firstframe_shape.cpp)
+# 【H1】呈现记账口径：render() 回报失败时不许计数，且 0 帧判据必须仍能判负
+#（反证：把计数改回"失败也自增"，本支必须红）
+mnp_add_test(test_presentation_count logic tests/test_presentation_count.cpp)
 mnp_add_test(test_frame_scheduler logic tests/test_frame_scheduler.cpp
     src/pipeline/frame_scheduler.cpp)
 # 【修改353】直播起播对齐决策：δ 的容差/方向/纪元差边界（现场 143~395ms）
@@ -543,6 +648,12 @@ else()
     mnp_add_test(test_seek engine tests/test_seek.cpp)
     set_tests_properties(test_seek PROPERTIES DISABLED TRUE)
 endif()
+
+# 预览线程超时/中断：本地清单指向"只连不回"的端口，open 必须按预算失败；
+# 请求在途中析构（关窗口路径）不得被 join 拖住。
+mnp_add_test(test_seek_preview engine tests/test_seek_preview.cpp)
+set_tests_properties(test_seek_preview PROPERTIES
+    ENVIRONMENT "SDL_AUDIODRIVER=dummy")
 
 # ── 设备级（SDL 窗口/音频） ──
 mnp_add_test(test_p3_1 device tests/test_p3_1.cpp ARGS "${MNP_TEST_MEDIA}")
@@ -735,17 +846,26 @@ endif()  # MNP_BUILD_TESTS
 
 # ===================================================================
 # 【修改334】dist：最终交付物只有两份——player 与 SDK（单文件库）
-#   Windows: dist/player/jishi_player.exe(+fonts)；dist/sdk/libmnp-1.dll(+include)
+#   Windows: dist/player/jishi_player.exe + jishi_player.com(+fonts)；
+#            dist/sdk/libmnp-1.dll(+include)
 #   Linux  : dist/player/jishi_player(+fonts)；dist/sdk/libmnp.so(+include)
 # 构建树（.dir/obj/中间库）只是增量编译缓存，不属于交付物。
 # ===================================================================
 set(MNP_DIST_DIR "${CMAKE_BINARY_DIR}/dist")
-add_custom_target(dist DEPENDS jishi_player libmnp sdk
+set(MNP_DIST_PLAYER_COPY "")
+if(WIN32)
+    # .com 是独立链接的控制台子系统产物，不是 .exe 改名。
+    set(MNP_DIST_PLAYER_COPY
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:jishi_player_console>" "${MNP_DIST_DIR}/player/")
+endif()
+add_custom_target(dist DEPENDS ${MNP_PLAYER_TARGETS} libmnp sdk
     COMMAND ${CMAKE_COMMAND} -E remove_directory "${MNP_DIST_DIR}/player"
     COMMAND ${CMAKE_COMMAND} -E remove_directory "${MNP_DIST_DIR}/sdk"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${MNP_DIST_DIR}/player"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:jishi_player>" "${MNP_DIST_DIR}/player/"
+    ${MNP_DIST_PLAYER_COPY}
     COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_BINARY_DIR}/sdk/libmnp-1" "${MNP_DIST_DIR}/sdk"
     COMMENT "dist: player + SDK -> ${MNP_DIST_DIR}")

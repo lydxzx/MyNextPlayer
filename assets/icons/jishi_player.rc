@@ -1,0 +1,5 @@
+// Application icon for Windows player builds (both jishi_player.exe and the
+// console-subsystem jishi_player.com link this file). The .ico carries seven
+// independent frames (16/24/32/48/64/128 as 32bpp BMP, 256 as PNG-compressed)
+// so the shell never has to scale a single large frame down.
+101 ICON "jishi_player.ico"

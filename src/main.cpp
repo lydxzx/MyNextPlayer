@@ -7,11 +7,15 @@
 #include "pipeline/diag_ring.h"        // 【常开自诊断】首行 head 注入（落盘文件名用）
 #include "render/render_backend.h"   // 【#81】收口日志要说清"到底哪个后端在画"，用那份唯一的表
 #include "platform/platform_window.h"  // 【蓝图 K 项】窗口系统（GL 探测）
+#include "platform/vk_loader_win32.h"  // 单文件 exe：内嵌 vulkan-1.dll 的释放/加载
 #include "media/mnp_media.h"          // 【媒体层】历史/续播在内核外
 #include "util/log.h"                  // 【修改320】日志分级/环形缓冲/出错落盘
 
 #include <string>
 #include <vector>
+#include <memory>
+#include <cstring>
+#include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -88,6 +92,7 @@ inline std::string mnp_exe_dir() {
 #else
 #include <unistd.h>
 #include <limits.h>
+#include <sys/stat.h>   // fchmod：崩溃标记只给属主读写
 namespace {
 inline int mnp_open_w(const char* p, int flags, int mode) { return open(p, flags, mode); }
 inline int mnp_write_fd(int fd, const void* b, unsigned n) { return (int)write(fd, b, n); }
@@ -145,8 +150,11 @@ void crashHandler(int sig) {
     if (home) {
         char p[4200];
         snprintf(p, sizeof(p), "%s/.jishi_player.crash", home);
-        int fd = mnp_open_w(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fd = mnp_open_w(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) {
+#ifndef _WIN32
+            fchmod(fd, 0600);   // 旧版本留下的 0644 也一并收紧（异步信号安全）
+#endif
             char buf[4200];
             int n = snprintf(buf, sizeof(buf), "signal=%d\nfile=%s\n", sig, g_current_file);
             (void)!mnp_write_fd(fd, buf, (unsigned)n);  // 忽略返回值（信号处理器内）
@@ -239,6 +247,13 @@ namespace {
 
 constexpr int HISTORY_MAX = 10;
 
+// 打印历史时去掉查询串/片段：IPTV 常把账号令牌放在 query 里。
+// 只影响终端输出，落盘仍保留完整地址（续播要用）。
+std::string redactUrlForDisplay(const std::string& url) {
+    const size_t cut = url.find_first_of("?#");
+    return cut == std::string::npos ? url : url.substr(0, cut) + "?<redacted>";
+}
+
 // 打印历史并退出（--history）
 void printHistory() {
     auto& cfg = jishi::config::ConfigManager::getInstance();
@@ -250,7 +265,7 @@ void printHistory() {
             continue;
         }
         any = true;
-        printf("  %2d. %s\n", i + 1, p.c_str());
+        printf("  %2d. %s\n", i + 1, redactUrlForDisplay(p).c_str());
     }
     if (!any) {
         printf("  （空）\n");
@@ -287,13 +302,194 @@ void recordHistory(const std::string& path) {
 
 }  // namespace
 
+// GUI 版没有 stdout：致命错误必须弹窗，否则双击后只是"什么都没发生"。
+// 控制台版（有可用标准输出）维持原有输出，不打断脚本/门禁。
+//
+// 一律走 MessageBoxW：项目全局开了 /utf-8，窄字面量与运行时拼出的路径都是
+// UTF-8 字节；MessageBoxA 会按当前 ANSI 代码页(936/GBK) 解码 ⇒ 中文乱码。
+// 正文由字面量 + argv/filesystem 路径在运行期拼成，统一 MultiByteToWideChar
+// 转宽比混用 L"" 更可靠，也覆盖了文件名里的中文。
+void guiNotice(const std::string& text, unsigned icon, bool withLogPath) {
+#ifdef _WIN32
+    if (jishi::log::consoleAvailable()) return;
+    std::string msg = text;
+    if (withLogPath) {
+        msg += "\n\n日志文件: ";
+        msg += jishi::log::filePath().empty() ? std::string("(不可写)")
+                                              : jishi::log::filePath();
+    }
+    auto toWide = [](const std::string& s) {
+        if (s.empty()) return std::wstring();
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(),
+                                          static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) return std::wstring();
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
+                            w.data(), n);
+        return w;
+    };
+    const std::wstring wmsg = toWide(msg);
+    MessageBoxW(nullptr, wmsg.c_str(), L"MyNextPlayer", MB_OK | icon);
+#else
+    (void)text;
+    (void)icon;
+    (void)withLogPath;
+#endif
+}
+
+void fatalNotice(const std::string& reason) {
+#ifdef _WIN32
+    guiNotice(reason, MB_ICONERROR, true);
+#else
+    (void)reason;
+#endif
+}
+
+// 双击启动且没有文件参数不是故障：给中性引导，不用红叉。
+void welcomeNotice() {
+#ifdef _WIN32
+    guiNotice("把视频文件拖到本程序图标上即可播放；\n也可以在命令行传入文件路径。",
+              MB_ICONINFORMATION, false);
+#endif
+}
+
+// 引导文字跟随系统语言（中文系统中文，其余英文）。
+// 但"中文系统"不等于"这个后端画得出中文"：X11 核心字体/SDL 无文字栈时，
+// 中文会变成方块（用户无法区分是缺字体还是程序坏了）⇒ 能力不足一律用英文。
+bool pickerUiIsChinese() {
+#ifdef _WIN32
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+#else
+    const char* lc = std::getenv("LC_ALL");
+    if (!lc || !*lc) lc = std::getenv("LC_MESSAGES");
+    if (!lc || !*lc) lc = std::getenv("LANG");
+    return lc && std::strstr(lc, "zh");
+#endif
+}
+
+// 引导窗实际会画的两段中文。CJK 能力探测拿这两段拼起来做样本：字体必须
+// 覆盖到每一个字才允许用中文，否则整段退回英文（宁可英文，也不出方块）。
+const char kPickerZhHint[] = "把视频文件拖到这里，或拖到程序图标上";
+const char kPickerZhOpenFail[] = "无法打开这个文件，请拖入视频文件";
+
+bool pickerUseChinese() {
+    if (!pickerUiIsChinese()) return false;
+    const std::string sample =
+        std::string(kPickerZhHint) + " " + kPickerZhOpenFail;
+    return jishi::platform::platformCanRenderCjk(sample.c_str());
+}
+
+const char* pickerHintText() {
+    return pickerUseChinese() ? kPickerZhHint
+                              : "Drag a video file here, or drop it onto the app icon";
+}
+
+// 拖进来的东西打不开：留在窗口里说明（不弹系统 MessageBox），继续等下一次拖放。
+const char* pickerOpenFailText() {
+    return pickerUseChinese() ? kPickerZhOpenFail
+                              : "Cannot open this file. Please drop a video file.";
+}
+
+// FFmpeg 会把纯文本当"流"打开（tty 分解器 + ansi/bintext/xbin/idf 字符画解码器），
+// 所以这里**不再**用"流类型白名单"预判能不能播：那样做等于把判定权从管线手里抢走，
+// 还会让"拖到图标"（argv 直通）与"拖进窗口"（探针）走出两种结果。
+// 两个入口现在都只做同一件事：按内容把文件入列，能不能播由管线打开后自己判定；
+// 判定失败就回到引导窗提示并保留窗口（见 main 里的 retry 支），不退出。
+
+struct DropPickerResult {
+    bool quit = false;
+};
+
+// 两条入口（命令行参数 / 引导窗拖放）共用的入列规则：
+//   按内容判定是不是清单（扩展名不参与），清单展开成多条，其它当单条媒体。
+// 返回真正入列的条数；0 = 这个文件既不是可解析的清单，也没能进列表。
+int enqueueMediaPath(MnpMediaList* list, const std::string& path) {
+    if (mnp_media_is_playlist_file(path.c_str())) {
+        const int n = mnp_media_load_m3u(list, path.c_str());
+        if (n < 0) {
+            // 超限与 IO 失败分开记录：前者是拒收（不截断），后者是读不了。
+            fprintf(stderr,
+                    "[Playlist] playlist.load state=fail rc=%d reason=%s path=%s\n",
+                    n, n == MNP_MEDIA_ERR_LIMIT ? "limit" : "io", path.c_str());
+            return 0;
+        }
+        printf("[Playlist] M3U loaded %d item(s): %s\n", n, path.c_str());
+        fflush(stdout);
+        return n;
+    }
+    if (mnp_media_add(list, path.c_str()) < 0) {
+        fprintf(stderr, "[Playlist] add failed: %s\n", path.c_str());
+        return 0;
+    }
+    return 1;
+}
+
+// 引导窗：等一次拖放并按上面的同一套规则入列。入列失败就留在窗口里提示、
+// 继续等下一次拖放（不静默、不退出）。
+DropPickerResult runDropPicker(MnpMediaList* list, const char* hint) {
+    DropPickerResult r;
+    std::unique_ptr<jishi::platform::IWindowSystem> ws(
+        jishi::platform::createWindowSystem());
+    if (!ws) {
+        r.quit = true;
+        return r;
+    }
+    jishi::platform::WindowConfig cfg;
+    cfg.width = 960;
+    cfg.height = 540;
+    cfg.title = "MyNextPlayer";
+    cfg.gl = true;
+    cfg.deferShow = false;
+    cfg.hint = hint ? hint : pickerHintText();
+    if (!ws->createWindow(cfg)) {
+        // 建窗失败（无显示/上下文不可用）：退回图标引导，不静默退出。
+        welcomeNotice();
+        r.quit = true;
+        return r;
+    }
+
+    std::vector<std::string> dropped;
+    while (!r.quit) {
+        ws->pumpEvents();
+        jishi::platform::MnpEvent ev;
+        while (ws->pollEvent(ev)) {
+            if (ev.type == jishi::platform::MnpEventType::Quit) {
+                r.quit = true;
+                break;
+            }
+            if (ev.type == jishi::platform::MnpEventType::DropFile &&
+                !ev.drop_path.empty()) {
+                dropped.push_back(ev.drop_path);
+            }
+        }
+        // 一次拖放的多个文件在同一个事件批次里到达（Win32 一个 WM_DROPFILES 就带
+        // 整个 HDROP），拿到当前批次就能起播，不必再等固定收齐窗口。批次之后再来的
+        // 拖放由播放器接管：PlayerController 的 DropFile 分支会 addMediaFile 追加。
+        if (!dropped.empty()) {
+            std::vector<std::string> batch;
+            batch.swap(dropped);
+            int added = 0;
+            for (const auto& p : batch) {
+                added += enqueueMediaPath(list, p);
+            }
+            MNP_LOGD_OUT("Playlist", "drop.enqueue items=%d files=%d", added,
+                         static_cast<int>(batch.size()));
+            if (added <= 0) {
+                ws->setHintText(pickerOpenFailText());
+                continue;
+            }
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!r.quit) {
+        ws->setHintText(nullptr);
+        jishi::platform::offerWindowSystem(ws.release());
+    }
+    return r;
+}
+
 int main(int argc, char* argv[]) {
-    // 【修改397·第0步】构建标识：用户核对"跑的是哪份二进制"的唯一入口。
-    // head 为 configure 时 git HEAD 短哈希；built 为本翻译单元编译时刻。
-    std::cout << "[Build] head=" << MNP_BUILD_HEAD
-              << " built=" << __DATE__ << " " << __TIME__ << "\n";
-    // 【常开自诊断】落盘文件名/首行标注本二进制 head（须早于首次 record）
-    jishi::pipeline::diag::set_build_head(MNP_BUILD_HEAD);
 #ifdef _WIN32
     // 【修改335】把视频拖到 exe 上启动时不会经过 .bat，控制台保持默认 936(GBK)，
     // 而日志/路径是 UTF-8 → 中文显示成乱码（"迅雷下载"变"杩呴浄涓嬭浇"）。
@@ -301,7 +497,23 @@ int main(int argc, char* argv[]) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
 #endif
-    jishi::log::init();   // 【修改320】先定级别/环形缓冲，再打第一条日志
+    // 【构建标识】日志文件始终落盘，首行写 head+编译时刻；控制台按是否可用单独输出。
+    char build_line[192];
+    std::snprintf(build_line, sizeof(build_line), "[Build] head=%s built=%s %s",
+                  MNP_BUILD_HEAD, __DATE__, __TIME__);
+    jishi::log::initPlayer(build_line);
+    if (jishi::log::consoleAvailable()) {
+        std::fputs(build_line, stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    }
+#ifdef _WIN32
+    // 单文件 exe：先把内嵌的 vulkan-1.dll 释放并加载。失败不阻断启动——
+    // 链接侧有 /DELAYLOAD，系统 loader 仍可兜底；两者都没有时仅 VK 后端不可用。
+    jishi::platform::preloadEmbeddedVulkanLoader();
+#endif
+    // 【常开自诊断】落盘文件名/首行标注本二进制 head（须早于首次 record）
+    jishi::pipeline::diag::set_build_head(MNP_BUILD_HEAD);
     startupTimerInit();   // 冷启动计时起点（必须早于任何初始化）
     // 解析命令行参数
     // 【P3.5】多个位置参数构成播放列表（.m3u 结尾的参数按 M3U 清单加载）
@@ -625,6 +837,7 @@ int main(int argc, char* argv[]) {
     MnpMediaList* media_list = mnp_media_create();
     if (!media_list) {
         MNP_LOGE_ERR("ERROR", "media list create failed");
+        fatalNotice("播放失败：无法创建播放列表（内存不足）");
         SDL_Quit();
         return 1;
     }
@@ -642,28 +855,26 @@ int main(int argc, char* argv[]) {
         if (m == "list") repeat_mode = MNP_MEDIA_REPEAT_LIST;
         else if (m == "single") repeat_mode = MNP_MEDIA_REPEAT_ONE;
     }
+    bool had_media_arg = false;
     for (const std::string& arg : media_args) {
         if (arg.rfind("--loop=", 0) == 0) {
             continue;
         }
-        if (mnp_media_is_playlist_file(arg.c_str())) {
-            int n = mnp_media_load_m3u(media_list, arg.c_str());
-            if (n < 0) {
-                fprintf(stderr, "[Playlist] M3U load failed rc=%d: %s\n", n,
-                        arg.c_str());
-            } else {
-                printf("[Playlist] M3U loaded %d item(s): %s\n", n, arg.c_str());
-            }
-        } else if (mnp_media_add(media_list, arg.c_str()) < 0) {
-            fprintf(stderr, "[Playlist] add failed: %s\n", arg.c_str());
-        }
+        had_media_arg = true;
+        enqueueMediaPath(media_list, arg);
     }
     mnp_media_set_repeat(media_list, repeat_mode);
     if (mnp_media_count(media_list) == 0) {
-        MNP_LOGE_ERR("ERROR", "No media file provided!");
-        mnp_media_destroy(media_list);
-        SDL_Quit();
-        return 1;
+        // 无参数启动不是错误：开引导窗口等拖放（同一窗口随后直接播放）。
+        // 有参数却一条都没入列（打不开/清单为空）时用"无法打开"提示，说明原因。
+        const DropPickerResult picked =
+            runDropPicker(media_list, had_media_arg ? pickerOpenFailText()
+                                                    : pickerHintText());
+        if (picked.quit || mnp_media_count(media_list) == 0) {
+            mnp_media_destroy(media_list);
+            SDL_Quit();
+            return 0;
+        }
     }
     if (mnp_media_current(media_list) < 0) {
         mnp_media_set_current(media_list, 0);
@@ -711,6 +922,24 @@ int main(int argc, char* argv[]) {
     std::unique_ptr<jishi::pipeline::AsyncPipeline> pipeline_holder;
     bool build_new_pipeline = true;
 
+    // 本次会话是不是"一帧都没呈现"收尾（自然 EOF）：失败后是否回引导窗靠它判定。
+    bool zero_present = false;
+    // 打不开 / 一帧都没呈现：**两条入口**都回到引导窗提示并继续等，不退出。
+    // 返回 true = 用户又拖进了可入列的文件；false = 用户关窗，结束播放循环。
+    auto backToPicker = [&](const std::string& failed_path) -> bool {
+        MNP_LOGI_OUT("Playlist", "playback.unplayable path=%s action=back_to_picker",
+                     failed_path.c_str());
+        pipeline_holder.reset();   // 先放掉占用窗口的管线，引导窗要重新建
+        build_new_pipeline = true;
+        session_exit = 0;
+        mnp_media_clear(media_list);
+        const DropPickerResult again =
+            runDropPicker(media_list, pickerOpenFailText());
+        if (again.quit || mnp_media_count(media_list) == 0) return false;
+        mnp_media_set_current(media_list, 0);
+        return true;
+    };
+
     // 【P3.5】顺序播放循环：EOF → 下一曲；用户退出（ESC/关窗）→ 终止全部
     while (true) {
         // 【信号收尾】信号若落在 load/上一曲收尾期间（此刻没有管线可通知），
@@ -722,6 +951,7 @@ int main(int argc, char* argv[]) {
         const int current_index = mnp_media_current(media_list);
         const std::string item_path = mediaUrlAt(media_list, current_index);
         if (item_path.empty()) break;
+        zero_present = false;
         MNP_LOGI_OUT("Playlist", "(%d/%d) playing: %s", current_index + 1,
                      mnp_media_count(media_list), item_path.c_str());
 
@@ -834,7 +1064,12 @@ int main(int argc, char* argv[]) {
             MNP_LOGE_ERR("ERROR", "Failed to load video file: %s", item_path.c_str());
             pipeline_holder.reset();
             build_new_pipeline = true;
-            if (mnp_media_next(media_list) < 0) break;
+            if (mnp_media_next(media_list) < 0) {
+                // 两条入口一致：打不开就回到引导窗提示并继续等（argv 入口同样给窗口），
+                // 不再"弹一次窗就退出"。
+                if (backToPicker(item_path)) continue;
+                break;
+            }
             continue;  // 单文件加载失败 → 跳到下一曲
         }
 
@@ -1006,6 +1241,7 @@ int main(int argc, char* argv[]) {
         if (pipeline.startAllocFailed()) {
             MNP_LOGE_ERR("ERROR", "启动失败：内存不足（AVPacket 分配）");
             fflush(stderr);
+            fatalNotice("启动失败：内存不足（AVPacket 分配）");
             session_exit = 1;
             break;
         }
@@ -1016,6 +1252,7 @@ int main(int argc, char* argv[]) {
             MNP_LOGE_ERR("ERROR", "本次会话因渲染设备丢失而终止：%s",
                          pipeline.renderFaultReason().c_str());
             fflush(stderr);
+            fatalNotice("播放终止：渲染设备丢失\n" + pipeline.renderFaultReason());
             session_exit = 1;
             break;
         }
@@ -1054,6 +1291,9 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "[Pipeline] 首帧超时%s ⇒ 停止本次运行（后端=%s）\n",
                     ffwd_used ? "且已回退过一次" : "（用户指定后端，不做静默回退）", now);
             fflush(stderr);
+            fatalNotice(std::string("首帧超时") +
+                        (ffwd_used ? "（已回退过一次）" : "（用户指定后端，不做静默回退）") +
+                        "\n后端=" + now);
             session_exit = 1;   // 非零退出：静默 return 0 会让脚本/门禁把"一帧都没画"读成"正常播完"
             break;
         }
@@ -1066,6 +1306,7 @@ int main(int argc, char* argv[]) {
                          "——文件读到了结尾但屏幕上什么都没有，按失败处理");
             fflush(stderr);
             session_exit = 1;
+            zero_present = true;
         }
 
         // 【P3.5】PGUP/PGDN 切曲请求优先于自然推进（req 已在 start 返回后取走）
@@ -1084,6 +1325,9 @@ int main(int argc, char* argv[]) {
                 fflush(stdout);
                 continue;
             }
+            // 列表走完但本次一帧都没呈现（纯文本会被 FFmpeg 当字符画"视频"读到
+            // 文件尾）：与 argv 入口一致——回引导窗提示并继续等，不静默退出。
+            if (zero_present && backToPicker(item_path)) continue;
             break;  // 列表播完（不循环）
         }
     }

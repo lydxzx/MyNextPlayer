@@ -8,9 +8,14 @@
 // =====================================================================
 
 #include "platform/platform_window.h"
+#include "platform/window_common.h"
+#if !defined(_WIN32)
+#include "platform/window_icon.h"
+#endif
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
@@ -71,6 +76,12 @@ bool translateSdlEvent(const SDL_Event& ev, MnpEvent& out) {
     switch (ev.type) {
         case SDL_QUIT:
             out.type = MnpEventType::Quit;
+            return true;
+        case SDL_DROPFILE:
+            // SDL 每次事件带一条路径；调用方负责 SDL_free(ev.drop.file)。
+            out.type = MnpEventType::DropFile;
+            out.drop_path = ev.drop.file ? ev.drop.file : "";
+            if (ev.drop.file) SDL_free(ev.drop.file);
             return true;
         case SDL_WINDOWEVENT:
             switch (ev.window.event) {
@@ -182,7 +193,40 @@ public:
                 return false;
             }
         }
+#if !defined(_WIN32)
+        if (!cfg.hidden) applyWindowIcon();
+#endif
+        if (cfg.hint && *cfg.hint) setHintText(cfg.hint);
         return true;
+    }
+
+#if !defined(_WIN32)
+    // 窗口/任务栏图标：SDL 各后端（X11/Wayland）都吃 SDL_SetWindowIcon，
+    // 像素来自二进制内嵌的 256px PNG。SDL 会在调用时拷贝像素，这里用完即释放。
+    void applyWindowIcon() {
+        int w = 0, h = 0;
+        std::vector<unsigned char> rgba;
+        if (!embeddedWindowIcon(&w, &h, &rgba) || w <= 0 || h <= 0) return;
+        SDL_Surface* icon = SDL_CreateRGBSurfaceWithFormatFrom(
+            rgba.data(), w, h, 32, w * 4, SDL_PIXELFORMAT_RGBA32);
+        if (!icon) return;
+        SDL_SetWindowIcon(window_, icon);
+        SDL_FreeSurface(icon);
+    }
+#endif
+
+    // SDL 后端没有字体栈：引导文字挂在标题栏（保留产品名）。窗口内文字
+    // 在 native 后端（Win32/X11）实现；这里如实降级，不假装画出来了。
+    void setHintText(const char* text) override {
+        if (!window_) return;
+        if (text && *text) {
+            // 分隔符用 ASCII "-"：SDL/X11 在标题含非 ASCII 时只更新 WM_NAME、
+            // 不更新 _NET_WM_NAME，窗口管理器仍显示旧标题（实测 WSLg/Weston）。
+            const std::string t = std::string("MyNextPlayer - ") + text;
+            SDL_SetWindowTitle(window_, t.c_str());
+        } else {
+            SDL_SetWindowTitle(window_, "MyNextPlayer");
+        }
     }
 
     void destroyWindow() override {
@@ -305,7 +349,7 @@ public:
         if (ctx) {
             const char* ver = (const char*)glGetString(GL_VERSION);
             int major = 0, minor = 0;
-            if (ver && sscanf(ver, "%d.%d", &major, &minor) == 2) {
+            if (mnpParseMajorMinor(ver, &major, &minor)) {
                 ok = (major > 3 || (major == 3 && minor >= 3));
                 printf("[Window] probe: OpenGL %d.%d (%s) -> %s\n", major,
                        minor, ver, ok ? "OK" : "too old");

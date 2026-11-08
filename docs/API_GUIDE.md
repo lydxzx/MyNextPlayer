@@ -69,7 +69,7 @@ mnp_player_pause(mnp_player_default());
 | `include/{control,media,plugin}/*.h` | 聚合头直接引用它们（`mnp/client.h` → `control/mnp_player.h` 等），整棵树都要保留 |
 | （仅 `MNP_STATIC_LIB=OFF` 时）5 个 FFmpeg DLL | `MNP_STATIC_LIB=ON` 时为单文件，无其它 DLL |
 
-OSD 图标字体已在构建期编进二进制（修改336），SDK 目录不需要 `fonts/`。
+OSD 图标字体已在构建期编进二进制，SDK 目录不需要 `fonts/`。
 Linux 产物在 `build/sdk/libmnp-1/`，三个 `.so` 名字是同一个库：
 `libmnp.so.1.0.0` 是库体（SONAME `libmnp.so.1`），`libmnp.so.1` 是运行期名字，
 `libmnp.so` 是链接期名字（`-lmnp`）。部署只需 `libmnp.so.1`；编译还需 `libmnp.so`

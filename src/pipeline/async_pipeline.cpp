@@ -42,6 +42,7 @@ extern "C" {
 #include "render/render_backend.h"   // 【R-P3】"哪个后端在合成"的唯一判
 #include "video/out/present_sync.h"  // 【第10章 A/修改239】提交↔vblank 显示时刻误差
 #include "pipeline/firstframe_shape.h"  // 【#83】首帧停摆的形状判据（抽成纯函数，可单元测试）据
+#include "pipeline/present_count.h"     // 【H1】呈现记账的唯一口径（失败帧不许计数）
 #include "pipeline/path_tag.h"          // 【#91】顶栏解码路径标签的映射（纯函数，可单元测试）
 #include "pipeline/vsync_pacer.h"       // 【#104 第二步】确定性 vsync 节拍的整数式（纯函数）
 #include "pipeline/render_loop_driver.h" // 【修改401·§18.13 阶段 3a】渲染主循环驱动
@@ -159,6 +160,18 @@ AsyncPipeline::AsyncPipeline(jishi::subtitle::OsdManager* osd_manager,
         const char* de = mnp_env("MNP_DEINT");
         if (de && strcmp(de, "0") == 0) {
             deint_mode_ = 0;
+        }
+    }
+
+    // 【M2】TCP 预探测最小间隔只在启动期读一次：断流期间 reconnectLiveStream
+    // 每秒进入 ~90 次，热路径读成员，不再每次 getenv。空=500ms，负数=0（关闭）。
+    {
+        const char* v = mnp_env("MNP_PROBE_MIN_INTERVAL_MS");
+        if (!v || !*v) {
+            probe_min_interval_ms_ = 500;
+        } else {
+            const int n = atoi(v);
+            probe_min_interval_ms_ = n < 0 ? 0 : n;
         }
     }
 
@@ -2251,12 +2264,8 @@ void AsyncPipeline::reconnectLiveStream() {
             // 探测，拒绝型故障（ECONNREFUSED 立即返回）会空转成 ~90 次/秒。
             // 默认 500ms 才真正探测一次；0 = 关闭（回退旧行为）。开关只改
             // 探测频率，不改重试次数、节流间隔与预算语义。
-            const int probe_interval_ms = [] {
-                const char* v = mnp_env("MNP_PROBE_MIN_INTERVAL_MS");
-                if (!v || !*v) return 500;
-                const int n = atoi(v);
-                return n < 0 ? 0 : n;
-            }();
+            // 【M2】参数在构造期读一次（probe_min_interval_ms_），热路径不再 getenv。
+            const int probe_interval_ms = probe_min_interval_ms_;
             if (probe_interval_ms > 0 && rlog_.last_probe_ms > 0 &&
                 now_ms - rlog_.last_probe_ms < probe_interval_ms) {
                 return;   // 间隔未到：本轮不探测、也不做真实 open（不耗预算）
@@ -2287,9 +2296,13 @@ void AsyncPipeline::reconnectLiveStream() {
     }
 
     net_.noteAttemptStarted();   // 真实 open 尝试才计数（TCP 预探测失败路径已提前 return）
+    // 日志里不带完整地址：IPTV 常把账号/令牌放在查询串里，info 级不该原样落盘。
+    std::string log_url = source_url_;
+    const size_t url_cut = log_url.find_first_of("?#");
+    if (url_cut != std::string::npos) log_url = log_url.substr(0, url_cut) + "?<redacted>";
     std::cout << "[Net] net.reconnect state=attempt n=" << net_.attempts()
               << " max=" << net_.config().max_attempts
-              << " url=" << source_url_ << "\n";
+              << " url=" << log_url << "\n";
     showOsd("网络中断，重连中...", 2000, 1);
 
     // 【P4.2】断线前位置（VOD 续播目标；直播流丢弃）
@@ -2698,6 +2711,212 @@ bool ffDiagStarved() {
     return cached == 1;
 }
 
+// demuxLoop 的 seek/结算消费段（原样搬出）：请求消费 + 松手结算 + 暂停态/
+// 正在 seek 的等待。返回 true 表示本拍已消费请求，调用方应 continue。
+bool AsyncPipeline::handleSeekRequest(
+    const std::function<void(double, bool)>& runSeekOnDemuxThread) {
+    // 【缺陷修复】SEEK 请求消费：demuxer_.seek（av_seek_frame）只允许在
+    // 本线程执行（与 av_read_frame 串行），渲染线程的 seek() 仅投递请求。
+    // 连击合并：consume 后 continue 回顶部，可连续执行多次连击合并。
+    // 【修改397】消费节流：上次 executeSeek 的落点帧尚未入队时推迟消费
+    //（pending 保持，target 由后续拍覆盖为最新意图；demux 继续解码当前
+    // 落点），落点帧产出（或 500ms 兜底）后才执行下一跳——节拍=落点帧
+    // 产出周期，保证 12s 真实节奏长按下每个执行节拍必有一帧上屏，不再
+    // 出现"每拍 flush、K 帧永远解不完、队列恒空画面定格"。
+    if (seek_coord_.seek_req_pending_.load()) {
+        bool consume_now = seek_landing_out_;
+        // 【修改399】暂停态按"已上屏"计数节流（不是"已入队"）：暂停时没有
+        // 渲染循环推动队列，handlePausedState 是唯一的弹出路径；若下一拍在
+        // 弹出前执行，executeSeek 的 clear 会把落点帧丢掉（33ms 连发 vs
+        // 100ms 暂停兜底节拍）⇒ 只有松手后才看得到一帧。播放态仍按入队节流
+        //（397 语义不变）。
+        if (consume_now && pause_.paused_.load()) {
+            consume_now =
+                paused_seek_shown_.load(std::memory_order_relaxed) >
+                paused_shown_at_exec_;
+        }
+        if (!consume_now) {
+            struct timespec ts_d_;
+            clock_gettime(CLOCK_MONOTONIC, &ts_d_);
+            const long long now_d = ts_d_.tv_sec * 1000 + ts_d_.tv_nsec / 1000000;
+            if (now_d - seek_exec_ms_ >= 500) {
+                consume_now = true;   // 兜底：落点帧迟迟不出（坏流/纯音频）防死锁
+            }
+        }
+        if (consume_now) {
+    // 【修改394a】pending 判定/取目标/清 pending 收进 takePendingRequest
+    //（读序不变：load 判定 → 读目标 → 清 pending）
+    double t = 0.0;
+    if (seek_coord_.takePendingRequest(&t)) {
+        if (seek_prof_enabled_) {
+            // 【2026-11-06 控制面取证】归因：请求被看见前，本线程停在哪个阻塞点
+            seek_prof_.req_phase.store(demux_phase_.load(std::memory_order_relaxed));
+            seek_prof_.consume_ms.store(seekProfNowUs());   // demux 线程收到请求
+        }
+        // 【R4 取证】请求投递 → demux 循环真正能执行 av_seek_frame 的**排队时长**。
+        // 这一个数就是 IO worker 的全部意义：直读路径必须等在途 av_read_frame 返回
+        // （网络源可达 rw_timeout 量级），worker 路径先与读线程做停车握手。
+        // 不含解码与重新取流——那些混在"[Seek] first frame"里，分不出是谁的成本。
+        const long long post_ms = seek_coord_.takeQueuedPostMs();   // 【修改394a】随迁
+        if (post_ms > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const long long waited = (ts.tv_sec * 1000 + ts.tv_nsec / 1000000) - post_ms;
+            std::cout << "[Demuxer] demux.seek_queued wait_ms=" << waited
+                      << " io_worker=" << (io_worker_active_ ? "on" : "off")
+                      << "\n";
+        }
+        runSeekOnDemuxThread(t, /*settle=*/false);
+        return true;
+    }   // takePendingRequest
+        }   // 【修改397】consume_now
+    }   // 【修改397】pending && 节流判定
+
+    // 【修改398】松手结算消费：keyup 之后补一次精确 seek 到累积目标。
+    // 前提（全部满足才执行）：
+    //   · 没有更新的 seek 请求在等 —— 否则先执行那一拍（连击还在继续）；
+    //   · 不处于 executeSeek 中；
+    //   · 上一拍落点帧已入队（沿用 397 的节流口径）或 500ms 兜底；
+    //   · takeSettleRequest 的静默窗/seq 快照判定通过（滤掉 X11 伪 keyup）。
+    if (seek_coord_.settle_req_pending_.load()) {
+        struct timespec ts_settle;
+        clock_gettime(CLOCK_MONOTONIC, &ts_settle);
+        const long long now_settle =
+            ts_settle.tv_sec * 1000LL + ts_settle.tv_nsec / 1000000LL;
+        bool ready =
+            !seek_coord_.seek_req_pending_.load() && !is_seeking_ &&
+            (seek_landing_out_ || (now_settle - seek_exec_ms_ >= 500));
+        // 【修改399】暂停态结算同样等上一拍落点帧被弹出，避免结算的 clear
+        // 把用户还没看到的最后一拍丢掉（500ms 兜底照旧）。
+        if (ready && pause_.paused_.load() &&
+            now_settle - seek_exec_ms_ < 500) {
+            ready = paused_seek_shown_.load(std::memory_order_relaxed) >
+                    paused_shown_at_exec_;
+        }
+        if (ready) {
+            double t_settle = 0.0;
+            if (seek_coord_.takeSettleRequest(&t_settle, now_settle)) {
+                std::cout << "[Seek] settle -> " << std::fixed
+                          << std::setprecision(3) << t_settle << "\n";
+                runSeekOnDemuxThread(t_settle, /*settle=*/true);
+                return true;
+            }
+        }
+    }
+
+    // 【修改307】例外：暂停态 seek 的落点帧还要解码入队（恰好一帧），
+    // 供暂停路径显示；落点帧入队后标志清除、继续暂停等待。
+    if (is_seeking_ || (pause_.paused_ && !pause_.paused_seek_decode_one_.load())) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return true;
+    }
+    return false;
+}
+
+// demuxLoop 的读包段（原样搬出）：IO worker 阻塞取包 / 直读 + 读失败分类
+// （worker 队列空超时、真 EOF、瞬时错误只在此分类，处置见 handleEofOrFailure）。
+AsyncPipeline::DemuxReadResult AsyncPipeline::pumpPacket(AVPacket* pkt) {
+    // 读取包（所有类型）
+    // 【任务D】IO worker：阻塞读在独立线程（可抛弃），本循环只取包。
+    // 未启用（MNP_IOWORKER=0 / 无 worker）时回退直读，语义不变。
+    // 【P4.2】ABR 信号采集：read 耗时（阻塞 >100ms 记慢读 = 网络供血不足）
+    auto read_start = std::chrono::steady_clock::now();
+    bool read_ok;
+    bool worker_timeout = false;   // 【修改313】worker 队列空 50ms ≠ 读失败
+    if (seek_prof_enabled_) {
+        demux_phase_.store(kDemuxPhasePop, std::memory_order_relaxed);
+    }
+    if (io_worker_active_) {
+        int wret = 0;
+        read_ok = io_worker_->pop(pkt, 50, &wret);
+        if (!read_ok) {
+            if (wret != 0) {
+                // 错误/EOF 记录：同步到 Demuxer 的错误码语义（供下方判定）
+                demuxer_.setLastReadRet(wret);
+            } else {
+                worker_timeout = true;
+            }
+        }
+    } else {
+        read_ok = demuxer_.read(pkt);
+    }
+    double read_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - read_start).count();
+    if (seek_prof_enabled_ && seek_prof_armed_) {
+        seek_prof_.trim_read_us.fetch_add((long long)(read_ms * 1000.0),
+                                          std::memory_order_relaxed);
+        seek_prof_.trim_pkts.fetch_add(1, std::memory_order_relaxed);
+    }
+    DemuxReadResult result;
+    result.ok = read_ok;
+    result.worker_timeout = worker_timeout;
+    result.read_ms = read_ms;
+    return result;
+}
+
+// demuxLoop 的读失败段（原样搬出）：worker 超时重试、真 EOF 置位、网络源
+// 断流重连。所有分支都只 sleep 后回到循环顶部（原 continue 改 return）。
+void AsyncPipeline::handleEofOrFailure(bool worker_timeout) {
+    // 【修改313】pop 超时不是读失败：worker 还在读，只是 50ms 内没交出包
+    // （seek 停车清队后、drvfs 慢读时很常见）。旧代码这时仍去看
+    // lastReadRet()——那是**上一次**的真实错误码，于是"真 EOF 之后 seek
+    // 回中段 + 撞上一次 pop 超时"就会被再次判成 EOF：暂停态落点帧不再
+    // 显示，一按播放立刻 "natural EOF" 且 pause_.paused_ 被置回 ⇒ 永久无声无画
+    // （实测：seek 回 4383.6s，16s 后 play → 立即 EOF 冻结）。
+    if (worker_timeout) {
+        // 【2026-11-06 控制面取证】trim 窗口内 worker 是否供不上（预读空转）
+        if (seek_prof_enabled_ && seek_prof_armed_) {
+            seek_prof_.trim_pop_timeouts.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return;
+    }
+    // 记录本轮连续读失败起点（断流总时长从这一拍算起）
+    if (first_read_fail_ms_ == 0) {
+        first_read_fail_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    // 【修复】只有真正的 EOF 才置位 eof_reached_；瞬时 IO 错误（drvfs 抖动等）
+    // 仅记录重试，否则 eof_reached_ 被永久置位 → 队列耗尽后误判播放结束
+    // 【P4.2】网络源假 EOF 防护：lavf hls 在内建重试耗尽后把 IO 失败
+    // （断连/拒绝，日志 "Failed to open segment"）转成 AVERROR_EOF 上抛，
+    // 并非真播放结束。直播源无真 EOF 一律按断连处理；VOD 以播放位置
+    // 达时长-1.5s 佐证真结束，未达即按断连立即重连（续播回断点）。
+    // 仅对已打开的上下文判定：重连失败后 ctx 为空且 last_read_ret_
+    // 残留 EOF，若走捷径会让 5 次重连预算秒级耗尽 → 落回 2s 节流计数
+    if (demuxer_.hasInput() &&
+        demuxer_.lastReadRet() == AVERROR_EOF) {
+        bool fake_eof = is_network_source_;
+        if (fake_eof && !is_live_stream_) {
+            double pos = clock_offset_.load(std::memory_order_relaxed) + mediaClock();
+            double dur = getDuration();
+            fake_eof = !(dur > 0 && pos >= dur - 1.5);
+        }
+        if (fake_eof) {
+            // 【架构债抽取①】直达重连阈值（判定迁入 net_）
+            net_.forceFailureThreshold();
+        } else {
+            eof_reached_ = true;
+            // 【修改307】落点在 EOF 附近：一次放行收口，避免暂停态
+            // 下 demux 对 EOF 空转
+            pause_.paused_seek_frame_pending_.store(false);
+            pause_.paused_seek_decode_one_.store(false);
+        }
+    }
+    // 【P4】网络韧性：网络源连续读失败达阈值（2s）→ 重连
+    // 【架构债抽取①】节流判定委托 net_.onReadFailure()
+    if (net_.onReadFailure(is_network_source_) ==
+        jishi::pipeline::NetworkResilience::Action::Reconnect) {
+        // 【P4.2】每轮断线只捕获一次断线位置（后续尝试的 flush 会
+        // 清零墙钟原点，重复捕获会读到 0）
+        if (net_.isFirstAttempt()) {
+            reconnect_resume_pos_ = clock_offset_.load(std::memory_order_relaxed) + mediaClock();
+        }
+        reconnectLiveStream();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+
 void AsyncPipeline::demuxLoop() {
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) return;
@@ -2767,192 +2986,11 @@ void AsyncPipeline::demuxLoop() {
         // 按落点挑真实 PCM 强制起播。它只兜底"等首帧呈现"断链的情况，
         // 正常路径（首帧呈现即释放）不受影响。
         maybeForceAudioGateStart();
-        // 【缺陷修复】SEEK 请求消费：demuxer_.seek（av_seek_frame）只允许在
-        // 本线程执行（与 av_read_frame 串行），渲染线程的 seek() 仅投递请求。
-        // 连击合并：consume 后 continue 回顶部，可连续执行多次连击合并。
-        // 【修改397】消费节流：上次 executeSeek 的落点帧尚未入队时推迟消费
-        //（pending 保持，target 由后续拍覆盖为最新意图；demux 继续解码当前
-        // 落点），落点帧产出（或 500ms 兜底）后才执行下一跳——节拍=落点帧
-        // 产出周期，保证 12s 真实节奏长按下每个执行节拍必有一帧上屏，不再
-        // 出现"每拍 flush、K 帧永远解不完、队列恒空画面定格"。
-        if (seek_coord_.seek_req_pending_.load()) {
-            bool consume_now = seek_landing_out_;
-            // 【修改399】暂停态按"已上屏"计数节流（不是"已入队"）：暂停时没有
-            // 渲染循环推动队列，handlePausedState 是唯一的弹出路径；若下一拍在
-            // 弹出前执行，executeSeek 的 clear 会把落点帧丢掉（33ms 连发 vs
-            // 100ms 暂停兜底节拍）⇒ 只有松手后才看得到一帧。播放态仍按入队节流
-            //（397 语义不变）。
-            if (consume_now && pause_.paused_.load()) {
-                consume_now =
-                    paused_seek_shown_.load(std::memory_order_relaxed) >
-                    paused_shown_at_exec_;
-            }
-            if (!consume_now) {
-                struct timespec ts_d_;
-                clock_gettime(CLOCK_MONOTONIC, &ts_d_);
-                const long long now_d = ts_d_.tv_sec * 1000 + ts_d_.tv_nsec / 1000000;
-                if (now_d - seek_exec_ms_ >= 500) {
-                    consume_now = true;   // 兜底：落点帧迟迟不出（坏流/纯音频）防死锁
-                }
-            }
-            if (consume_now) {
-        // 【修改394a】pending 判定/取目标/清 pending 收进 takePendingRequest
-        //（读序不变：load 判定 → 读目标 → 清 pending）
-        double t = 0.0;
-        if (seek_coord_.takePendingRequest(&t)) {
-            if (seek_prof_enabled_) {
-                // 【2026-11-06 控制面取证】归因：请求被看见前，本线程停在哪个阻塞点
-                seek_prof_.req_phase.store(demux_phase_.load(std::memory_order_relaxed));
-                seek_prof_.consume_ms.store(seekProfNowUs());   // demux 线程收到请求
-            }
-            // 【R4 取证】请求投递 → demux 循环真正能执行 av_seek_frame 的**排队时长**。
-            // 这一个数就是 IO worker 的全部意义：直读路径必须等在途 av_read_frame 返回
-            // （网络源可达 rw_timeout 量级），worker 路径先与读线程做停车握手。
-            // 不含解码与重新取流——那些混在"[Seek] first frame"里，分不出是谁的成本。
-            const long long post_ms = seek_coord_.takeQueuedPostMs();   // 【修改394a】随迁
-            if (post_ms > 0) {
-                struct timespec ts;
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                const long long waited = (ts.tv_sec * 1000 + ts.tv_nsec / 1000000) - post_ms;
-                std::cout << "[Demuxer] demux.seek_queued wait_ms=" << waited
-                          << " io_worker=" << (io_worker_active_ ? "on" : "off")
-                          << "\n";
-            }
-            runSeekOnDemuxThread(t, /*settle=*/false);
-            continue;
-        }   // takePendingRequest
-            }   // 【修改397】consume_now
-        }   // 【修改397】pending && 节流判定
+        if (handleSeekRequest(runSeekOnDemuxThread)) continue;
 
-        // 【修改398】松手结算消费：keyup 之后补一次精确 seek 到累积目标。
-        // 前提（全部满足才执行）：
-        //   · 没有更新的 seek 请求在等 —— 否则先执行那一拍（连击还在继续）；
-        //   · 不处于 executeSeek 中；
-        //   · 上一拍落点帧已入队（沿用 397 的节流口径）或 500ms 兜底；
-        //   · takeSettleRequest 的静默窗/seq 快照判定通过（滤掉 X11 伪 keyup）。
-        if (seek_coord_.settle_req_pending_.load()) {
-            struct timespec ts_settle;
-            clock_gettime(CLOCK_MONOTONIC, &ts_settle);
-            const long long now_settle =
-                ts_settle.tv_sec * 1000LL + ts_settle.tv_nsec / 1000000LL;
-            bool ready =
-                !seek_coord_.seek_req_pending_.load() && !is_seeking_ &&
-                (seek_landing_out_ || (now_settle - seek_exec_ms_ >= 500));
-            // 【修改399】暂停态结算同样等上一拍落点帧被弹出，避免结算的 clear
-            // 把用户还没看到的最后一拍丢掉（500ms 兜底照旧）。
-            if (ready && pause_.paused_.load() &&
-                now_settle - seek_exec_ms_ < 500) {
-                ready = paused_seek_shown_.load(std::memory_order_relaxed) >
-                        paused_shown_at_exec_;
-            }
-            if (ready) {
-                double t_settle = 0.0;
-                if (seek_coord_.takeSettleRequest(&t_settle, now_settle)) {
-                    std::cout << "[Seek] settle -> " << std::fixed
-                              << std::setprecision(3) << t_settle << "\n";
-                    runSeekOnDemuxThread(t_settle, /*settle=*/true);
-                    continue;
-                }
-            }
-        }
-
-        // 【修改307】例外：暂停态 seek 的落点帧还要解码入队（恰好一帧），
-        // 供暂停路径显示；落点帧入队后标志清除、继续暂停等待。
-        if (is_seeking_ || (pause_.paused_ && !pause_.paused_seek_decode_one_.load())) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
-
-        // 读取包（所有类型）
-        // 【任务D】IO worker：阻塞读在独立线程（可抛弃），本循环只取包。
-        // 未启用（MNP_IOWORKER=0 / 无 worker）时回退直读，语义不变。
-        // 【P4.2】ABR 信号采集：read 耗时（阻塞 >100ms 记慢读 = 网络供血不足）
-        auto read_start = std::chrono::steady_clock::now();
-        bool read_ok;
-        bool worker_timeout = false;   // 【修改313】worker 队列空 50ms ≠ 读失败
-        if (seek_prof_enabled_) {
-            demux_phase_.store(kDemuxPhasePop, std::memory_order_relaxed);
-        }
-        if (io_worker_active_) {
-            int wret = 0;
-            read_ok = io_worker_->pop(pkt, 50, &wret);
-            if (!read_ok) {
-                if (wret != 0) {
-                    // 错误/EOF 记录：同步到 Demuxer 的错误码语义（供下方判定）
-                    demuxer_.setLastReadRet(wret);
-                } else {
-                    worker_timeout = true;
-                }
-            }
-        } else {
-            read_ok = demuxer_.read(pkt);
-        }
-        double read_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - read_start).count();
-        if (seek_prof_enabled_ && seek_prof_armed_) {
-            seek_prof_.trim_read_us.fetch_add((long long)(read_ms * 1000.0),
-                                              std::memory_order_relaxed);
-            seek_prof_.trim_pkts.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (!read_ok) {
-            // 【修改313】pop 超时不是读失败：worker 还在读，只是 50ms 内没交出包
-            // （seek 停车清队后、drvfs 慢读时很常见）。旧代码这时仍去看
-            // lastReadRet()——那是**上一次**的真实错误码，于是"真 EOF 之后 seek
-            // 回中段 + 撞上一次 pop 超时"就会被再次判成 EOF：暂停态落点帧不再
-            // 显示，一按播放立刻 "natural EOF" 且 pause_.paused_ 被置回 ⇒ 永久无声无画
-            // （实测：seek 回 4383.6s，16s 后 play → 立即 EOF 冻结）。
-            if (worker_timeout) {
-                // 【2026-11-06 控制面取证】trim 窗口内 worker 是否供不上（预读空转）
-                if (seek_prof_enabled_ && seek_prof_armed_) {
-                    seek_prof_.trim_pop_timeouts.fetch_add(1, std::memory_order_relaxed);
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                continue;
-            }
-            // 记录本轮连续读失败起点（断流总时长从这一拍算起）
-            if (first_read_fail_ms_ == 0) {
-                first_read_fail_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
-            }
-            // 【修复】只有真正的 EOF 才置位 eof_reached_；瞬时 IO 错误（drvfs 抖动等）
-            // 仅记录重试，否则 eof_reached_ 被永久置位 → 队列耗尽后误判播放结束
-            // 【P4.2】网络源假 EOF 防护：lavf hls 在内建重试耗尽后把 IO 失败
-            // （断连/拒绝，日志 "Failed to open segment"）转成 AVERROR_EOF 上抛，
-            // 并非真播放结束。直播源无真 EOF 一律按断连处理；VOD 以播放位置
-            // 达时长-1.5s 佐证真结束，未达即按断连立即重连（续播回断点）。
-            // 仅对已打开的上下文判定：重连失败后 ctx 为空且 last_read_ret_
-            // 残留 EOF，若走捷径会让 5 次重连预算秒级耗尽 → 落回 2s 节流计数
-            if (demuxer_.hasInput() &&
-                demuxer_.lastReadRet() == AVERROR_EOF) {
-                bool fake_eof = is_network_source_;
-                if (fake_eof && !is_live_stream_) {
-                    double pos = clock_offset_.load(std::memory_order_relaxed) + mediaClock();
-                    double dur = getDuration();
-                    fake_eof = !(dur > 0 && pos >= dur - 1.5);
-                }
-                if (fake_eof) {
-                    // 【架构债抽取①】直达重连阈值（判定迁入 net_）
-                    net_.forceFailureThreshold();
-                } else {
-                    eof_reached_ = true;
-                    // 【修改307】落点在 EOF 附近：一次放行收口，避免暂停态
-                    // 下 demux 对 EOF 空转
-                    pause_.paused_seek_frame_pending_.store(false);
-                    pause_.paused_seek_decode_one_.store(false);
-                }
-            }
-            // 【P4】网络韧性：网络源连续读失败达阈值（2s）→ 重连
-            // 【架构债抽取①】节流判定委托 net_.onReadFailure()
-            if (net_.onReadFailure(is_network_source_) ==
-                jishi::pipeline::NetworkResilience::Action::Reconnect) {
-                // 【P4.2】每轮断线只捕获一次断线位置（后续尝试的 flush 会
-                // 清零墙钟原点，重复捕获会读到 0）
-                if (net_.isFirstAttempt()) {
-                    reconnect_resume_pos_ = clock_offset_.load(std::memory_order_relaxed) + mediaClock();
-                }
-                reconnectLiveStream();
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const DemuxReadResult rd = pumpPacket(pkt);
+        if (!rd.ok) {
+            handleEofOrFailure(rd.worker_timeout);
             continue;
         }
         net_.onReadSuccess();
@@ -2972,7 +3010,7 @@ void AsyncPipeline::demuxLoop() {
             const long long now_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
-            const double feed_ms = io_worker_active_ ? 0.0 : read_ms;
+            const double feed_ms = io_worker_active_ ? 0.0 : rd.read_ms;
             double stall_ratio = 0.0;
             if (net_.abrAccumulate(feed_ms, now_ms, &stall_ratio)) {
                 abrTick(stall_ratio);
@@ -5438,8 +5476,25 @@ bool AsyncPipeline::renderFrameFromQueue() {
     g_seg0_prev = seg.pop;
     seg.pre_swap = seg.pop;   // 【W-⑫】SDL 路径不动这条分界，给个合法初值
 
-    renderer_.render(queued_frame);
-    rendered_frames_.fetch_add(1, std::memory_order_relaxed);
+    // 【H1】只按渲染器回报的"真的上屏"计数：失败帧不再让 rendered_frames_ 自增，
+    // 否则整场失败（黑屏/冻屏）时 `rendered_frames_ == 0` 的 0 帧判据永远不触发。
+    const bool presented = renderer_.render(queued_frame);
+    if (countsAsPresented(presented)) {
+        rendered_frames_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        // 连续失败按 30s 摘要，禁止逐帧刷屏
+        static long long s_fail = 0;
+        static long long s_logged = 0;
+        static std::chrono::steady_clock::time_point s_last_log{};
+        ++s_fail;
+        const auto now = std::chrono::steady_clock::now();
+        if (s_logged == 0 || now - s_last_log >= std::chrono::seconds(30)) {
+            MNP_LOGW_ERR("Pipeline", "render.failed frames=%lld suppressed=%lld",
+                         s_fail, s_fail - s_logged - (s_logged == 0 ? 0 : 1));
+            s_logged = s_fail;
+            s_last_log = now;
+        }
+    }
     // 【常开自诊断】每帧上屏：视频 pts/视频钟/积压 + 音频钟/门控/PCM 环水位。
     // 只为停摆时能一句话定性，开销是几个原子读。
     {
@@ -5447,10 +5502,12 @@ bool AsyncPipeline::renderFrameFromQueue() {
         const double pts_sec = (queued_frame->pts != AV_NOPTS_VALUE)
                                    ? queued_frame->pts * av_q2d(time_base_) : -1.0;
         diag::set_paused(paused_now);
-        diag::note_present(pts_sec, getCurrentTime(),
-                           (int)rendered_frames_.load(std::memory_order_relaxed),
-                           audio_queue_ ? (int)audio_queue_->size() : 0,
-                           video_queue_ ? (int)video_queue_->size() : 0);
+        if (presented) {
+            diag::note_present(pts_sec, getCurrentTime(),
+                               (int)rendered_frames_.load(std::memory_order_relaxed),
+                               audio_queue_ ? (int)audio_queue_->size() : 0,
+                               video_queue_ ? (int)video_queue_->size() : 0);
+        }
         diag::note_audio(audio_output_.audioClockValid(), audio_output_.isOpen(),
                          audio_output_.deviceLost(),
                          audio_output_.anchorPts() + audio_output_.audioClockSeconds(),
@@ -5999,8 +6056,8 @@ bool AsyncPipeline::handleEof() {
     // 把它记成成功——这与修改189 那条"读不到当成 0 行⇒正常"是同一个形状。
     // 为什么排除 headless：无头模式在 consumeHeadlessFrame 里就 return 了，
     // rendered_frames_ 本来恒 0，把它当失败等于每次无头跑都谎报一次事故。
-    if (!headless_ && video_stream_index_ >= 0 &&
-        rendered_frames_.load(std::memory_order_relaxed) == 0) {
+    if (zeroPresentationVerdict(headless_, video_stream_index_,
+                                rendered_frames_.load(std::memory_order_relaxed))) {
         zero_presentation_.store(true, std::memory_order_relaxed);
         printf("[Pipeline] 会话结束但 0 帧呈现（有视频流、非无头）⇒ 这不是播完，是失败\n");
     }

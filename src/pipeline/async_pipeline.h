@@ -373,6 +373,19 @@ private:
 
     // ---- 线程方法 ----
     void demuxLoop();           // demux线程：读取所有包，分发到视频/音频队列
+    // demuxLoop 拆分（只搬体，不改行为）：seek/结算请求消费 + 暂停/正在 seek
+    // 等待；返回 true=本拍已消费请求，调用方应 continue。
+    bool handleSeekRequest(const std::function<void(double, bool)>& runSeekOnDemuxThread);
+    // 读包结果：ok=false 时由 handleEofOrFailure 处置；worker_timeout 区分
+    // "worker 队列空超时" 与真实读失败；read_ms 供 ABR 慢读计量。
+    struct DemuxReadResult {
+        bool ok = false;
+        bool worker_timeout = false;
+        double read_ms = 0.0;
+    };
+    DemuxReadResult pumpPacket(AVPacket* pkt);   // 读包 + 读失败分类
+    // 读失败/EOF/断流重连路径：所有分支 sleep 后回到循环顶部。
+    void handleEofOrFailure(bool worker_timeout);
     void stallWatchdogLoop();   // 【修改264】停摆看门狗
     void audioDecodeLoop(); // 音频解码线程：从AudioPacketQueue取包解码
 
@@ -778,6 +791,9 @@ private:
         long long last_probe_ms = 0;    // 上次真实 TCP 探测时刻（最小探测间隔用）
     };
     ReconnectLog rlog_;
+    // 【M2】TCP 预探测最小间隔（ms）：构造期从 MNP_PROBE_MIN_INTERVAL_MS 读一次，
+    // 断流热路径只读本成员；0 = 关闭限频，语义与旧实现一致。
+    int probe_min_interval_ms_ = 500;
     // 本轮连续读失败的起点（单调时钟 ms；成功读即清零）。
     // 用于 outage_ms = 真实断流总时长，而不是"从首次重连触发算起"（后者会
     // 少算 2~8s 的失败累积期）。

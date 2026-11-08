@@ -11,6 +11,8 @@
 //   - 只对本地文件启用（含 "://" 的网络源直接禁用）；
 //   - 请求合并：拖动时只保留最新目标，解码完发现目标已变（>1.5s）就丢弃重来；
 //   - 单次解码限时 1.5s / 120 个包，超时放弃本次（不阻塞 UI，也不拖累播放）；
+//   - 打开与 find_stream_info 另有 rw_timeout + 8s 总截止，换源/析构主动中断，
+//     "只连不回"的输入不会卡住预览线程或拖住窗口关闭；
 //   - MNP_PREVIEW=0 整体关闭。
 
 #include <memory>
@@ -40,6 +42,8 @@ public:
     // 有新图时返回 true 并拷贝（管线每帧调用，未更新时零拷贝开销）
     bool fetch(PreviewImage* out);
     bool enabled() const;
+    // 诊断/测试用：工作线程当前是否空闲（无请求在处理）
+    bool idleForTest() const;
 
 private:
     struct Impl;

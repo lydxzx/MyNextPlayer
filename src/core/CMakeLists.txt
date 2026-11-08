@@ -23,7 +23,8 @@ set(PLATFORM_SOURCES
 )
 if(WIN32)
     list(APPEND PLATFORM_SOURCES ../platform/window_win32.cpp
-        ../platform/mnp_gl_loader_win32.cpp)  # 【K 项·阶段③】GL 3.x 转发桩
+        ../platform/mnp_gl_loader_win32.cpp   # 【K 项·阶段③】GL 3.x 转发桩
+        ../platform/vk_loader_win32.cpp)     # 单文件 exe：释放内嵌的 vulkan-1.dll
     # 【蓝图 P 项 / P2.1 Windows】D3D11VA→GL 零拷贝 D3D 侧半边（WGL 半边在 gl_renderer.c）
     list(APPEND PLATFORM_SOURCES ../render/d3d11_interop.cpp)
     # 【第9章 R 项 / P2a】D3D11 呈现路径自检（设备+交换链+回读+Present；只在 Windows 编）
@@ -49,24 +50,44 @@ if(NOT WIN32 AND PULSE_LIB AND PULSE_SIMPLE_LIB)
     list(APPEND AUDIO_BACKEND_SOURCES audio/PulseAudioBackend.cpp)
 endif()
 
-# 【修改336】把 OSD 图标字体编进二进制（构建期生成 C++ 字节数组）：
-# Windows/Linux、本机/GitHub 构建走同一逻辑，产物不再依赖 fonts/ 目录。
+# 【内嵌字体】把 OSD 图标字体编进二进制（构建期生成 C++ 字节数组）：
+# Windows/Linux、本机/CI 走同一逻辑，产物不再依赖 fonts/ 目录。
+# 字体是硬要求（图标字形必须由二进制兜底），缺 Python3 直接失败而不是静默降级。
 find_package(Python3 COMPONENTS Interpreter QUIET)
 set(MNP_OSD_FONT_CPP "${CMAKE_BINARY_DIR}/generated/osd_font_data.cpp")
 set(MNP_OSD_FONT_SRC "")
-if(Python3_Interpreter_FOUND)
-    add_custom_command(OUTPUT "${MNP_OSD_FONT_CPP}"
+if(NOT Python3_Interpreter_FOUND)
+    message(FATAL_ERROR
+        "Python3 not found: OSD icon font must be embedded into the binary. "
+        "Install Python 3 (build-time only) and re-configure.")
+endif()
+add_custom_command(OUTPUT "${MNP_OSD_FONT_CPP}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/generated"
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/cmake/embed_font.py"
+            "${CMAKE_SOURCE_DIR}/assets/fonts/DejaVuSerif.ttf"
+            "${MNP_OSD_FONT_CPP}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/assets/fonts/DejaVuSerif.ttf"
+            "${CMAKE_SOURCE_DIR}/cmake/embed_font.py"
+    COMMENT "embed OSD icon font into binary")
+set(MNP_OSD_FONT_SRC "${MNP_OSD_FONT_CPP}")
+add_compile_definitions(MNP_OSD_FONT_EMBEDDED=1)
+
+# 【Linux 窗口图标】把 256px 图标 PNG 编进二进制：X11 要自己写 _NET_WM_ICON，
+# SDL 要喂 SDL_SetWindowIcon，运行期必须拿到像素；不依赖 AppImage 里
+# /usr/share/icons 的系统安装，也不读外部文件。
+# 只加进非 Windows 的源表：Windows 图标走 .rc 资源 + 窗口类 hIcon。
+if(NOT WIN32)
+    set(MNP_WINDOW_ICON_CPP "${CMAKE_BINARY_DIR}/generated/window_icon_data.cpp")
+    add_custom_command(OUTPUT "${MNP_WINDOW_ICON_CPP}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/generated"
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/cmake/embed_font.py"
-                "${CMAKE_SOURCE_DIR}/assets/fonts/DejaVuSerif.ttf"
-                "${MNP_OSD_FONT_CPP}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/assets/fonts/DejaVuSerif.ttf"
+                "${CMAKE_SOURCE_DIR}/assets/icons/jishi_player_256.png"
+                "${MNP_WINDOW_ICON_CPP}" kWindowIconPngData kWindowIconPngSize
+        DEPENDS "${CMAKE_SOURCE_DIR}/assets/icons/jishi_player_256.png"
                 "${CMAKE_SOURCE_DIR}/cmake/embed_font.py"
-        COMMENT "embed OSD icon font into binary")
-    set(MNP_OSD_FONT_SRC "${MNP_OSD_FONT_CPP}")
-    add_compile_definitions(MNP_OSD_FONT_EMBEDDED=1)
-else()
-    message(WARNING "Python3 not found: OSD icon font falls back to fonts/ or system font")
+        COMMENT "embed window icon into binary")
+    list(APPEND PLATFORM_SOURCES "${MNP_WINDOW_ICON_CPP}"
+        ../platform/window_icon.cpp)
 endif()
 
 add_library(player_core
@@ -121,6 +142,7 @@ add_library(player_core
     ${ADVANCED_PLAYBACK_SOURCES}
     ${PLATFORM_SOURCES}
     ${MNP_OSD_FONT_SRC}
+    embedded_font.cpp               # 内嵌字体访问口（libass / X11 / Win32 共用）
 )
 # 【P1.6】../platform/audio/video_window 两文件切除：零调用的死代码
 # 【P1.6】../render/shader.cpp 切除：Shader 类零调用（GL 走 gl_renderer 直调）
@@ -189,6 +211,23 @@ if(NOT WIN32)
         target_include_directories(player_core PRIVATE ${X11_INCLUDE_DIR})
         target_link_libraries(player_core ${X11_LIBRARIES})
         message(STATUS "Platform window: X11+GLX native backend enabled")
+
+        # 引导文案的中文渲染走 Xft（fontconfig 选字 + freetype 光栅化）：
+        # 现代发行版只提供 Xft 字体，核心字体 X 字体名基本为空。
+        # 找不到 Xft 开发包 → 不定义宏，window_x11.cpp 退回核心字体，
+        # 此时中文一律判否、引导文案走英文，仍然不会出现方块。
+        find_path(MNP_XFT_INCLUDE_DIR X11/Xft/Xft.h)
+        find_library(MNP_XFT_LIBRARY NAMES Xft)
+        find_library(MNP_XRENDER_LIBRARY NAMES Xrender)
+        if(MNP_XFT_INCLUDE_DIR AND MNP_XFT_LIBRARY AND MNP_XRENDER_LIBRARY)
+            target_compile_definitions(player_core PRIVATE MNP_HAVE_XFT)
+            target_include_directories(player_core PRIVATE ${MNP_XFT_INCLUDE_DIR})
+            target_link_libraries(player_core
+                ${MNP_XFT_LIBRARY} ${MNP_XRENDER_LIBRARY})
+            message(STATUS "Platform window: Xft text rendering enabled (${MNP_XFT_LIBRARY})")
+        else()
+            message(STATUS "Platform window: Xft dev missing (libxft-dev), hint text uses core fonts only")
+        endif()
     else()
         message(STATUS "Platform window: X11 dev headers missing, native backend disabled (sdl fallback only)")
     endif()
@@ -293,7 +332,7 @@ target_link_libraries(libmnp PRIVATE
 # ---------------------------------------------------------------------
 # 【修改332】SDK 打包：cmake --build <dir> --target sdk --config Release
 # 产物目录 <build>/sdk/libmnp-1/：库（+ Windows 导入库）+ 公开头文件（+ 非静态时的 FFmpeg DLL）
-# OSD 字体已在修改336 编进二进制，不再随 SDK 分发 fonts/。
+# OSD 图标字体已在构建期编进二进制，不再随 SDK 分发 fonts/。
 # ---------------------------------------------------------------------
 set(MNP_SDK_DIR "${CMAKE_BINARY_DIR}/sdk/libmnp-1")
 # Windows 的 C/C++ 调用方需要导入库才能链 libmnp-1.dll（ctypes/LoadLibrary 不需要）。

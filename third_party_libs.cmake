@@ -3,7 +3,7 @@
 
 # ===================================================================
 # 平台差异：
-#   Linux —— 使用项目内 third_party/ 预编译 .a（历史布局，保持不变）
+#   Linux —— 使用源码编译并安装到 MNP_DEPS_PREFIX 的共享库（默认 /opt/mnp）
 #   Windows —— 由 vcpkg 提供（方案A：MSVC + vcpkg，triplet x64-windows-static-md）
 #             安装方式见 scripts/setup_windows_deps.sh
 #             vcpkg toolchain 已把 installed/<triplet>/{include,lib}
@@ -28,19 +28,29 @@ if(WIN32)
     # 供根 CMakeLists 拼接字体配置路径等（Windows 下不使用）
     set(THIRD_PARTY_INSTALL_PREFIX "")
 else()
-    set(THIRD_PARTY_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/third_party")
+    # ---- Linux：依赖统一源码编译安装到 MNP_DEPS_PREFIX（默认 /opt/mnp）----
+    # third_party/ 下的预编译 .a 已淘汰：它们引用了高版本 glibc 才导出的符号
+    # （如 __isoc23_strtol，glibc 2.38+），在低基线目标机上链接失败；且版本
+    # 固定在少数几个老版本，无法跟随上游安全更新。
+    if(NOT DEFINED MNP_DEPS_PREFIX)
+        set(MNP_DEPS_PREFIX "/opt/mnp" CACHE PATH "第三方依赖安装前缀（源码编译产物）")
+    endif()
+    set(THIRD_PARTY_INSTALL_PREFIX "${MNP_DEPS_PREFIX}")
 
-    # 静态库文件路径
-    set(LIBASS_LIBRARY     "${THIRD_PARTY_INSTALL_PREFIX}/libass/lib/libass.a")
-    set(FREETYPE_LIBRARY   "${THIRD_PARTY_INSTALL_PREFIX}/freetype/lib/libfreetype.a")
-    set(FRIBIDI_LIBRARY    "${THIRD_PARTY_INSTALL_PREFIX}/fribidi/lib/libfribidi.a")
-    set(HARFBUZZ_LIBRARY   "${THIRD_PARTY_INSTALL_PREFIX}/harfbuzz/lib/libharfbuzz.a")
-    set(FONTCONFIG_LIBRARY "${THIRD_PARTY_INSTALL_PREFIX}/fontconfig/lib/libfontconfig.a")
+    # 共享库文件路径（ELF 的 SONAME 由链接器记录，运行时由 LD_LIBRARY_PATH 定位）
+    set(LIBASS_LIBRARY     "${MNP_DEPS_PREFIX}/lib/libass.so")
+    set(FREETYPE_LIBRARY   "${MNP_DEPS_PREFIX}/lib/libfreetype.so")
+    set(FRIBIDI_LIBRARY    "${MNP_DEPS_PREFIX}/lib/libfribidi.so")
+    set(HARFBUZZ_LIBRARY   "${MNP_DEPS_PREFIX}/lib/libharfbuzz.so")
+    set(FONTCONFIG_LIBRARY "${MNP_DEPS_PREFIX}/lib/libfontconfig.so")
 
     # Include 路径
-    set(LIBASS_INCLUDE_DIR     "${THIRD_PARTY_INSTALL_PREFIX}/libass/include")
-    set(FREETYPE_INCLUDE_DIR   "${THIRD_PARTY_INSTALL_PREFIX}/freetype/include/freetype2")
-    set(FRIBIDI_INCLUDE_DIR    "${THIRD_PARTY_INSTALL_PREFIX}/fribidi/include")
-    set(HARFBUZZ_INCLUDE_DIR   "${THIRD_PARTY_INSTALL_PREFIX}/harfbuzz/include/harfbuzz")
-    set(FONTCONFIG_INCLUDE_DIR "${THIRD_PARTY_INSTALL_PREFIX}/fontconfig/include")
+    set(LIBASS_INCLUDE_DIR     "${MNP_DEPS_PREFIX}/include")
+    set(FREETYPE_INCLUDE_DIR   "${MNP_DEPS_PREFIX}/include/freetype2")
+    set(FRIBIDI_INCLUDE_DIR    "${MNP_DEPS_PREFIX}/include")
+    set(HARFBUZZ_INCLUDE_DIR   "${MNP_DEPS_PREFIX}/include/harfbuzz")
+    set(FONTCONFIG_INCLUDE_DIR "${MNP_DEPS_PREFIX}/include")
+
+    # 传递依赖（expat/zlib/png/brotli/lzma）也走同一前缀，避免混用系统旧版
+    link_directories("${MNP_DEPS_PREFIX}/lib")
 endif()

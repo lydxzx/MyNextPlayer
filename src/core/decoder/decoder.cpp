@@ -36,6 +36,10 @@ namespace jishi { namespace core {
 static std::atomic<long long> s_mem_alloc_bytes{0};
 static std::atomic<long long> s_mem_alloc_count{0};
 
+// 单帧解码像素上限（8192×8192）：解压炸弹/畸形流在解码库内被拒，
+// 走既有的初始化或送包失败路径，不会按声明尺寸分配巨量内存。
+static const int64_t kMaxDecodePixels = 8192LL * 8192LL;
+
 long long Decoder::diagAllocBytes() {
     return s_mem_alloc_bytes.load(std::memory_order_relaxed);
 }
@@ -667,6 +671,7 @@ bool Decoder::tryOpenHwWithCodec(AVCodecParameters* codecpar, const AVCodec* cod
             av_buffer_unref(&hw_dev_ctx);
             continue;
         }
+        codec_ctx_->max_pixels = kMaxDecodePixels;
 
         // 设置硬件设备上下文
         codec_ctx_->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
@@ -788,6 +793,7 @@ bool Decoder::tryInitSwDecoder(AVCodecParameters* codecpar) {
 
     int ret = avcodec_parameters_to_context(codec_ctx_, codecpar);
     if (ret < 0) return false;
+    codec_ctx_->max_pixels = kMaxDecodePixels;
 
     // 多线程解码配置（【P2.3】按分辨率选择线程数）
     int thread_count = chooseThreadCount(width_, height_);

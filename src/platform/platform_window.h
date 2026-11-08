@@ -55,6 +55,9 @@ struct WindowConfig {
     // showWindow() 揭示——用户看到的第一个画面就是视频本身，而不是 1.3s 的
     // 未初始化表面（Win11 呈白 / WSLg 呈黑）。false = 行为完全不变。
     bool deferShow = false;
+    // 启动引导窗口的居中提示文字（UTF-8）。nullptr = 普通播放窗口；
+    // 播放器接管同一窗口前调用 setHintText(nullptr) 清掉提示。
+    const char* hint = nullptr;
 };
 
 class IWindowSystem {
@@ -64,6 +67,9 @@ public:
     virtual bool createWindow(const WindowConfig& cfg) = 0;
     virtual void destroyWindow() = 0;
     virtual bool isOpen() const = 0;
+
+    // 启动引导窗口：显示/清除居中提示文字（UTF-8）。默认 no-op。
+    virtual void setHintText(const char* text) { (void)text; }
 
     // 非阻塞事件轮询；返回 false = 无事件（只消费线程安全队列，不碰窗口 API）
     virtual bool pollEvent(MnpEvent& out) = 0;
@@ -155,6 +161,16 @@ public:
 // 工厂：按 MNP_WINDOW 选择；native 编译期不支持或运行期无显示 → 自动落 Sdl
 // （并打日志）。返回堆对象，调用方 delete。
 IWindowSystem* createWindowSystem();
+
+// 【启动引导窗→播放器交接】把已建好的窗口交给下一次 createWindowSystem()：
+// 播放器内核建 Renderer 时取走同一实例，createWindow() 因窗口已存在直接复用，
+// 从而"拖入文件后在同一窗口内起播"，不关窗再开窗。
+void offerWindowSystem(IWindowSystem* ws);
+
+// 引导文字能力：平台后端能否把 sample_utf8 这段文本**逐字**画出来。
+// 传样本而不是布尔"支持中文"，是因为缺字形的表现是方块——只有确认每个
+// 码点都有字形才算能画。判否时调用方必须退回纯 ASCII。
+bool platformCanRenderCjk(const char* sample_utf8);
 
 // 各实现构造函数（window_*.cpp 提供；跨 TU 工厂路由用）
 IWindowSystem* makeSdlWindowSystem();

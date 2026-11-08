@@ -12,6 +12,7 @@
 #include "audio/pulse_audio_backend.h"   // 【Q 项·第 3 批】Linux 原生后端
 #endif
 
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -460,6 +461,7 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
         ola_prev_end_ = 0;
         ola_has_template_ = false;
         ola_src_.clear();
+        ola_src_off_ = 0;
         ola_src_base_ = 0;
         ola_hold_acc_ = 0.0;
         ola_hs_ = Hs;
@@ -468,6 +470,17 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
 
     // Hann 窗（COLA：Hop=Na/m 时 OLA 和 = m/2，缩放 2*Hs/Na 补偿）
     const float cola_scale = 2.0f * (float)Hs / (float)Na;
+
+    // 【M1】Hann 窗表只算一次：此前每个 hop 重算 Na 次 cos（48k/512 步长下
+    // ~9.6 万次/秒，全部落在音频回调线程）。表与速度无关（只依赖 Na），
+    // 值与原式逐点一致，听感不变。
+    static const std::array<float, OLA_N> hann = [] {
+        std::array<float, OLA_N> w{};
+        for (int i = 0; i < OLA_N; ++i) {
+            w[(size_t)i] = 0.5f * (1.0f - std::cos(6.2831853f * (float)i / (float)OLA_N));
+        }
+        return w;
+    }();
 
     int produced = 0;
     while (produced < out_frames) {
@@ -517,29 +530,47 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
                 // erase(begin, begin + drop*ch) 直接越过 vector 尾部 →
                 // memmove 读野指针（现场 0xc0000005，栈 AudioOutput.cpp:502）。
                 // drop >= avail 时等价于"整段丢"，clear() 后 base 对齐 p 语义不变。
-                const size_t avail_frames = ola_src_.size() / (size_t)ch;
+                // 【M1】改为读游标：drop 只推进 ola_src_off_，不再搬移剩余样本。
+                const size_t avail_frames =
+                    ola_src_.size() / (size_t)ch - ola_src_off_;
                 const size_t drop = (size_t)(p - ola_src_base_);
                 if (drop >= avail_frames) {
                     ola_src_.clear();
+                    ola_src_off_ = 0;
                 } else {
-                    ola_src_.erase(ola_src_.begin(),
-                                   ola_src_.begin() + drop * (size_t)ch);
+                    ola_src_off_ += drop;
                 }
                 ola_src_base_ = p;
             }
-            while ((int64_t)ola_src_.size() / ch + ola_src_base_ < need_end) {
+            while ((int64_t)(ola_src_.size() / (size_t)ch - ola_src_off_) +
+                       ola_src_base_ < need_end) {
                 uint8_t tmp[4096];
                 int got = queue_->pop(tmp, sizeof(tmp));
                 if (got <= 0) {
                     ola_starved_ = true;
                     break;  // 欠载：补静音
                 }
+                // 【M1】被读掉的头部每累计 ≥64KB 才压实一次（摊还 O(1)），
+                // 取代原来每次丢帧都从头 memmove 剩余样本。
+                if (ola_src_off_ > 0 &&
+                    ola_src_off_ * (size_t)ch * sizeof(int16_t) >= (64u << 10)) {
+                    const size_t keep =
+                        ola_src_.size() - ola_src_off_ * (size_t)ch;
+                    if (keep) {
+                        std::memmove(ola_src_.data(),
+                                     ola_src_.data() + ola_src_off_ * (size_t)ch,
+                                     keep * sizeof(int16_t));
+                    }
+                    ola_src_.resize(keep);
+                    ola_src_off_ = 0;
+                }
                 size_t old = ola_src_.size();
                 ola_src_.resize(old + got / (int)sizeof(int16_t));
                 std::memcpy(ola_src_.data() + old, tmp, got);
             }
         }
-        int64_t avail = (int64_t)ola_src_.size() / ch + ola_src_base_;
+        int64_t avail = (int64_t)(ola_src_.size() / (size_t)ch - ola_src_off_) +
+                        ola_src_base_;
 
         // ── 【WSOLA】波形相似搜索：在新帧名义位置 p 附近（±Ha/2）找与
         //    上一分析段自然延续（模板）相位最对齐的起点 δ ──
@@ -553,13 +584,13 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
             double best_corr = -1e30;
             bool tpl_ok = (tpl >= ola_src_base_) && (tpl + L_corr <= avail);
             if (tpl_ok) {
-                const int16_t* tdata =
-                    ola_src_.data() + (size_t)(tpl - ola_src_base_) * ch;
+                const int16_t* tdata = ola_src_.data() +
+                    ((size_t)(tpl - ola_src_base_) + ola_src_off_) * (size_t)ch;
                 for (int d = -D; d <= D; d++) {
                     int64_t s0 = ola_ana_next_ + d;
                     if (s0 < ola_src_base_ || s0 + L_corr > avail) continue;
-                    const int16_t* sdata =
-                        ola_src_.data() + (size_t)(s0 - ola_src_base_) * ch;
+                    const int16_t* sdata = ola_src_.data() +
+                        ((size_t)(s0 - ola_src_base_) + ola_src_off_) * (size_t)ch;
                     int64_t corr = 0;
                     // 双声道相关和（ch>=2 守卫：越界读 1 个样本会算错相关系数；
                     // 单声道回退左通道，ch 为奇数时末样本不越界）
@@ -585,11 +616,12 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
 
         // 加窗累加：acc[i] += cola_scale * hann(i) * A[i]（A 取自对齐位置）
         for (int i = 0; i < Na; i++) {
-            float w = 0.5f * (1.0f - std::cos(6.2831853f * (float)i / (float)Na));
+            float w = hann[(size_t)i];
             float g = w * cola_scale;
             int64_t gframe = frame_start + i;
             if (gframe < avail && gframe >= ola_src_base_) {
-                size_t idx = (size_t)(gframe - ola_src_base_) * ch;
+                size_t idx = ((size_t)(gframe - ola_src_base_) + ola_src_off_) *
+                             (size_t)ch;
                 ola_acc_[(size_t)i * ch + 0] = wsolaClampAdd(ola_acc_[(size_t)i * ch + 0],
                                                         ola_src_[idx + 0] * g);
                 ola_acc_[(size_t)i * ch + 1] = wsolaClampAdd(ola_acc_[(size_t)i * ch + 1],

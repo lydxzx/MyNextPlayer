@@ -160,7 +160,8 @@ private:
     int ola_hs_ = 0;                     // 当前合成步长（帧，随速度重算）
     bool ola_inited_ = false;
     std::vector<int16_t> ola_src_;       // 源 PCM 暂存（从环形缓冲拉取）
-    int64_t ola_src_base_ = 0;           // ola_src_[0] 对应的全局源帧号
+    size_t ola_src_off_ = 0;             // 读游标（帧）：已消费的前缀，压实前不搬移
+    int64_t ola_src_base_ = 0;           // ola_src_[ola_src_off_] 对应的全局源帧号
     int64_t ola_ana_next_ = 0;           // 下一分析帧名义位置（全局源帧号）
     int64_t ola_prev_end_ = 0;           // 上一分析段的自然延续位置（模板起点）
     bool ola_has_template_ = false;      // 模板可用（首帧前为 false）

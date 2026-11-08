@@ -69,11 +69,10 @@ __pycache__/
 # ===== 第三方获取目录/脚手架 =====
 third_party/ffmpeg/
 third_party/ffmpeg-win/
-third_party/ffmpeg.deepin-bundled/
+third_party/static-deps-win/
+third_party/.static-deps-win.zip
 third_party/**/tmp/
 third_party/**/src/*-stamp/
-third_party/fontconfig/var/cache/
-third_party/fontconfig/bin/
 
 # ===== 临时文件 =====
 *.tmp

@@ -1,9 +1,12 @@
 #include "ui/seek_preview.h"
 #include "core/config/mnp_env.h"
 
+#include "common/mnp_open_policy.h"   // 协议白名单唯一出处（顶层 + 嵌套）
+
 #include "util/log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -37,6 +40,16 @@ bool isLocalPath(const std::string& p) {
     return !p.empty() && p.find("://") == std::string::npos;
 }
 
+// 预览线程的时间预算：open/find_stream_info 单次 IO 5s、总截止 8s（与主链路的
+// rw_timeout/看门狗同量级）；定位解码沿用既有的 1.5s 预算。
+constexpr int kPreviewIOTimeoutMs = 5000;
+constexpr int kPreviewOpenBudgetMs = 8000;
+constexpr int kPreviewDecodeBudgetMs = 1500;
+// 缩略图结果任一边上限（防止按宽高比放大时算出异常尺寸）。
+constexpr int kPreviewMaxSide = 4096;
+// 单帧解码像素上限（8192×8192）：解码库自身也会用这个值拒绝解压炸弹。
+constexpr int64_t kPreviewMaxPixels = 8192LL * 8192LL;
+
 }  // namespace
 
 struct SeekPreview::Impl {
@@ -64,9 +77,42 @@ struct SeekPreview::Impl {
     int vstream = -1;
     std::string opened;
 
+    // 在途 IO 的中断控制：换源/关窗口置 abort_req，截止时间到了也中断。
+    // 回调可能由解码库在任意 IO 边界调用，两个值都用原子量。
+    std::atomic<bool> abort_req{false};
+    std::atomic<long long> deadline_ms{0};
+    std::atomic<int> inflight{0};   // 正在处理的请求数（诊断/测试用）
+
     ~Impl() { closeDecoder(); }
 
+    static long long nowMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    void armDeadline(int ms) {
+        deadline_ms.store(ms > 0 ? nowMs() + ms : 0, std::memory_order_relaxed);
+    }
+
+    // AVIO 中断回调：abort 优先，其次看本次操作的截止时间。
+    static int interruptCb(void* opaque) {
+        auto* self = static_cast<Impl*>(opaque);
+        if (self->abort_req.load(std::memory_order_relaxed)) return 1;
+        const long long dl = self->deadline_ms.load(std::memory_order_relaxed);
+        if (dl > 0 && nowMs() > dl) return 1;
+        return 0;
+    }
+
+    // 进入作用域即上截止时间，离开即撤销（避免空闲期误触发）。
+    struct DeadlineScope {
+        Impl* self;
+        DeadlineScope(Impl* s, int ms) : self(s) { self->armDeadline(ms); }
+        ~DeadlineScope() { self->armDeadline(0); }
+    };
+
     void closeDecoder() {
+        armDeadline(0);
         if (sws) { sws_freeContext(sws); sws = nullptr; }
         if (pkt) { av_packet_free(&pkt); pkt = nullptr; }
         if (frame) { av_frame_free(&frame); frame = nullptr; }
@@ -79,11 +125,31 @@ struct SeekPreview::Impl {
     bool openSource(const std::string& src) {
         if (fmt && opened == src) return true;
         closeDecoder();
-        if (avformat_open_input(&fmt, src.c_str(), nullptr, nullptr) < 0) {
-            fmt = nullptr;
+        // 预览是独立线程：本地 MPD 可以指向远端分段，所以 open 与
+        // find_stream_info 必须有 rw_timeout + 总截止，不能"只连不回"就无限等。
+        // 换源/关窗口时 abort_req 会让回调立刻打断在途 IO。
+        DeadlineScope budget(this, kPreviewOpenBudgetMs);
+        fmt = avformat_alloc_context();
+        if (!fmt) return false;
+        fmt->interrupt_callback.callback = &Impl::interruptCb;
+        fmt->interrupt_callback.opaque = this;
+
+        // 协议白名单与主链路共用同一份（见 common/mnp_open_policy.h），
+        // 本地解析出的嵌套引用不会越界到拼接类协议。
+        AVDictionary* opts = nullptr;
+        av_dict_set(&opts, "protocol_whitelist",
+                    jishi::media::inputProtocolWhitelist(src).c_str(), 0);
+        av_dict_set(&opts, "rw_timeout",
+                    std::to_string(kPreviewIOTimeoutMs * 1000).c_str(), 0);  // µs
+        const int rc = avformat_open_input(&fmt, src.c_str(), nullptr, &opts);
+        av_dict_free(&opts);
+        if (rc < 0) {
+            // 失败时 avformat_open_input 已释放上下文并把 fmt 置空
+            MNP_LOGD_STREAM_OUT("Seek", "open failed rc=" << rc << " src=" << src);
             return false;
         }
         if (avformat_find_stream_info(fmt, nullptr) < 0) {
+            MNP_LOGD_STREAM_OUT("Seek", "stream info failed src=" << src);
             closeDecoder();
             return false;
         }
@@ -100,6 +166,7 @@ struct SeekPreview::Impl {
             return false;
         }
         dec->thread_count = 0;   // 交给 libavcodec 自选线程数
+        dec->max_pixels = kPreviewMaxPixels;   // 解压炸弹上限（8192×8192）
         if (avcodec_open2(dec, codec, nullptr) < 0) {
             closeDecoder();
             return false;
@@ -121,8 +188,10 @@ struct SeekPreview::Impl {
         if (sw <= 0 || sh <= 0) return false;
         int dw = std::min(256, sw) & ~1;
         if (dw < 2) dw = 2;
-        int dh = (int)((long long)dw * sh / sw) & ~1;
-        if (dh < 2) dh = 2;
+        // 等比高度用 long long 算，结果尺寸再夹到 [2, 上限]，避免异常宽高比溢出。
+        const long long dh_ll = (long long)dw * (long long)sh / (long long)sw;
+        const int dh = (int)std::min<long long>(std::max<long long>(dh_ll & ~1LL, 2LL),
+                                                kPreviewMaxSide);
         sws = sws_getCachedContext(sws, sw, sh, (AVPixelFormat)f->format, dw, dh,
                                    AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr,
                                    nullptr);
@@ -141,6 +210,8 @@ struct SeekPreview::Impl {
         if (!previewEnabled() || !isLocalPath(src)) return false;
         if (!openSource(src)) return false;
 
+        // 定位/读包阶段同样受截止时间约束（本地 MPD 的分段读取也在其中）。
+        DeadlineScope budget(this, kPreviewDecodeBudgetMs);
         const AVStream* st = fmt->streams[vstream];
         const double tb = av_q2d(st->time_base);
         if (tb <= 0.0) return false;
@@ -193,8 +264,12 @@ struct SeekPreview::Impl {
             }
             if (src.empty()) continue;
 
+            // 新请求开始：清掉上一次的中断标记，再进入可能阻塞的打开/解码。
+            abort_req.store(false, std::memory_order_relaxed);
+            inflight.fetch_add(1, std::memory_order_relaxed);
             PreviewImage img;
             const bool ok = decodeAt(src, target, &img);
+            inflight.fetch_sub(1, std::memory_order_relaxed);
 
             std::unique_lock<std::mutex> lk(mu);
             if (stop) return;
@@ -232,8 +307,14 @@ SeekPreview::~SeekPreview() {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->stop = true;
     }
+    // 关窗口路径：打断在途 open/read，join 不被"只连不回"的输入拖住。
+    impl_->abort_req.store(true, std::memory_order_relaxed);
     impl_->cv.notify_all();
     if (impl_->th.joinable()) impl_->th.join();
+}
+
+bool SeekPreview::idleForTest() const {
+    return impl_->inflight.load(std::memory_order_relaxed) == 0;
 }
 
 bool SeekPreview::enabled() const {
@@ -248,6 +329,8 @@ void SeekPreview::setSource(const std::string& path) {
     impl_->has_req = false;
     impl_->have_result = false;
     ++impl_->req_gen;
+    // 换源：打断旧源上可能正在阻塞的 open/read（新请求开始时会清掉标记）。
+    impl_->abort_req.store(true, std::memory_order_relaxed);
     impl_->ensureThread();
     impl_->cv.notify_all();
 }

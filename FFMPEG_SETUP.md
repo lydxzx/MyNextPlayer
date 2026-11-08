@@ -71,10 +71,13 @@ sudo pacman -S ffmpeg
 ### Windows：预编译包
 
 `scripts/fetch_ffmpeg_win.sh` 会下载 BtbN 的
-`ffmpeg-n9.0-latest-win64-gpl-shared-9.0.zip`（SHA256 校验）解到
-`third_party/ffmpeg-win/`，并把 `bin/*.dll` 拷到 `build-win/Release/`。
-`scripts/setup_windows_deps.sh` 调用它并安装其余 vcpkg 依赖。shared 构建要求
-`bin` 下的 DLL 与 exe 同目录；`MNP_STATIC_LIB=ON` 时不需要。
+`autobuild-2026-11-07-12-47` 版本里的
+`ffmpeg-n9.0.2-48-gd4070a14ce-win64-gpl-shared-9.0.zip`（SHA256 校验），解到
+`third_party/ffmpeg-win/` 并合并进 `ffmpeg-n9.0-latest-win64-gpl-shared-9.0/`，
+再把 `bin/*.dll` 拷到 `build-win/Release/`。固定不可变 tag 而非滚动 `latest`，
+否则上游每天换包、校验必然失败。`scripts/setup_windows_deps.sh` 调用它并安装
+其余 vcpkg 依赖。shared 构建要求 `bin` 下的 DLL 与 exe 同目录；`MNP_STATIC_LIB=ON`
+时不需要。
 
 ```bat
 cmake -B build-win -S . ^

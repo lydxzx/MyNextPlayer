@@ -11,44 +11,52 @@
 #include <cmath>
 #include <chrono>
 #include "core/config/config.h"  // 【P3.2】样式覆盖 config 兜底
+#include "core/embedded_font.h"  // 图标字形兜底字体（构建期内嵌，不读外部 .ttf）
 
 extern "C" {
     #include <SDL2/SDL.h>
 }
 
-#ifdef MNP_OSD_FONT_EMBEDDED
-// 构建期由 cmake/embed_font.py 生成的字体字节数组（全局链接）
-extern const unsigned char kOsdFontData[];
-extern const size_t kOsdFontSize;
-#endif
-
 namespace {
 
 // OSD 图标（▶ ▮ ×）此前在 Windows 上由 DirectWrite 回退到 Segoe UI Symbol，
-// 字形与 Linux 的 DejaVu Serif 不同（▮ 更矮更宽，观感偏大）。这里把 Qt 已在用的
-// DejaVu Serif 通过 libass 内存字体注入，两平台 + Qt 共用同一套字形。
-constexpr const char* kOsdIconFontFamily = "DejaVu Serif";
-
-std::string findOsdIconFontFile() {
+// 字形与 Linux 的 DejaVu Serif 不同（▮ 更矮更宽，观感偏大）。这里把 DejaVu Serif
+// 在构建期编进二进制、经 libass 内存字体注入，两平台共用同一套字形。
+//
+// 字体来源优先级：
+//   1) 用户显式覆盖：MNP_OSD_ICON_FONT 指到一个 .ttf 才读盘（仅此一处允许外部文件）；
+//   2) 构建期内嵌字节（默认，唯一需要保证的路径）。
+// 已删除 exe 同目录 fonts/、源码树 assets/、系统 dejavu 目录这些"按相对路径找"的
+// 候选——那些会让"删掉字体文件后的行为"取决于环境，无法作为兜底判据。
+std::vector<char> loadOsdFontBytes(std::string* source) {
     if (const char* env = mnp_env("MNP_OSD_ICON_FONT")) {
-        std::ifstream f(env, std::ios::binary);
-        if (f.good()) return env;
+        std::ifstream f(env, std::ios::binary | std::ios::ate);
+        if (f.good() && f.tellg() > 0) {
+            const std::streamsize size = f.tellg();
+            std::vector<char> data(static_cast<size_t>(size));
+            f.seekg(0);
+            if (f.read(data.data(), size)) {
+                *source = env;
+                return data;
+            }
+        }
     }
-    std::vector<std::string> candidates;
-    if (char* base = SDL_GetBasePath()) {
-        std::string dir = base;
-        SDL_free(base);
-        candidates.push_back(dir + "fonts/DejaVuSerif.ttf");
-        candidates.push_back(dir + "../assets/fonts/DejaVuSerif.ttf");
-        candidates.push_back(dir + "../../assets/fonts/DejaVuSerif.ttf");
+    const unsigned char* bytes = jishi::font::embeddedFontData();
+    const std::size_t size = jishi::font::embeddedFontSize();
+    if (bytes && size > 0) {
+        *source = "embedded";
+        return std::vector<char>(bytes, bytes + size);
     }
-    candidates.push_back("assets/fonts/DejaVuSerif.ttf");
-    candidates.push_back("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf");
-    for (const auto& path : candidates) {
-        std::ifstream f(path, std::ios::binary);
-        if (f.good()) return path;
-    }
+    source->clear();
     return {};
+}
+
+// 判断文本是否全为 ASCII（不含中文/图标等非 ASCII 码点）。
+bool isAsciiOnly(const std::string& text) {
+    for (unsigned char c : text) {
+        if (c >= 0x80) return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -128,34 +136,19 @@ bool SubtitleRenderer::doEnsureInitialized() {
         // 可以在此处理 libass 日志
     }, nullptr);
     
-    // OSD 图标字体：随程序分发 DejaVu Serif（Qt 控制栏用的是同一文件），
-    // 注入 libass 后图标行用 {\fnDejaVu Serif}，不再走平台字体回退。
-    const std::string osd_icon_font = findOsdIconFontFile();
-    if (!osd_icon_font.empty()) {
-        std::ifstream f(osd_icon_font, std::ios::binary | std::ios::ate);
-        const std::streamsize size = f.tellg();
-        if (size > 0) {
-            std::vector<char> font_data(static_cast<size_t>(size));
-            f.seekg(0);
-            if (f.read(font_data.data(), size)) {
-                ass_add_font(ass_library_, "DejaVuSerif.ttf", font_data.data(),
-                             static_cast<int>(font_data.size()));
-                MNP_LOGD_STREAM_OUT("Subtitle", "OSD icon font: " << osd_icon_font);
-            }
-        }
+    // OSD 图标字体：内嵌的 DejaVu Serif 注入 libass 后，图标行用 {\fnDejaVu Serif}，
+    // 不再依赖平台字体回退（Windows 的 Segoe UI Symbol 字形与 Linux 不一致）。
+    // 系统字体仍在字幕/普通文本上优先——只有图标行显式点名这个字族。
+    std::string osd_font_source;
+    std::vector<char> osd_font_data = loadOsdFontBytes(&osd_font_source);
+    if (!osd_font_data.empty()) {
+        ass_add_font(ass_library_, "DejaVuSerif.ttf", osd_font_data.data(),
+                     static_cast<int>(osd_font_data.size()));
+        MNP_LOGD_STREAM_OUT("Subtitle", "OSD icon font: " << osd_font_source
+                            << " (" << osd_font_data.size() << " bytes)");
     } else {
-#ifdef MNP_OSD_FONT_EMBEDDED
-        // 【修改336】字体已编进二进制（cmake/embed_font.py 构建期生成）：
-        // 不依赖 fonts/ 目录，只发一个 exe 也能保证图标字形一致。
-        ass_add_font(ass_library_, "DejaVuSerif.ttf",
-                     reinterpret_cast<const char*>(kOsdFontData),
-                     static_cast<int>(kOsdFontSize));
-        MNP_LOGD_STREAM_OUT("Subtitle",
-                            "OSD icon font: embedded (" << kOsdFontSize << " bytes)");
-#else
-        std::cerr << "[Subtitle] OSD icon font not found; using platform fallback"
-                  << "\n";
-#endif
+        std::cerr << "[Subtitle] OSD icon font missing (build did not embed it);"
+                     " icon glyphs fall back to system font" << "\n";
     }
     
     // 初始化渲染器
@@ -232,8 +225,8 @@ bool SubtitleRenderer::doEnsureInitialized() {
 }
 
 // ===================================================================
-// 【P3.2】内置 SRT → ASS 转换器
-// 根因：third_party/libass.a(0.17.3) 未编译 SubRip 解析器（归档缺
+// 内置 SRT → ASS 转换器
+// 根因：早期捆绑的预编译 libass（0.17.3）未编译 SubRip 解析器（归档缺
 // subrip.o），任何 .srt 经 ass_read_memory 均解析失败（既有 bug，
 // 外挂 SRT 字幕一直不可用）。SRT 格式简单，自行解析转成最小 ASS
 // 后交由 libass 渲染，彻底绕开缺失的解析器。
@@ -529,13 +522,22 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
 
     const std::string& filepath = subtitle_files_[index];
 
-    // 读取字幕文件内容
+    // 读取字幕文件内容（外挂字幕来自用户路径：限制 32MB 上限，
+    // 超大/畸形文件不再整体读进内存把解析拖死）
+    constexpr std::streamoff kMaxSubtitleBytes = 32LL * 1024 * 1024;
     std::ifstream file(filepath, std::ios::binary);
     if (!file.is_open()) {
         std::cerr << "[Subtitle] Failed to open subtitle file: " << filepath << "\n";
         return false;
     }
-
+    file.seekg(0, std::ios::end);
+    const std::streamoff subtitle_size = file.tellg();
+    if (subtitle_size > kMaxSubtitleBytes) {
+        std::cerr << "[Subtitle] subtitle file too large (>32MB), ignored: "
+                  << filepath << "\n";
+        return false;
+    }
+    file.seekg(0, std::ios::beg);
     std::stringstream buffer;
     buffer << file.rdbuf();
     std::string content = buffer.str();
@@ -1436,7 +1438,8 @@ void SubtitleRenderer::preRenderOsdTextures() {
     // 数字仍走 libass（"50%"），双平台同一份像素。
     int play_w = 0, play_h = 0;
     int pause_w = 0, pause_h = 0;
-    const std::string icon_font = std::string("{\\fn") + kOsdIconFontFamily + "}";
+    const std::string icon_font =
+        std::string("{\\fn") + jishi::font::embeddedFontFamily() + "}";
     const std::string play_txt = icon_font + "▶";
     const std::string pause_txt = icon_font + "▮▮";
     play_texture_ = renderTextToTexture(play_txt, 1, temp_event_id, &play_texture_pixels_, &play_w, &play_h);
@@ -1598,7 +1601,15 @@ SDL_Texture* SubtitleRenderer::renderTextToTexture(const std::string& text, int 
     event->Start = 0;
     event->Duration = 100LL * 365 * 24 * 60 * 60 * 1000;  // 100 年（毫秒）
     event->Style = osd_style_index;
-    event->Text = strdup(text.c_str());
+    // 纯 ASCII 的 OSD 文本（时间、统计、FPS）显式点名内嵌字体：libass 的字形
+    // 回退链来自 fontconfig，系统一个字体都没有时回退链是空的，内存字体只有
+    // 按名字才够得着。含中文的 OSD（"全屏"、"字幕: …"）保持系统字体——内嵌的
+    // DejaVu 没有 CJK 字形，点名它只会得到方块。
+    std::string event_text = text;
+    if (jishi::font::hasEmbeddedFont() && isAsciiOnly(text)) {
+        event_text = std::string("{\\fn") + jishi::font::embeddedFontFamily() + "}" + text;
+    }
+    event->Text = strdup(event_text.c_str());
     event->Layer = 100;
 
     // 调用 libass 渲染——【缩放修复 2026-10-18】frame 与 PlayRes **同步**为

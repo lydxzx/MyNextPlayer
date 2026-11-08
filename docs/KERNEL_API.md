@@ -86,7 +86,7 @@ mnp_render_gl_forget_context()
 
 - 列表 CRUD：`mnp_media_add/insert/remove/clear/count/get`
 - M3U：`mnp_media_load_m3u`（追加；相对路径按清单目录解析；#EXTINF 标题保存）
-- 清单识别/展开：`mnp_media_is_playlist_file`（`.m3u/.m3u8/.txt` 或内容以 `#EXTM3U` 开头）、`mnp_media_load_playlist_at`（解析后插入指定下标，保留 `#EXTINF` 标题与清单目录相对路径）
+- 清单识别/展开：`mnp_media_is_playlist_file`（**只看内容**：出现 `#EXTM3U`/`#EXTINF`，或头部是纯文本且条目为 URL；扩展名不参与判定，`.txt` 与 `.m3u` 一致）、`mnp_media_load_playlist_at`（解析后插入指定下标，保留 `#EXTINF` 标题与清单目录相对路径）
 - 标题：`mnp_media_add_titled/get_title`（无显式标题时回退 URL basename）
 - 当前项/上下曲：`current/set_current/next/prev`
 - 排序/移动/随机：`move/sort/shuffle`

@@ -17,7 +17,9 @@
 
 #ifdef _WIN32
 
+#include "core/embedded_font.h"
 #include "platform/platform_window.h"
+#include "platform/window_common.h"
 #include "core/config/mnp_env.h"
 
 #include <windows.h>
@@ -95,6 +97,26 @@ uint64_t steadyMs() {
         .count();
 }
 
+// GDI 的字形覆盖检查：GGI_MARK_NONEXISTING_GLYPHS 把字体里没有的码点映射成
+// 0xFFFF。兜底判据是"这串文本能不能被这个字体逐字画出来"，不是"系统有没有
+// 装字体"——系统字体再多也可能缺图标码点。
+bool gdiFontCoversText(HFONT font, const std::wstring& text) {
+    if (!font || text.empty()) return false;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return false;
+    HGDIOBJ old = SelectObject(dc, font);
+    std::vector<WORD> glyphs(text.size());
+    const DWORD n = GetGlyphIndicesW(dc, text.c_str(), (int)text.size(),
+                                     glyphs.data(), GGI_MARK_NONEXISTING_GLYPHS);
+    bool covered = (n != GDI_ERROR);
+    for (size_t i = 0; covered && i < glyphs.size(); ++i) {
+        if (glyphs[i] == 0xFFFF) covered = false;
+    }
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    return covered;
+}
+
 std::wstring utf8ToWide(const char* s) {
     if (!s || !*s) return std::wstring();
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
@@ -113,6 +135,9 @@ std::string wideToUtf8(const wchar_t* s, int len) {
 
 const wchar_t kWndClassName[] = L"MyNextPlayerWnd";
 const wchar_t kDummyClassName[] = L"MyNextPlayerDummy";
+// 引导/占位阶段的深色底：窗口类背景刷与自绘用同一个色。
+// 窗口类背景刷不设时，系统会在第一次绘制前露出未绘制的白面。
+constexpr COLORREF kHintBg = RGB(0x17, 0x18, 0x1A);
 const UINT kMsgReveal = WM_APP + 1;      // 【F2】异线程请求揭示窗口（owner 线程执行）
 const UINT kMsgFullscreen = WM_APP + 2;  // 【复检】异线程请求全屏切换（owner 线程执行）
 
@@ -149,12 +174,9 @@ public:
         int x = (sw > w) ? (sw - w) / 2 : CW_USEDEFAULT;
         int y = (sh > h) ? (sh - h) / 2 : CW_USEDEFAULT;
 
-        // deferShow：不挂 WS_VISIBLE——窗口留到首帧 swap 后由 showWindow()
-        // 揭示，避免用户看到 1.3s 的未初始化表面（Win11 上是白）
-        DWORD style = cfg.hidden
-                          ? WS_OVERLAPPED
-                          : (cfg.deferShow ? WS_OVERLAPPEDWINDOW
-                                           : (WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+        // 一律先建隐藏窗（不带 WS_VISIBLE）：等尺寸/字体/居中/首帧绘制全部就绪
+        // 后再一次性显示，避免"创建即可见"的那段时间露出未绘制的白面或错误尺寸。
+        DWORD style = cfg.hidden ? WS_OVERLAPPED : WS_OVERLAPPEDWINDOW;
         DWORD exstyle = WS_EX_APPWINDOW | WS_EX_ACCEPTFILES;
 
         // GL 模式须先有窗口像素格式——先建窗口，再 WGL 选格式
@@ -168,6 +190,9 @@ public:
         }
         dc_ = GetDC(hwnd_);  // CS_OWNDC：持久 DC（swap/makeCurrent 复用）
         owner_tid_ = GetCurrentThreadId();
+        // 标题栏（ICON_BIG）与任务栏（ICON_SMALL）分别设一次：只设 BIG 时
+        // 任务栏按钮仍会回落到窗口类的默认图标（系统通用图标）。
+        applyWindowIcon();
 
         // 【第9章 R 项 / P2a】D3D11 呈现路径自检：在同一个 HWND 上建设备+交换链，
         // 画三帧已知颜色、CopyResource→Map 读回比对、Present(1,0)，然后全部释放。
@@ -183,10 +208,270 @@ public:
         if (cfg.gl && !createWglContext(cfg, false)) {
             return false;
         }
-        if (!cfg.deferShow) {
-            ShowWindow(hwnd_, cfg.hidden ? SW_HIDE : SW_SHOW);
+        // 引导窗是桌面级窗口：按 96 DPI 基准放大到同等观感（125% 下 960x540
+        // 会显得又小又挤），再夹到工作区 90% 以内；位置保持居中。
+        if (cfg.hint && *cfg.hint) {
+            const int dpi = dpiOfWindow(hwnd_);
+            if (dpi > 96) {
+                RECT wa{};
+                if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+                    const int aw = wa.right - wa.left;
+                    const int ah = wa.bottom - wa.top;
+                    int nw = MulDiv(w, dpi, 96);
+                    int nh = MulDiv(h, dpi, 96);
+                    if (aw > 0 && ah > 0) {
+                        const double kx = (double)(aw * 9 / 10) / (double)nw;
+                        const double ky = (double)(ah * 9 / 10) / (double)nh;
+                        const double k = kx < ky ? kx : ky;
+                        if (k < 1.0) {
+                            nw = (int)(nw * k) & ~1;
+                            nh = (int)(nh * k) & ~1;
+                        }
+                    }
+                    RECT wr{};
+                    GetWindowRect(hwnd_, &wr);
+                    SetWindowPos(hwnd_, nullptr, wr.left - (nw - w) / 2,
+                                 wr.top - (nh - h) / 2, nw, nh,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    win_w_ = nw;
+                    win_h_ = nh;
+                }
+            }
+        }
+        if (cfg.hint && *cfg.hint) setHintText(cfg.hint);
+        // 布局就绪后一次性显示：先把最终形态直接画进客户区，ShowWindow 之后
+        // 第一帧就是深色 + 文字，不会出现未绘制的白面或"先小后大"的尺寸跳变。
+        // deferShow（播放）路径仍然留到首帧交换后由 showWindow() 揭示。
+        if (!cfg.hidden && !cfg.deferShow) {
+            if (dc_) paintHint(dc_);
+            ShowWindow(hwnd_, SW_SHOWNORMAL);
+            UpdateWindow(hwnd_);
         }
         return true;
+    }
+
+    // 启动引导：直接在客户区自绘，播放器接管前由 main 用 nullptr 清除。
+    // 旧实现用 STATIC 子窗口：先建在 (0,0) 100x100 再 MoveWindow，旧位置那
+    // 100px 宽的绘制结果不会被父窗口重绘擦掉，于是左上角留着半截被裁的文字；
+    // 子控件背景是系统画刷、父窗口又不擦背景，整窗是白色。自绘一次解决
+    // 位置/裁切/配色，并按显示器 DPI 选字号。
+    void setHintText(const char* text) override {
+        hint_text_.clear();
+        if (hwnd_ && text && *text) {
+            const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+            if (n > 0) {
+                hint_text_.assign(static_cast<size_t>(n - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, text, -1, &hint_text_[0], n);
+            }
+        }
+        if (!hwnd_) return;
+        hint_dpi_ = 0;        // 强制按当前 DPI 重建字号
+        ensureHintFonts();
+        fitPickerToHint();    // 文字放不下就把窗口涨到放得下
+        InvalidateRect(hwnd_, nullptr, TRUE);
+    }
+
+    // 主/副两档字号都按 DPI 缩放：96 DPI 下 22px / 13px。
+    void ensureHintFonts() {
+        if (!hwnd_ || hint_text_.empty()) return;
+        const int dpi = dpiOfWindow(hwnd_);
+        if (hint_big_ && hint_sub_ && hint_dpi_ == dpi) return;
+        destroyHintFonts();
+        std::wstring main, sub;
+        splitHintText(hint_text_, main, sub);
+        hint_big_ = createHintFont(MulDiv(22, dpi, 96), hint_text_);
+        hint_sub_ = createHintFont(MulDiv(13, dpi, 96), sub.empty() ? main : sub);
+        hint_dpi_ = dpi;
+    }
+
+    // 字体顺序不变：系统 UI 字体能画全就用系统的，画不全才注册内嵌字体兜底。
+    // AddFontMemResourceEx 把二进制字节直接注册成进程私有字体——不落盘、
+    // 运行时不读任何外部 .ttf；删掉安装目录里的字体文件不影响这里。
+    HFONT createHintFont(int px, const std::wstring& sample) {
+        LOGFONTW lf{};
+        GetObjectW(GetStockObject(DEFAULT_GUI_FONT), sizeof(lf), &lf);
+        lf.lfHeight = -px;
+        lf.lfWidth = 0;
+        lf.lfQuality = CLEARTYPE_QUALITY;
+        HFONT sys = CreateFontIndirectW(&lf);
+        if (sys && gdiFontCoversText(sys, sample)) return sys;
+        const unsigned char* bytes = jishi::font::embeddedFontData();
+        const std::size_t size = jishi::font::embeddedFontSize();
+        if (bytes && size) {
+            if (!hint_font_mem_) {
+                DWORD installed = 0;
+                hint_font_mem_ = AddFontMemResourceEx(
+                    const_cast<unsigned char*>(bytes), static_cast<DWORD>(size),
+                    nullptr, &installed);
+            }
+            if (hint_font_mem_) {
+                const std::wstring family = utf8ToWide(jishi::font::embeddedFontFamily());
+                lstrcpynW(lf.lfFaceName, family.c_str(), LF_FACESIZE);
+                HFONT emb = CreateFontIndirectW(&lf);
+                if (emb && gdiFontCoversText(emb, sample)) {
+                    if (sys) DeleteObject(sys);
+                    return emb;
+                }
+                if (emb) DeleteObject(emb);
+            }
+        }
+        return sys;  // 内嵌字体也覆盖不了（如中文）：用系统字体，至少能画出来
+    }
+
+    void destroyHintFonts() {
+        if (hint_big_) { DeleteObject(hint_big_); hint_big_ = nullptr; }
+        if (hint_sub_) { DeleteObject(hint_sub_); hint_sub_ = nullptr; }
+        hint_dpi_ = 0;
+    }
+
+    // 一句话拆两档：优先换行，其次中文逗号，最后英文逗号+空格。
+    // "把视频文件拖到这里，或拖到程序图标上" → 主句 + 副句；没有分隔符就一行。
+    static void splitHintText(const std::wstring& t, std::wstring& main, std::wstring& sub) {
+        main = t;
+        sub.clear();
+        std::wstring::size_type pos = t.find(L'\n');
+        std::wstring::size_type skip = 1;
+        if (pos == std::wstring::npos) { pos = t.find(L"，"); skip = 1; }
+        if (pos == std::wstring::npos) { pos = t.find(L", "); skip = 2; }
+        if (pos == std::wstring::npos) return;
+        main = t.substr(0, pos);
+        sub = t.substr(pos + skip);
+        while (!sub.empty() && (sub.front() == L' ' || sub.front() == L'\t')) sub.erase(sub.begin());
+        while (!main.empty() && main.back() == L' ') main.pop_back();
+    }
+
+    // 用指定 DC 量主/副两行的像素尺寸。
+    void measureHintLines(HDC dc, const std::wstring& main, const std::wstring& sub,
+                          int* main_w, int* main_h, int* sub_w, int* sub_h) {
+        *main_w = *main_h = *sub_w = *sub_h = 0;
+        HGDIOBJ old = SelectObject(dc, hint_big_);
+        SIZE ms{};
+        if (!main.empty() && GetTextExtentPoint32W(dc, main.c_str(), (int)main.size(), &ms)) {
+            *main_w = ms.cx;
+            *main_h = ms.cy;
+        }
+        SelectObject(dc, hint_sub_);
+        SIZE ss{};
+        if (!sub.empty() && GetTextExtentPoint32W(dc, sub.c_str(), (int)sub.size(), &ss)) {
+            *sub_w = ss.cx;
+            *sub_h = ss.cy;
+        }
+        SelectObject(dc, old);
+    }
+
+    // 文字（含 DPI 缩放后的字号）比客户区大时，把窗口涨到刚好放下——不允许裁切。
+    void fitPickerToHint() {
+        if (!hwnd_ || hint_text_.empty() || !hint_big_ || !hint_sub_) return;
+        std::wstring main, sub;
+        splitHintText(hint_text_, main, sub);
+        HDC dc = GetDC(hwnd_);
+        if (!dc) return;
+        int mw = 0, mh = 0, sw = 0, sh = 0;
+        measureHintLines(dc, main, sub, &mw, &mh, &sw, &sh);
+        ReleaseDC(hwnd_, dc);
+        const int dpi = hint_dpi_ > 0 ? hint_dpi_ : dpiOfWindow(hwnd_);
+        const int margin = MulDiv(48, dpi, 96);
+        const int gap = MulDiv(10, dpi, 96);
+        const int need_w = (mw > sw ? mw : sw) + margin * 2;
+        const int need_h = mh + (sub.empty() ? 0 : gap + sh) + margin * 2;
+        RECT cr{};
+        GetClientRect(hwnd_, &cr);
+        const int dw = need_w > cr.right ? need_w - cr.right : 0;
+        const int dh = need_h > cr.bottom ? need_h - cr.bottom : 0;
+        if (dw == 0 && dh == 0) return;
+        RECT wr{};
+        GetWindowRect(hwnd_, &wr);
+        SetWindowPos(hwnd_, nullptr, wr.left - dw / 2, wr.top - dh / 2,
+                     (wr.right - wr.left) + dw, (wr.bottom - wr.top) + dh,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    // 引导阶段自绘：深色底 + 居中两档文字 + 一圈细边（拖放区域暗示）。
+    // 返回 false 表示当前没有引导文字，交回渲染线程处理这次 WM_PAINT。
+    bool paintHint(HDC hdc) {
+        if (!hwnd_ || hint_text_.empty() || !hint_big_ || !hint_sub_) return false;
+        RECT rc{};
+        GetClientRect(hwnd_, &rc);
+        if (rc.right <= 0 || rc.bottom <= 0) return false;
+
+        HBRUSH bg = CreateSolidBrush(kHintBg);
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+
+        const int dpi = hint_dpi_ > 0 ? hint_dpi_ : dpiOfWindow(hwnd_);
+        const int inset = MulDiv(16, dpi, 96);
+        const int gap = MulDiv(10, dpi, 96);
+        const int radius = MulDiv(12, dpi, 96);
+
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x33, 0x37, 0x3D));
+        HGDIOBJ old_pen = SelectObject(hdc, pen);
+        HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        RoundRect(hdc, rc.left + inset, rc.top + inset, rc.right - inset,
+                  rc.bottom - inset, radius, radius);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
+
+        std::wstring main, sub;
+        splitHintText(hint_text_, main, sub);
+        int mw = 0, mh = 0, sw = 0, sh = 0;
+        measureHintLines(hdc, main, sub, &mw, &mh, &sw, &sh);
+        const int block_h = mh + (sub.empty() ? 0 : gap + sh);
+        const int y = (rc.bottom - block_h) / 2;
+
+        SetBkMode(hdc, TRANSPARENT);
+        RECT r1{0, y, rc.right, y + mh};
+        SelectObject(hdc, hint_big_);
+        SetTextColor(hdc, RGB(0xE8, 0xEA, 0xED));
+        DrawTextW(hdc, main.c_str(), (int)main.size(), &r1,
+                  DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER);
+        if (!sub.empty()) {
+            RECT r2{0, y + mh + gap, rc.right, y + mh + gap + sh};
+            SelectObject(hdc, hint_sub_);
+            SetTextColor(hdc, RGB(0x9A, 0xA0, 0xA6));
+            DrawTextW(hdc, sub.c_str(), (int)sub.size(), &r2,
+                      DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER);
+        }
+        return true;
+    }
+
+    // 窗口所在显示器的实际 DPI（Win10 1607+ 用 GetDpiForWindow，旧系统回退屏幕 DC）。
+    static int dpiOfWindow(HWND h) {
+        using PFN_GetDpiForWindow = UINT(WINAPI*)(HWND);
+        static PFN_GetDpiForWindow fn = reinterpret_cast<PFN_GetDpiForWindow>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+        if (fn && h) {
+            const UINT d = fn(h);
+            if (d) return static_cast<int>(d);
+        }
+        // 还没显示的窗口上 GetDpiForWindow 可能返回 0：改问它所在显示器的 DPI
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY);
+        if (mon) {
+            using PFN_GetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            static PFN_GetDpiForMonitor fm = reinterpret_cast<PFN_GetDpiForMonitor>(
+                GetProcAddress(GetModuleHandleW(L"shcore.dll"), "GetDpiForMonitor"));
+            UINT dx = 0, dy = 0;
+            if (fm && SUCCEEDED(fm(mon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx) {
+                return static_cast<int>(dx);
+            }
+        }
+        HDC dc = GetDC(nullptr);
+        const int d = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+        if (dc) ReleaseDC(nullptr, dc);
+        return d > 0 ? d : 96;
+    }
+
+    // 标题栏大图标 + 任务栏小图标都要设：只设 ICON_BIG 时任务栏仍可能是默认图标。
+    void applyWindowIcon() {
+        if (!hwnd_) return;
+        HMODULE inst = GetModuleHandleW(nullptr);
+        HICON big = LoadIconW(inst, MAKEINTRESOURCEW(101));
+        HICON small = static_cast<HICON>(LoadImageW(
+            inst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR));
+        if (big) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
+        if (small) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
     }
 
     // 【S2】首帧就绪后揭示窗口（幂等：已显示时重复调用无副作用）
@@ -203,6 +488,12 @@ public:
     }
 
     void destroyWindow() override {
+        // 内嵌字体是进程私有资源：字体对象先失效，再摘掉内存字体注册。
+        destroyHintFonts();
+        if (hint_font_mem_) {
+            RemoveFontMemResourceEx(hint_font_mem_);
+            hint_font_mem_ = nullptr;
+        }
         if (gl_ctx_) {
             wglMakeCurrent(nullptr, nullptr);
             wglDeleteContext(gl_ctx_);
@@ -384,7 +675,7 @@ public:
             if (ctx && wglMakeCurrent(dc, ctx)) {
                 const char* ver = (const char*)glGetString(GL_VERSION);
                 int major = 0, minor = 0;
-                if (ver && sscanf(ver, "%d.%d", &major, &minor) == 2) {
+                if (mnpParseMajorMinor(ver, &major, &minor)) {
                     // 兼容上下文版本串即驱动上限（3.3+ 判定足够）
                     ok = (major > 3 || (major == 3 && minor >= 3));
                     printf("[Window] probe: OpenGL %d.%d (%s) -> %s\n",
@@ -504,6 +795,19 @@ private:
         // IDC_ARROW 是 MAKEINTRESOURCE(...) 展开的 LPSTR，LoadCursorW 要 LPCWSTR，
         // 故用宽字符资源宏（直接传 IDC_ARROW 会 C2664 类型不匹配）
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // 32512 = IDC_ARROW
+        // 深色背景刷：窗口显示到首次自绘之间的这段时间由系统擦背景，
+        // 用 COLOR_WINDOW（默认白）就是用户看到的白闪。
+        wc.hbrBackground = CreateSolidBrush(kHintBg);
+        // 图标走窗口类：不设 hIcon 时标题栏/任务栏/Alt+Tab 都显示系统通用图标。
+        // 资源组 ID 101（assets/icons/jishi_player.rc）。hIconSm 用 LoadImage 指定
+        // 系统小图标尺寸，让系统从图标组里挑最接近的一帧再缩放，比单独维护 16px
+        // 资源稳；hInstance 必须是本模块，传 NULL 会去系统资源里找。
+        HMODULE inst = GetModuleHandleW(nullptr);
+        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(101));
+        wc.hIconSm = static_cast<HICON>(LoadImageW(
+            inst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR));
         wc.lpszClassName = kWndClassName;
         if (!RegisterClassExW(&wc)) {
             fprintf(stderr, "[Window] RegisterClassExW failed: %lu\n",
@@ -714,12 +1018,33 @@ private:
                     self->pending_w_.store(LOWORD(lp), std::memory_order_relaxed);
                     self->pending_h_.store(HIWORD(lp), std::memory_order_relaxed);
                     self->resize_pending_.store(true, std::memory_order_release);
+                    // 提示文字按客户区居中：尺寸变了重画即可（不再移动子控件）
+                    InvalidateRect(hwnd, nullptr, TRUE);
                 }
                 return 0;
-            case WM_PAINT:
-                if (self) self->redraw_pending_.store(true, std::memory_order_release);
-                ValidateRect(hwnd, nullptr);
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                HDC hdc = BeginPaint(hwnd, &ps);
+                const bool painted = self && self->paintHint(hdc);
+                EndPaint(hwnd, &ps);
+                if (!painted && self) {
+                    self->redraw_pending_.store(true, std::memory_order_release);
+                }
                 return 0;
+            }
+            // 擦背景必须自己填深色再返回非 0：交给系统擦会用窗口类背景刷之外的
+            // 默认行为，且返回 0 会让系统再擦一遍，显示瞬间闪白。
+            case WM_ERASEBKGND: {
+                HDC dc = reinterpret_cast<HDC>(wp);
+                if (dc) {
+                    RECT rc{};
+                    GetClientRect(hwnd, &rc);
+                    HBRUSH bg = CreateSolidBrush(kHintBg);
+                    FillRect(dc, &rc, bg);
+                    DeleteObject(bg);
+                }
+                return 1;
+            }
             case WM_DPICHANGED: {
                 // Per-Monitor V2：拖到不同 DPI 显示器，系统建议新矩形
                 RECT* r = (RECT*)lp;
@@ -727,6 +1052,10 @@ private:
                     SetWindowPos(hwnd, nullptr, r->left, r->top,
                                  r->right - r->left, r->bottom - r->top,
                                  SWP_NOZORDER | SWP_NOACTIVATE);
+                    // 字号按新 DPI 重建，再确认放得下
+                    self->ensureHintFonts();
+                    self->fitPickerToHint();
+                    InvalidateRect(hwnd, nullptr, TRUE);
                 }
                 return 0;
             }
@@ -859,6 +1188,11 @@ private:
     }
 
     HWND hwnd_ = nullptr;
+    std::wstring hint_text_;         // 启动引导文字（空 = 无提示，交给渲染线程画）
+    HFONT hint_big_ = nullptr;       // 主提示字号（按 DPI 建）
+    HFONT hint_sub_ = nullptr;       // 副提示字号（按 DPI 建）
+    int hint_dpi_ = 0;               // 上面两个字号对应的 DPI
+    HANDLE hint_font_mem_ = nullptr;  // AddFontMemResourceEx 返回的注册句柄
     HDC dc_ = nullptr;
     HGLRC gl_ctx_ = nullptr;
     DWORD owner_tid_ = 0;   // 【F2】建窗线程（消息泵/窗口 API 的 owner）

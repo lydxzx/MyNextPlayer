@@ -99,7 +99,7 @@
 | `MNP_TELEMETRY_PATH` | 文件路径；默认 `$HOME/.jishi_player_telemetry.jsonl` | 遥测输出路径 |
 | `MNP_PLUGINS` | 插件路径（可多个） | 启动时加载插件；`--plugin` 追加 |
 | `MNP_INPUT_CONF` | 文件路径；默认 `~/.jishi_player_input.conf` | 键位绑定文件覆盖 |
-| `MNP_OSD_ICON_FONT` | 字体文件路径 | 覆盖随包的 DejaVu Serif OSD 图标字体 |
+| `MNP_OSD_ICON_FONT` | 字体文件路径 | 仅调试用：覆盖**内嵌**的 DejaVu Serif OSD 图标字体（默认只用二进制内嵌字节，不读盘；这是唯一允许的外部字体文件入口，且不参与兜底判断） |
 | `MNP_SUB_FONT` | 字体族名 | 字幕字体覆盖（配置 `subtitle.font` 的 env 优先） |
 | `MNP_SUB_COLOR` | 颜色值（如 `&H00FFFFFF`） | 字幕主色覆盖（配置 `subtitle.color`） |
 | `MNP_SUB_FONTSCALE` | `0.1..5.0`（越界忽略）；默认按配置 | 字幕字号缩放（配置 `subtitle.font_scale`） |

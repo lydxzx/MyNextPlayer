@@ -17,6 +17,10 @@
 #include <vector>
 #include <cstdint>  // 【蓝图 P 项】intptr_t（D3D11 slice 序号擦除）
 
+#ifndef _WIN32
+#include <sys/stat.h>   // chmod：帧转储只给属主读写
+#endif
+
 extern "C" {
     #include <libavutil/pixdesc.h>
     #include <libavutil/frame.h>
@@ -74,6 +78,11 @@ Renderer::Renderer() {
     fprintf(stderr, "[Renderer] 8bit upload path: %s\n",
             yuv8_3plane_ ? "direct 3-plane (MNP_8BIT_3PLANE=1)"
                          : "interleaved NV12 (default)");
+
+    // 【H1 反证钩子】渲染失败注入：让 render() 对每一帧都回报"没上屏"，
+    // 用来证明呈现计数与"0 帧呈现"判据能判负。默认关，零行为变化。
+    const char* irf = mnp_env("MNP_INJECT_RENDER_FAIL");
+    inject_render_fail_ = irf && irf[0] && strcmp(irf, "0") != 0;
 }
 
 Renderer::~Renderer() {
@@ -227,8 +236,8 @@ bool Renderer::init(int width, int height, const char* title) {
             return false;
         }
         
-        // 分配 RGB 缓冲区
-        rgb_buffer_ = new uint8_t[width * height * 3];
+        // 分配 RGB 缓冲区（先转 size_t 再相乘，避免 width*height*3 的 int 溢出）
+        rgb_buffer_ = new uint8_t[(size_t)width * (size_t)height * 3u];
         
         // 创建缩放上下文（YUV -> BGR）
         sws_ctx_ = sws_getContext(width, height, AV_PIX_FMT_YUV420P,
@@ -400,9 +409,18 @@ bool Renderer::drawSpectrum(unsigned char* bitmap, int bitmap_w, int bitmap_h) {
     return true;
 }
 
-void Renderer::render(AVFrame* frame) {
+bool Renderer::render(AVFrame* frame) {
     if (!frame) {
-        return;
+        return false;
+    }
+    // 【H1 反证】注入臂：不画任何东西，明确回报"本帧未上屏"
+    if (inject_render_fail_) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            MNP_LOGW_ERR("Renderer", "render.inject_fail active=1 source=MNP_INJECT_RENDER_FAIL");
+        }
+        return false;
     }
     ensureGlCurrent();
     
@@ -435,9 +453,9 @@ void Renderer::render(AVFrame* frame) {
                 hw_direct_broke_ = true;
                 std::cout << "[Renderer] D3D11 直采失败 -> 本帧跳过，"
                              "管线按 CPU 路径降级" << "\n";
-                return;
+                return false;
             }
-            return;
+            return true;
         }
 #endif
         // ════════════════════════════════════════════════════════
@@ -446,10 +464,10 @@ void Renderer::render(AVFrame* frame) {
         if (frame->format == AV_PIX_FMT_CUDA) {
             if (!uploadCudaFrameZeroCopy(frame)) {
                 interop_broke_ = true;
-                return;  // 交给管线降级处理（本帧跳过）
+                return false;  // 交给管线降级处理（本帧跳过）
             }
             gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_);
-            return;
+            return true;
         }
 
 #ifdef _WIN32
@@ -466,7 +484,7 @@ void Renderer::render(AVFrame* frame) {
             const auto t_c0 = std::chrono::steady_clock::now();
             if (!uploadD3D11FrameInterop(frame)) {
                 interop_broke_ = true;
-                return;  // 交给管线降级处理（本帧跳过）
+                return false;  // 交给管线降级处理（本帧跳过）
             }
             const auto t_c1 = std::chrono::steady_clock::now();
             gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_);
@@ -485,7 +503,7 @@ void Renderer::render(AVFrame* frame) {
                     }
                 }
             }
-            return;
+            return true;
         }
 #endif
 
@@ -542,7 +560,7 @@ void Renderer::render(AVFrame* frame) {
                                     "（不再按 YUV420P 误读）%c",
                             frame->format, nm ? nm : "?", 10);
                 }
-                return;
+                return false;
             }
             const AVPixelFormat dst_fmt = src10 ? AV_PIX_FMT_P010LE
                                                 : AV_PIX_FMT_YUV420P;
@@ -555,7 +573,7 @@ void Renderer::render(AVFrame* frame) {
                 fprintf(stderr, "[Renderer] 4:2:2/4:4:4 回退转换失败（sws=%p conv=%p）"
                                 "⇒ 跳过本帧%c", (void*)sws, (void*)conv, 10);
                 av_frame_free(&conv);
-                return;
+                return false;
             }
             conv->format = dst_fmt;
             conv->width = frame->width;
@@ -563,7 +581,7 @@ void Renderer::render(AVFrame* frame) {
             if (av_frame_get_buffer(conv, 32) != 0) {
                 fprintf(stderr, "[Renderer] 4:2:2/4:4:4 回退转换缓冲分配失败 ⇒ 跳过本帧%c", 10);
                 av_frame_free(&conv);
-                return;
+                return false;
             }
             sws_scale(sws, frame->data, frame->linesize, 0, frame->height,
                       conv->data, conv->linesize);
@@ -682,10 +700,11 @@ void Renderer::render(AVFrame* frame) {
         // 【复审修复】4:2:2/4:4:4 的 sws 中转帧每帧新建，此前成功路径从不释放
         // （1080p 10-bit ≈3MB/帧，长播必 OOM）
         if (conv) av_frame_free(&conv);
+        return true;
     } else {
         // 【软件模式】YUV 转 RGB 后渲染
         if (!rgb_buffer_) {
-            return;
+            return false;
         }
         
         // 【关键修复】动态处理不同像素格式（NV12 等）
@@ -710,7 +729,7 @@ void Renderer::render(AVFrame* frame) {
         }
         
         if (!sws_ctx_) {
-            return;
+            return false;
         }
         
         const uint8_t* src_data[4] = {frame->data[0], frame->data[1], frame->data[2], nullptr};
@@ -727,7 +746,8 @@ void Renderer::render(AVFrame* frame) {
         SDL_RenderClear(sdl_renderer_);
         
         // 复制纹理到渲染器
-        SDL_RenderCopy(sdl_renderer_, texture_, nullptr, nullptr);
+        const bool copied = SDL_RenderCopy(sdl_renderer_, texture_, nullptr, nullptr) == 0;
+        return copied;
     }
 }
 
@@ -873,6 +893,9 @@ void Renderer::dumpFrameIfNeeded(double frame_pts, double frame_rel) {
             fprintf(stderr, "[Renderer] dump: Vulkan 后端回读失败（%s）⇒ 本次没有 dump\n", vpath);
             return;
         }
+#ifndef _WIN32
+        chmod(vpath, 0600);   // 转储是画面内容，只给属主读写
+#endif
         printf("[Renderer] dumped frame %d pts=%.6f rel=%.6f -> %s (%dx%d)\n",
                dump_tag, frame_pts, frame_rel, vpath, w, h);
         return;
@@ -895,6 +918,9 @@ void Renderer::dumpFrameIfNeeded(double frame_pts, double frame_rel) {
             fprintf(stderr, "[Renderer] dump: D3D11 后端回读失败（%s）⇒ 本次没有 dump\n", dpath);
             return;
         }
+#ifndef _WIN32
+        chmod(dpath, 0600);   // 转储是画面内容，只给属主读写
+#endif
         printf("[Renderer] dumped frame %d pts=%.6f rel=%.6f -> %s (%dx%d)\n",
                dump_tag, frame_pts, frame_rel, dpath, w, h);
         return;
@@ -930,6 +956,9 @@ void Renderer::dumpFrameIfNeeded(double frame_pts, double frame_rel) {
         fwrite(pixels.data() + (size_t)y * w * 3, 1, (size_t)w * 3, f);
     }
     fclose(f);
+#ifndef _WIN32
+    chmod(path, 0600);   // 转储是画面内容，只给属主读写
+#endif
     printf("[Renderer] dumped frame %d pts=%.6f rel=%.6f -> %s (%dx%d)\n",
            dump_tag, frame_pts, frame_rel, path, w, h);
 }

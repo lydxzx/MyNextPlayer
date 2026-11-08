@@ -1,5 +1,7 @@
 #include "demuxer.h"
 
+#include "common/mnp_open_policy.h"   // 协议白名单唯一出处（顶层 + 嵌套）
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -333,6 +335,15 @@ bool Demuxer::open(const std::string& path) {
     // 播放器重连层永远拿不到失败信号。设 5s 无数据即返回错误，交给上层重连。
     // 本地文件不受影响（无超时选项）。
     AVDictionary* opts = nullptr;
+    // 协议白名单（顶层 + 嵌套同一份）：本地只放 file，网络只放它依赖的协议。
+    // 拼接类协议（concat:/subfile:/data:/crypto:）与跨边界引用（远端清单指向
+    // 本地文件、HTTP 重定向到非 http(s) 目标）都在这里被拒。
+    {
+        const std::string whitelist = jishi::media::inputProtocolWhitelist(path);
+        if (!whitelist.empty()) {
+            av_dict_set(&opts, "protocol_whitelist", whitelist.c_str(), 0);
+        }
+    }
     {
         static const char* kNetPrefixes[] = {
             "http://", "https://", "rtsp://", "rtmp://", "rtp://", "udp://", "mms://"};
@@ -376,17 +387,9 @@ bool Demuxer::open(const std::string& path) {
                 av_dict_set(&opts, "seg_max_retry", "2", 0);
             }
         } else {
-            // 【修改45】本地 MPD（ABR 改写产物）：lavf 对本地文件输入默认
-            // 协议白名单 "file,crypto,data"——dashdec 内部拉取 http 段 URL
-            // 会被拒（"Protocol 'http' not on whitelist"）。显式放开 http(s)
-            // 嵌套段拉取（仅 .mpd 后缀；普通本地媒体文件行为不变）。
-            size_t dot = path.find_last_of('.');
-            if (dot != std::string::npos &&
-                (path.compare(dot, 4, ".mpd") == 0 ||
-                 path.compare(dot, 4, ".MPD") == 0)) {
-                av_dict_set(&opts, "protocol_whitelist",
-                            "file,crypto,data,http,https,tcp,tls", 0);
-            }
+            // 本地输入的协议白名单已由上方 inputProtocolWhitelist 统一给出：
+            // 普通媒体只有 file，本地 .mpd 额外放开 http(s)/tcp/tls 供 dashdec
+            // 拉远端分段。这里不再单独覆盖，避免两处策略漂移。
         }
     }
     AVFormatContext* fc = nullptr;

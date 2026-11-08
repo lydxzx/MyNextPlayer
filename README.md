@@ -51,7 +51,8 @@ MyNextPlayer/
   - Windows：vcpkg `x64-windows-static-md` 安装
     `sdl2 libass freetype fontconfig harfbuzz fribidi vulkan-headers vulkan-loader`
     （`scripts/setup_windows_deps.sh`；Vulkan loader 在 Windows 编译期必需）
-- Python 3（可选：构建期把 OSD 图标字体编进二进制；缺失时回退 fonts/ 或系统字体）
+- Python 3（构建必需：构建期由 `cmake/embed_font.py` 把 OSD 图标字体编进二进制，
+  运行时不再读任何外部 `.ttf`；缺失时 configure 直接失败，不做静默降级）
 
 ## Build Instructions
 

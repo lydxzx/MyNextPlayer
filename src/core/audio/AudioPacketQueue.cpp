@@ -1,5 +1,5 @@
 #include "AudioPacketQueue.h"
-#include <iostream>
+#include "util/log.h"
 
 namespace jishi { namespace audio {
 
@@ -20,6 +20,7 @@ bool AudioPacketQueue::pushBlocking(AVPacket* pkt,
                                     int timeout_ms) {
     if (!pkt) return false;
     std::unique_lock<std::mutex> lock(mutex_);
+    bool dropped_oldest = false;
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
     while (!closed_ && queue_.size() >= max_size_) {
@@ -33,13 +34,11 @@ bool AudioPacketQueue::pushBlocking(AVPacket* pkt,
             queue_.pop();
             if (oldest) av_packet_free(&oldest);
             overflow_drops_.fetch_add(1, std::memory_order_relaxed);
-            std::cerr << "[Audio] 队列满 " << max_size_
-                      << " 且等待 " << timeout_ms
-                      << "ms 未消费 ⇒ 丢弃最旧包（音频内容将出现缺口）" << "\n";
+            dropped_oldest = true;
             break;
         }
-        // 【2026-11-05 seek 取证】50ms 轮询让"队列满时投递的 seek 请求"平均
-        // 白等 25ms（实测 req->consume p50 20ms）。这里只影响满队列时的等待
+        // 【2026-11-05 seek 取证】10ms 轮询让"队列满时投递的 seek 请求"平均
+        // 白等 5ms（实测 req->consume p50 20ms）。这里只影响满队列时的等待
         // 粒度，不改变背压语义（abort 谓词/安全阀/超时都原样）。
         cv_not_full_.wait_for(lock, std::chrono::milliseconds(10));
     }
@@ -54,6 +53,29 @@ bool AudioPacketQueue::pushBlocking(AVPacket* pkt,
     }
     queue_.push(cloned);
     cv_not_empty_.notify_one();
+
+    // 取证放在解锁之后：旧实现在持锁段里 std::cerr 写盘，拉长了 demux 的
+    // 持锁时间。连续溢出按 30s 摘要，禁止逐包刷屏。
+    if (dropped_oldest) {
+        static long long s_reported = 0;
+        static std::chrono::steady_clock::time_point s_next_log{};
+        const long long dropped_total =
+            overflow_drops_.load(std::memory_order_relaxed);
+        const auto now = std::chrono::steady_clock::now();
+        if (s_reported == 0 || now >= s_next_log) {
+            lock.unlock();   // 先解锁再写日志：取证不许拉长背压锁的持有时间
+            MNP_LOGW_ERR("Audio",
+                         "audio.queue.overflow max=%lld waited_ms=%d "
+                         "dropped_total=%lld suppressed=%lld",
+                         (long long)max_size_, timeout_ms, dropped_total,
+                         dropped_total - s_reported -
+                             (s_reported == 0 ? 0 : 1));
+            s_reported = dropped_total;
+            s_next_log = now + std::chrono::seconds(30);
+        } else {
+            lock.unlock();
+        }
+    }
     return true;
 }
 

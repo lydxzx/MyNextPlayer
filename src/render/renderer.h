@@ -22,7 +22,7 @@ namespace jishi { namespace render {
         Renderer();
         ~Renderer();
         bool init(int width, int height, const char* title) override;
-        void render(AVFrame* frame) override;
+        bool render(AVFrame* frame) override;   // 返回这一帧是否真的合成上屏
         void cleanup() override;
 
         // 【第9章 R 项 / P1】覆盖层与探测入口（调度层原来直接摸 GL 私件，见
@@ -193,6 +193,8 @@ namespace jishi { namespace render {
         // 关 = 旧路径 U/V 交错成 NV12 再上传（逐字节与旧版一致，多一次
         // ~width*height/2 的 CPU 拷贝）；开 = Y/U/V 三张 R 纹理原样直传。
         bool yuv8_3plane_ = false;
+        // 【H1 反证】MNP_INJECT_RENDER_FAIL=1：render() 恒回报"没上屏"（默认关）
+        bool inject_render_fail_ = false;
         std::vector<unsigned char> packed_uv_;
         int width_ = 0;
         int height_ = 0;

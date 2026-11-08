@@ -23,8 +23,11 @@ public:
     // 初始化窗口
     virtual bool init(int width, int height, const char* title) = 0;
 
-    // 渲染一帧
-    virtual void render(AVFrame* frame) = 0;
+    // 渲染一帧。返回值 = **这一帧是否真的合成上屏**（draw/present 成功）。
+    // 失败路径（HW 直采/interop 失败、像素格式不支持、sws 转换失败、后端目标缺失……）
+    // 必须返回 false：调用方只按 true 累加"呈现帧数"，否则"0 帧呈现"判据会被
+    // 静默绕过——画面上什么都没有，进程却以 rc=0 "正常播完"。
+    virtual bool render(AVFrame* frame) = 0;
 
     // 清理资源
     virtual void cleanup() = 0;

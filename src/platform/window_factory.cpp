@@ -7,6 +7,9 @@
 
 #include "platform/platform_window.h"
 #include "core/config/mnp_env.h"
+#if !defined(_WIN32) && defined(MNP_HAVE_X11)
+#include "platform/window_common.h"   // mnpX11CanRenderCjk（引导文案的 CJK 探测）
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -58,7 +61,17 @@ bool nativeWindowSupported() {
 #endif
 }
 
+namespace {
+// 启动引导窗的交接槽：只允许一次取用，避免播放器后续再建第二个窗口。
+IWindowSystem* g_pending_window = nullptr;
+}  // namespace
+
 IWindowSystem* createWindowSystem() {
+    if (g_pending_window) {
+        IWindowSystem* ws = g_pending_window;
+        g_pending_window = nullptr;
+        return ws;
+    }
     WindowFlavor f = resolveWindowFlavor();
 #if defined(_WIN32)
     if (f != WindowFlavor::Sdl) {
@@ -82,6 +95,31 @@ IWindowSystem* createWindowSystem() {
 #endif
 #endif
     return makeSdlWindowSystem();
+}
+
+void offerWindowSystem(IWindowSystem* ws) {
+    // 已有待交接实例（理论上不会发生）：释放旧的，避免泄漏掩盖问题。
+    delete g_pending_window;
+    g_pending_window = ws;
+}
+
+bool platformCanRenderCjk(const char* sample_utf8) {
+    if (!sample_utf8 || !*sample_utf8) return false;
+#if defined(_WIN32)
+    // Win32 引导文字走 STATIC 子窗口（GDI 字体回退覆盖中文）；SDL 后端只写
+    // 标题栏，字体由系统负责。两者都不会出现方块。
+    return true;
+#else
+    if (resolveWindowFlavor() == WindowFlavor::Sdl) {
+        return false;  // SDL 后端没有文字栈，引导文案只能走英文
+    }
+#ifdef MNP_HAVE_X11
+    if (!nativeWindowSupported()) return false;
+    return mnpX11CanRenderCjk(sample_utf8);
+#else
+    return false;
+#endif
+#endif
 }
 
 } } // namespace jishi::platform

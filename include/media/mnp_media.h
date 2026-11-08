@@ -25,6 +25,7 @@ extern "C" {
 #define MNP_MEDIA_ERR_RANGE   (-2)
 #define MNP_MEDIA_ERR_IO      (-3)
 #define MNP_MEDIA_ERR_STATE   (-4)
+#define MNP_MEDIA_ERR_LIMIT   (-5)   /* 清单超限（文件 16 MiB / 单行 8 KiB / 10 万条） */
 
 /* 循环模式 */
 #define MNP_MEDIA_REPEAT_OFF  0
@@ -64,9 +65,13 @@ int mnp_media_insert(MnpMediaList* list, int index, const char* url);
 int mnp_media_add_titled(MnpMediaList* list, const char* url,
                          const char* title);
 /* 追加 M3U 清单条目（相对路径按清单目录解析；#EXTINF 标题一并保存）。
- * 返回新增条数（>=0）；打不开 MNP_MEDIA_ERR_IO，参数错 ERR_INVALID。 */
+ * 返回新增条数（>=0）；打不开 MNP_MEDIA_ERR_IO，参数错 ERR_INVALID，
+ * 超出规模上限（文件 16 MiB / 单行 8 KiB / 10 万条）ERR_LIMIT（整体拒绝，不截断）。 */
 int mnp_media_load_m3u(MnpMediaList* list, const char* path);
-/* Playlist detection: .m3u/.m3u8/.txt suffix, or content starts with #EXTM3U.
+/* Playlist detection by CONTENT only (extension is ignored, so `.txt` and
+ * `.m3u` behave the same): the first meaningful line is `#EXTM3U` / `#EXTINF`,
+ * or the file head is plain text whose entries are URLs (http/https/udp/rtp/
+ * rtsp/mms/file). Network addresses (`http(s)://...`) are never local playlists.
  * Returns 1 when the path is a playlist, 0 otherwise. */
 int mnp_media_is_playlist_file(const char* path);
 /* Parse a playlist (m3u/m3u8/plain text, one URL per line, #EXTINF title,

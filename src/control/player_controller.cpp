@@ -3,6 +3,7 @@
 #include "core/config/config.h"
 #include "audio/AudioOutput.h"
 #include "audio/audio_device_resolve.h"
+#include "util/log.h"
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -382,15 +383,13 @@ bool PlayerController::setAudioDeviceByName(const std::string& req) {
 }
 
 void PlayerController::mute() {
-    printf("[Audio] Called, muted_=%d\n", muted_);
     if (!muted_) {
         muted_ = true;
-        printf("[Audio] Setting volume to 0\n");
+        // 状态变化走日志体系（旧实现的 4 条 printf 是调试残留，绕过级别与限流）
+        MNP_LOGI_ERR("Audio", "audio.mute muted=1 volume=0");
         pipeline_->setVolume(0);
-        printf("[Audio] Calling showOsd\n");
         showOsd("🔇 静音", 1000, 0);
-        printf("[Audio] showOsd completed\n");
-        
+
         // 【关键修复】立即触发一次渲染，确保OSD立即显示
         pipeline_->requestImmediateRender();
     }

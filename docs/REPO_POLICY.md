@@ -17,11 +17,14 @@
 | 公开头文件 | `include/**` | 含 `include/mnp/*.h` SDK 入口与导出定义 |
 | 构建入口 | `CMakeLists.txt`、`third_party_libs.cmake`、`cmake/**` | `cmake/embed_font.py` 属构建期必需 |
 | 构建预设 | `CMakePresets.json`（若新增） | 当前不存在，新增时入库 |
-| 依赖获取脚本 | `setup_ffmpeg.sh`、`scripts/setup_windows_deps.sh`、`scripts/fetch_ffmpeg_win.sh` | 已从 `bench/` 迁入 `scripts/` |
-| Linux 预编译库 | `third_party/{libass,harfbuzz,fontconfig,freetype,fribidi}/lib`、`include`、`fontconfig/etc`、`fontconfig/share` | 见 `third_party_libs.cmake:30-45` |
-| Windows FFmpeg | `third_party/ffmpeg-win/<锁定目录>/include`、`lib`（仅 `.lib/.def`） | DLL 不入库，见 §5.2 |
+| 依赖获取脚本 | `setup_ffmpeg.sh`、`scripts/setup_windows_deps.sh`、`scripts/fetch_ffmpeg_win.sh`、`scripts/fetch_static_deps_win.sh`、`scripts/build_linux_deps.sh`、`scripts/make_static_deps_bundle_win.sh` | `docs/BUILD.md` 的 Linux/Windows/打包流程逐条引用 |
+| 打包脚本 | `scripts/make_appimage_linux.sh`、`scripts/make_linux_packages.sh` | 生成 Linux 分发物（AppImage / deb / rpm / tar.gz）；产物一律不入库 |
+| 依赖清单 | `third_party/MANIFEST.md` | 第三方库版本、来源、许可证与校验对照 |
+| Linux 依赖（不入库） | 由 `scripts/build_linux_deps.sh` 源码编到 `MNP_DEPS_PREFIX`；仅 `third_party/fontconfig/etc` 文本配置入库 | 见 §5.1，预编译 `.a` 已于 `898de6e` 移除 |
+| Windows FFmpeg（不入库） | 由 `scripts/fetch_ffmpeg_win.sh`（BtbN 包）或 `scripts/fetch_static_deps_win.sh`（Releases 静态依赖包）获取 | DLL 与静态库均不入库，见 §5.2 |
 | GL/KHR 头 | `third_party/GL/**`、`third_party/KHR/**` | Windows SDK 只有 GL 1.1 |
 | 字体 | `assets/fonts/DejaVuSerif.ttf` 及其许可证 | `cmake/embed_font.py` 构建期嵌入 |
+| 图标资源 | `assets/icons/**` | Windows `.rc` 与 Linux `hicolor` 引用；各档均从源图独立重采样 |
 | SDK 绑定 | `python/mnp_sdk.py`、`mnp_control.py`、`mnp_media_client.py`、`mnp_media_rest.py` | 不含 `test_*` |
 | SDK 文档 | `docs/API_GUIDE.md`、`docs/KERNEL_API.md`、`docs/SWITCHES.md` | 对外接入手册、API 调用与开关说明 |
 | 构建文档 | `README.md`、`docs/BUILD.md`、`BUILD_NOTES.md`、`docs/FFMPEG_SETUP.md`、`docs/REPO_POLICY.md` | 最小构建说明；`FFMPEG_SETUP.md` 当前在根目录，迁移后入 `docs/` |
@@ -44,13 +47,13 @@
 | 一次性脚本 | `auto_verify.sh`、`compare_benchmark.sh`、`monitor_player.sh`、`test_render_backends.sh`、压测/探针脚本 | 私有测试资产 |
 | 本地启动 | `play_hls.sh/.bat`、`mnp_win_play.bat`、`run_linux_player.bat`、`.jishi_player.conf(.example)` | 只服务本机 |
 | 字节码 | `*.pyc`、`__pycache__/` | 可再生成 |
-| 遗留/脚手架 | `third_party/ffmpeg.deepin-bundled/**`、`third_party/**/tmp/**`、`third_party/**/src/*-stamp/**`、`third_party/fontconfig/var/cache/**` | 遗留包与 FetchContent 中间态 |
+| 脚手架 | `third_party/**/tmp/**`、`third_party/**/src/*-stamp/**` | FetchContent 中间态 |
 | 凭据 | `gh_token.txt`、`.env`、`*.pem`、`*.key` | 安全红线 |
 
 ## 4. 通用红线
 
 1. **单文件 > 5 MB 必须在本文件"例外登记"写明用途、来源、许可证与校验值**；未登记的大文件一律拒绝。
-2. **二进制只允许出现在 `third_party/`**（以及 `assets/fonts/` 的字体）；`src/`、`include/`、`docs/` 内不得出现任何可执行文件或预编译库。
+2. **二进制只允许出现在 `third_party/`**（以及 `assets/fonts/` 的字体与 `assets/icons/` 的图标位图）；`src/`、`include/`、`docs/` 内不得出现任何可执行文件或预编译库。
 3. **任何 IP、端口、账号、密码、token、播放源、频道列表不得入库**（包括注释、测试 URL、示例配置）。
 4. 新增例外：先改本文件，再提交；例外必须含"为什么编不过 / 为什么必须预编译"。
 5. 公开仓库禁止 `git add -A`；只按白名单逐项添加，提交前跑 §7 检查。
@@ -60,12 +63,11 @@
 
 | 路径 | 体积 | 必要性 | 许可证 | 校验 |
 |---|---|---|---|---|
-| `third_party/fontconfig/lib/libfontconfig.a` | 3.39 MB | Linux 静态链接必需（`third_party_libs.cmake:38`） | MIT 风格 | 待补 SHA256 |
-| `third_party/harfbuzz/lib/libharfbuzz*.a` | 9.58 MB | libass 文本整形依赖 | MIT | 待补 SHA256 |
-| `third_party/libass/lib/libass.a` | 1.75 MB | 字幕渲染核心 | ISC | 待补 SHA256 |
-| `third_party/freetype/lib/libfreetype.a` | 1.96 MB | 字体加载 | FTL/GPLv2 | 待补 SHA256 |
-| `third_party/fribidi/lib/libfribidi.a` | 0.73 MB | 双向文本 | LGPL-2.1+ | 待补 SHA256 |
 | `third_party/ffmpeg-win/.../lib/*.lib` | 1.6 MB | Windows 链接必需；DLL 超 GitHub 100MB 限制 | GPLv3 | 待补 SHA256 |
+| `third_party/fontconfig/etc/fonts/` | 6.4 KB | `tests/`、`bench/` 以 `FONTCONFIG_FILE` 引用（文本配置，非库） | MIT 风格 | N/A |
+
+> Linux 字幕栈的预编译 `.a` 已于提交 `898de6e` 移除，不再有需要例外登记的大文件；
+> 现有 Linux 依赖全部由 `scripts/build_linux_deps.sh` 在构建机上源码编译，不入库。
 
 ## 5. 第三方库方案
 
@@ -73,18 +75,19 @@
 
 | 库 | 版本 | 来源 | 许可证 | 已跟踪体积 | 编译必需 | 静态链接 |
 |---|---|---|---|---|---|---|
-| libass | 0.17.3 | `github.com/libass/libass` | ISC | 1.75 MB | 是 | 是 |
-| FreeType | 2.13.2 | `gitlab.freedesktop.org/freetype` | FTL / GPLv2 | 1.96 MB | 是 | 是 |
-| FriBidi | 1.0.16 | `github.com/fribidi/fribidi` | LGPL-2.1+ | 0.73 MB | 是 | 是 |
-| HarfBuzz | 10.2.0 | `github.com/harfbuzz/harfbuzz` | MIT | 9.58 MB | 是 | 是 |
-| Fontconfig | 2.17.1 | `gitlab.freedesktop.org/fontconfig` | MIT 风格 | 24.57 MB（`bin/` 19.86 可裁、`var/cache` 1.09 删） | 是（`lib`+`etc`） | 是 |
+| libass | 上游最新（构建时解析，本轮 0.17.5） | `github.com/libass/libass` | ISC | 0（编到 `MNP_DEPS_PREFIX`，不入库） | 是 | 否（共享） |
+| FreeType | 同上（2.15.0） | `gitlab.freedesktop.org/freetype` | FTL / GPLv2 | 0 | 是 | 否（共享） |
+| FriBidi | 同上（1.0.18） | `github.com/fribidi/fribidi` | LGPL-2.1+ | 0 | 是 | 否（共享） |
+| HarfBuzz | 同上（15.1.0） | `github.com/harfbuzz/harfbuzz` | MIT | 0 | 是 | 否（共享） |
+| Fontconfig | 同上（2.18.3，expat 后端） | `gitlab.freedesktop.org/fontconfig` | MIT 风格 | 6.4 KB（仅 `etc/fonts`） | 是 | 否（共享） |
 | Khronos GL | glext/wglext/glxext | `registry.khronos.org` | Khronos/MIT | 0.86 MB | Windows 必需 | N/A |
 | KHR 头 | khrplatform.h | `registry.khronos.org` | Apache-2.0/MIT | 0.01 MB | 是 | N/A |
 | FFmpeg (Win) | 9.0 BtbN gpl-shared | `github.com/BtbN/FFmpeg-Builds` | GPLv3 | include 1.3 + `.lib` 1.6（DLL 未跟踪） | 是 | 默认共享；静态需 `MNP_STATIC_LIB=ON` |
-| FFmpeg (Linux 遗留) | deepin-bundled | 本地遗留 | 不明 | 61.62 MB | 否 | 建议删除 |
+| FFmpeg (Linux) | 9.0.2 源码编 | `ffmpeg.org/releases` | GPLv3 | 0（编到 `MNP_DEPS_PREFIX`） | 是 | 否（共享） |
 | DejaVuSerif | 2.37 | `dejavu-fonts.github.io` | Bitstream Vera | 0.36 MB | 构建期嵌入 | N/A |
 
-> 体积可优化项：`fontconfig/bin/`（19.86 MB）无 CMake 引用，可移出；`fontconfig/var/cache/`（1.09 MB）应删；`harfbuzz/lib/` 的双架构副本按目标架构保留一份即可。优化后 Linux 必需体积约 **18.5 MB**。
+> 入库体积现状：字幕栈改为源码编到 `MNP_DEPS_PREFIX` 后，仓库只剩
+> `fontconfig/etc/fonts`（6.4 KB）；旧预编译库已于提交 `898de6e` 移除。
 
 ### 5.2 双平台策略
 
@@ -92,7 +95,8 @@
 
 - 提交：`third_party/ffmpeg-win/<固定目录名>/include/` + `lib/*.lib|*.def`（约 2.9 MB）。
 - 不提交：`bin/*.dll`。`avcodec-63.dll` 为 113.5 MiB，**超过 GitHub 单文件 100 MB 硬上限**，无法入库；走脚本 `scripts/fetch_ffmpeg_win.sh`：
-  - 固定 URL：`https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-gpl-shared-9.0.zip`
+  - 固定 URL（不可变 autobuild 标签，勿用滚动 `latest`）：
+    `https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-07-12-47/ffmpeg-n9.0.2-48-gd4070a14ce-win64-gpl-shared-9.0.zip`
   - 固定 SHA256（首次下载后写入脚本并人工复核）
   - 解压到 `third_party/ffmpeg-win/`，构建后把 `bin/*.dll` 复制到 `build-win/Release/`
 - 其余库（libass/freetype/fribidi/harfbuzz/fontconfig/sdl2/vulkan-*）由 vcpkg `x64-windows-static-md` 安装，版本锁定方式：
@@ -101,12 +105,17 @@
 - 运行时 DLL 与 GPL 合规：随 `dist/` 分发时保留 `LICENSE.txt` 与源码获取说明（GPLv3 义务）。
 - `MNP_STATIC_LIB=ON` 时改用 vcpkg 静态 FFmpeg（首次编译久，不作为默认路径）。
 
-**Linux：仓库内预编译 `.a`（当前选择），脚本化重建作为长期演进**
+**Linux：依赖一律源码获取，编译到 `MNP_DEPS_PREFIX`**
 
-- 选择理由：发行版 ABI/版本差异大；clone 即编的体验优先。保留 `third_party/*.a`（裁剪后约 18.5 MB）。
-- 必须补：为每个 `.a` 记录"版本 + 来源 + 构建方式 + SHA256"（写入 `third_party/MANIFEST.md`，本文件 §5.1 为摘要）。
-- 长期可选：`scripts/fetch_linux_deps.sh` 按锁定版本 + SHA256 拉源码编译，替换预编译 `.a`；代价是首次构建 10–20 分钟且需要完整工具链，暂不作为默认。
-- 不依赖系统包（避免 Ubuntu/Debian/Fedora 版本漂移导致 ABI 不一致）；FFmpeg 例外：由 `setup_ffmpeg.sh` 拷贝系统开发库到 `third_party/ffmpeg/`（已存在且不入库）。
+- `scripts/build_linux_deps.sh` 从上游 release 解析最新稳定版，源码编到 `/opt/mnp`
+  （可用 `MNP_DEPS_PREFIX` 改）；`third_party_libs.cmake` 的 Linux 分支只链接该前缀
+  下的共享库，头文件也取自同一前缀。
+- 仓库不再保存任何 Linux 预编译库：旧静态库批已于提交 `898de6e` 移除（原因见
+  `third_party/MANIFEST.md` §3）；旧预置 FFmpeg 包 `third_party/ffmpeg.deepin-bundled`
+  （153 文件 / 64,612,246 字节）也已删除（见 `third_party/MANIFEST.md` §2）。
+- 外部库缺失时脚本直接报错退出，不允许 configure 静默关闭能力
+  （见 `docs/BUILD.md` §2.1“静默降级拦截”）。
+- 基线固定 jammy（glibc 2.35），不为 EOL 版本垫兼容（见 `docs/BUILD.md` §0.1）。
 
 ## 6. 验证方法（待日志迁移收口后执行，本轮不执行）
 
@@ -121,7 +130,7 @@
    - `dumpbin /dependents`（Windows）/ `ldd`（Linux）只依赖系统库与随包 DLL；
    - `--target dist`、`--target sdk` 也能产出；
    - clone 目录中不含任何 `tests/`、`bench/`、`tools/`、报告、`.m3u`、`.ppm`。
-6. **反证**：临时删掉 `third_party/libass/lib/libass.a` 与任一 `src/*.cpp`，configure/build 必须失败；证明白名单不是"多带文件才编得过"。
+6. **反证**：临时把 `MNP_DEPS_PREFIX`（默认 `/opt/mnp`）改名，或删掉任一 `src/*.cpp`，configure/build 必须失败；证明白名单不是"多带文件才编得过"。
 7. 记录：白名单文件数/体积、两平台构建耗时、产物体积、依赖清单。
 
 ## 7. 提交前自检
@@ -212,12 +221,8 @@ __pycache__/
 # ===== 第三方获取目录/脚手架 =====
 third_party/ffmpeg/
 third_party/ffmpeg-win/
-third_party/ffmpeg.deepin-bundled/
 third_party/**/tmp/
 third_party/**/src/*-stamp/
-third_party/fontconfig/var/cache/
-# 待 fontconfig/bin 移出后启用
-third_party/fontconfig/bin/
 
 # ===== 临时文件 =====
 *.tmp

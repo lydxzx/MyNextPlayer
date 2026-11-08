@@ -16,11 +16,20 @@
 
 #if !defined(_WIN32)
 
+#include "core/embedded_font.h"
 #include "platform/platform_window.h"
+#include "platform/window_common.h"
+#include "platform/window_icon.h"
 #include "util/log.h"
+
+#ifdef MNP_HAVE_XFT
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <chrono>
 #include <cctype>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,6 +41,11 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+
+#ifdef MNP_HAVE_XFT
+#include <X11/Xft/Xft.h>
+#include <fontconfig/fontconfig.h>
+#endif
 
 #define GL_GLEXT_PROTOTYPES 1
 #include <GL/gl.h>
@@ -141,7 +155,183 @@ std::string xdndDecodePath(const std::string& raw) {
     return out;
 }
 
+// 引导文案的字体选择。
+//
+// Xft 路径（现代发行版只有 Xft/fontconfig 字体，核心字体 X 字体名基本为空）：
+// 不满足于"系统里有中文字体"，而是拿**实际要画的文本**去核对字形覆盖——
+// fontconfig 候选按 zh-cn 排序后逐个检查，第一个覆盖全部码点的才采用。
+// 缺任一字形就返回 nullptr，调用方退回英文，绝不让 X 画出方块。
+#ifdef MNP_HAVE_XFT
+// 把内嵌字体挂进当前 fontconfig 配置，供"系统字体覆盖不住"时兜底。
+// 字体字节来自二进制本身：先写进 memfd（只存在于内核内存，不落盘，也不产生
+// 任何外部 .ttf 依赖），再把 /proc/self/fd/N 交给 FcConfigAppFontAddFile。
+// fd 故意不关——Xft 真正打开字形时还会按 FC_FILE 再读一次，关掉就成了悬垂路径。
+// 返回 false 表示本机拿不到 memfd 或注册失败：此时保持"只用系统字体"，
+// 引导文案仍可走核心字体/英文，不引入外部字体依赖。
+bool registerEmbeddedFontWithFontconfig() {
+    static int state = 0;  // 0=未尝试 1=已注册 -1=不可用
+    if (state != 0) return state > 0;
+    state = -1;
+    const unsigned char* bytes = jishi::font::embeddedFontData();
+    const std::size_t size = jishi::font::embeddedFontSize();
+    if (!bytes || size == 0) return false;
+    if (!FcInit()) return false;
+#if defined(SYS_memfd_create)
+    const int fd = (int)syscall(SYS_memfd_create, "mnp-embedded-font",
+                                1u /* MFD_CLOEXEC */);
+#else
+    const int fd = -1;
+#endif
+    if (fd < 0) return false;
+    std::size_t off = 0;
+    while (off < size) {
+        const ssize_t n = write(fd, bytes + off, size - off);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        off += (std::size_t)n;
+    }
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    FcConfig* cfg = FcConfigGetCurrent();
+    if (!cfg || !FcConfigAppFontAddFile(cfg, (const FcChar8*)path)) {
+        close(fd);
+        return false;
+    }
+    state = 1;
+    return true;
+}
+
+// 按文本逐码点核对覆盖，挑第一个能全画出来的字体。
+// allow_embedded=false 时跳过内嵌字族：系统字体永远先选，内嵌只在系统字体
+// 覆盖不住时才参与，避免把用户装的好字体顶掉。
+XftFont* sortAndOpenFont(Display* dpy, const char* utf8, double px,
+                         bool allow_embedded) {
+    if (!dpy || !utf8 || !*utf8) return nullptr;
+    FcPattern* pat = FcPatternCreate();
+    if (!pat) return nullptr;
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8*)"sans");
+    FcPatternAddString(pat, FC_LANG, (const FcChar8*)"zh-cn");
+    FcPatternAddBool(pat, FC_OUTLINE, FcTrue);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    FcPatternAddDouble(pat, FC_PIXEL_SIZE, px);
+    FcConfigSubstitute(nullptr, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res = FcResultNoMatch;
+    // trim=false：保留完整排序，好让"CJK 字形排在后面的系统字体"也能被看到
+    FcFontSet* set = FcFontSort(nullptr, pat, FcFalse, nullptr, &res);
+    FcPatternDestroy(pat);
+    if (!set) return nullptr;
+
+    const int len = (int)std::strlen(utf8);
+    XftFont* found = nullptr;
+    for (int i = 0; i < set->nfont && !found; ++i) {
+        if (!allow_embedded) {
+            FcChar8* fam = nullptr;
+            if (FcPatternGetString(set->fonts[i], FC_FAMILY, 0, &fam) ==
+                    FcResultMatch &&
+                fam && std::strcmp((const char*)fam,
+                                   jishi::font::embeddedFontFamily()) == 0) {
+                continue;  // 系统字体优先：这一轮不选内嵌字体
+            }
+        }
+        FcCharSet* cs = nullptr;
+        if (FcPatternGetCharSet(set->fonts[i], FC_CHARSET, 0, &cs) !=
+                FcResultMatch ||
+            !cs) {
+            continue;
+        }
+        bool covered = true;
+        const FcChar8* p = (const FcChar8*)utf8;
+        int left = len;
+        while (left > 0) {
+            FcChar32 cp = 0;
+            const int used = FcUtf8ToUcs4(p, &cp, left);
+            if (used <= 0) {
+                covered = false;
+                break;
+            }
+            if (cp != '\n' && cp != '\r' && cp != '\t' &&
+                !FcCharSetHasChar(cs, cp)) {
+                covered = false;
+                break;
+            }
+            p += used;
+            left -= used;
+        }
+        if (!covered) continue;
+        // FcFontSort 返回的是字体自身的 pattern，**不含**查询侧的尺寸等属性；
+        // 直接交给 XftFontOpenPattern 会因缺 FC_PIXEL_SIZE 打开失败。补上再开。
+        FcPattern* copy = FcPatternDuplicate(set->fonts[i]);
+        if (!copy) continue;
+        FcPatternDel(copy, FC_PIXEL_SIZE);
+        FcPatternAddDouble(copy, FC_PIXEL_SIZE, px);
+        // XftFontOpenPattern 接管 pattern 所有权
+        found = XftFontOpenPattern(dpy, copy);
+    }
+    FcFontSetDestroy(set);
+    return found;
+}
+
+// 两轮选字：先只用系统字体（内嵌字族被跳过），全部覆盖不了才把内嵌字体
+// 注册进 fontconfig 再来一轮——顺序固定为"系统优先、内嵌兜底"。
+XftFont* openFontForUtf8(Display* dpy, const char* utf8, double px) {
+    XftFont* found = sortAndOpenFont(dpy, utf8, px, false);
+    if (found) return found;
+    if (!registerEmbeddedFontWithFontconfig()) return nullptr;
+    return sortAndOpenFont(dpy, utf8, px, true);
+}
+#else
+// 未编 Xft 时的核心字体探测：XCreateFontSet 会把"没有字体能覆盖的字符集"
+// 填进 missing_charset_list，非空即说明中文会退化成方块。
+// C/POSIX locale 下 XFontSet 只要求 ISO8859-1，缺字符集列表恒空 ⇒ 探测不可信，
+// 直接判否（宁可英文）。
+XFontSet createCjkFontSet(Display* dpy) {
+    if (!dpy || !XSupportsLocale()) return nullptr;
+    const char* loc = std::setlocale(LC_CTYPE, nullptr);
+    if (!loc || std::strcmp(loc, "C") == 0 || std::strcmp(loc, "POSIX") == 0) {
+        return nullptr;
+    }
+    char** missing = nullptr;
+    int n_missing = 0;
+    char* def_str = nullptr;
+    XFontSet fs = XCreateFontSet(dpy, "-*-*-*-*-*-*-*-*-*-*-*-*-*,*",
+                                 &missing, &n_missing, &def_str);
+    bool ok = false;
+    if (fs && n_missing == 0) {
+        XRectangle ink{0, 0, 0, 0}, logi{0, 0, 0, 0};
+        ok = Xutf8TextExtents(fs, "中文", -1, &ink, &logi) > 0;
+    }
+    if (missing) XFreeStringList(missing);
+    if (def_str) XFree(def_str);
+    if (fs && !ok) {
+        XFreeFontSet(dpy, fs);
+        fs = nullptr;
+    }
+    return fs;
+}
+#endif
+
 }  // namespace
+
+// 供工厂/宿主在开窗之前询问：本机能不能把这段文本逐字画出来。
+bool mnpX11CanRenderCjk(const char* sample_utf8) {
+    if (!sample_utf8 || !*sample_utf8) return false;
+    Display* d = XOpenDisplay(nullptr);
+    if (!d) return false;
+#ifdef MNP_HAVE_XFT
+    XftFont* f = openFontForUtf8(d, sample_utf8, 20.0);
+    const bool ok = (f != nullptr);
+    if (f) XftFontClose(d, f);
+#else
+    XFontSet fs = createCjkFontSet(d);
+    const bool ok = (fs != nullptr);
+    if (fs) XFreeFontSet(d, fs);
+#endif
+    XCloseDisplay(d);
+    return ok;
+}
 
 class X11WindowSystem : public IWindowSystem {
 public:
@@ -245,6 +435,10 @@ public:
             XChangeProperty(dpy_, win_, net_name, utf8, 8, PropModeReplace,
                             (const unsigned char*)t, (int)strlen(t));
         }
+        // 窗口图标：不写 _NET_WM_ICON 时任务栏/窗口列表只能用通用图标
+        // （等价 Windows 侧没设 hIcon）。必须在 XMapWindow 之前写，WM 读属性
+        // 的时机在映射通知之后。
+        if (!cfg.hidden) applyWindowIcon();
 
         if (cfg.gl && !createGlContext(cfg)) {
             return false;
@@ -265,11 +459,142 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
+        if (cfg.hint && *cfg.hint) setHintText(cfg.hint);
         // 上下文绑定与映射解耦：延迟显示时也必须绑好，否则首帧无处可画
         if (gl_ctx_ && !cfg.hidden) {
             glXMakeCurrent(dpy_, win_, gl_ctx_);
         }
         return true;
+    }
+
+    // 窗口/任务栏图标：_NET_WM_ICON 的格式是一串 CARDINAL(32)——
+    // 前两个元素是宽高，随后是逐像素的 ARGB（A 在高 8 位），行优先。
+    // 解码失败时什么都不写，WM 仍显示通用图标，不影响启动。
+    void applyWindowIcon() {
+        if (!dpy_ || !win_) return;
+        int w = 0, h = 0;
+        std::vector<unsigned char> rgba;
+        if (!embeddedWindowIcon(&w, &h, &rgba) || w <= 0 || h <= 0) return;
+        std::vector<unsigned long> data;
+        data.reserve(2 + (size_t)w * (size_t)h);
+        data.push_back((unsigned long)w);
+        data.push_back((unsigned long)h);
+        for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+            data.push_back(((unsigned long)rgba[i + 3] << 24) |
+                           ((unsigned long)rgba[i] << 16) |
+                           ((unsigned long)rgba[i + 1] << 8) |
+                           (unsigned long)rgba[i + 2]);
+        }
+        Atom prop = XInternAtom(dpy_, "_NET_WM_ICON", False);
+        XChangeProperty(dpy_, win_, prop, XA_CARDINAL, 32, PropModeReplace,
+                        (const unsigned char*)data.data(), (int)data.size());
+        XFlush(dpy_);
+    }
+
+    // 启动引导：X11 无现成控件，直接画一行。
+    // 画之前先按**实际文本**找字体：找到才画；找不到且文本是纯 ASCII 才退回
+    // 核心字体；两者都不行就什么都不画。缺字形时绝不交给 X 去画方块。
+    void setHintText(const char* text) override {
+        hint_ = (text && *text) ? text : "";
+        if (hint_.empty()) {
+            if (dpy_ && win_) {
+                XClearWindow(dpy_, win_);
+                XFlush(dpy_);
+            }
+            return;
+        }
+        redrawHint();
+    }
+    void redrawHint() {
+        if (!dpy_ || !win_ || hint_.empty()) return;
+        XClearWindow(dpy_, win_);
+#ifdef MNP_HAVE_XFT
+        // 每帧重开字体：引导窗只在启动期画一次，没必要为省这点开销寄存
+        // XftFont 生命周期（窗口重建/DPI 变化时寄存反而容易漏释放）。
+        XftFont* xf = openFontForUtf8(dpy_, hint_.c_str(), 20.0);
+        if (xf) {
+            drawHintXft(xf);
+            XftFontClose(dpy_, xf);
+        } else if (!hasNonAscii()) {
+            drawHintCoreFont();
+        }
+#else
+        ensureHintGc();
+        if (!hint_fs_tried_) {
+            hint_fs_ = createCjkFontSet(dpy_);
+            hint_fs_tried_ = true;
+        }
+        if (hint_fs_) {
+            XRectangle ink{0, 0, 0, 0}, logi{0, 0, 0, 0};
+            const int tw = Xutf8TextExtents(hint_fs_, hint_.c_str(),
+                                            (int)hint_.size(), &ink, &logi);
+            const int x = (tw > 0 && win_w_ > tw) ? (win_w_ - tw) / 2 : 10;
+            Xutf8DrawString(dpy_, win_, hint_fs_, hint_gc_, x, win_h_ / 2,
+                            hint_.c_str(), (int)hint_.size());
+        } else if (!hasNonAscii()) {
+            drawHintCoreFont();
+        }
+#endif
+        XFlush(dpy_);
+    }
+
+#ifdef MNP_HAVE_XFT
+    // 白字居中：Xft 只管字形光栅化，颜色/绘制目标由 XRender 合成到窗口。
+    void drawHintXft(XftFont* xf) {
+        const int scr = DefaultScreen(dpy_);
+        Visual* vis = vis_info_ ? vis_info_->visual : DefaultVisual(dpy_, scr);
+        Colormap cmap = cmap_ ? cmap_ : DefaultColormap(dpy_, scr);
+        XftDraw* draw = XftDrawCreate(dpy_, win_, vis, cmap);
+        if (!draw) return;
+        XRenderColor white{0xffff, 0xffff, 0xffff, 0xffff};
+        XftColor color;
+        if (XftColorAllocValue(dpy_, vis, cmap, &white, &color)) {
+            XGlyphInfo ext{};
+            XftTextExtentsUtf8(dpy_, xf, (const FcChar8*)hint_.c_str(),
+                               (int)hint_.size(), &ext);
+            const int tw = (int)ext.xOff;
+            const int x = (win_w_ > tw) ? (win_w_ - tw) / 2 : 10;
+            const int y = win_h_ / 2 + xf->ascent / 2;
+            XftDrawStringUtf8(draw, &color, xf, x, y,
+                              (const FcChar8*)hint_.c_str(),
+                              (int)hint_.size());
+            XftColorFree(dpy_, vis, cmap, &color);
+        }
+        XftDrawDestroy(draw);
+    }
+#endif
+
+    // 引导文字的 GC：显式取白色前景。XCreateGC 的默认前景是像素 0（黑），
+    // 而引导窗没有背景（background_pixmap=None，GL 未开画前是黑的），
+    // 不设前景会画出"黑底黑字"——文字确实画了，但用户只看到一块空白窗。
+    GC ensureHintGc() {
+        if (hint_gc_) return hint_gc_;
+        hint_gc_ = XCreateGC(dpy_, win_, 0, nullptr);
+        if (hint_gc_) {
+            XSetForeground(dpy_, hint_gc_,
+                           WhitePixel(dpy_, DefaultScreen(dpy_)));
+        }
+        return hint_gc_;
+    }
+
+    // 纯 ASCII 兜底（核心字体，任何 X 服务器都有 "fixed"）。
+    void drawHintCoreFont() {
+        ensureHintGc();
+        if (!hint_font_) hint_font_ = XLoadQueryFont(dpy_, "fixed");
+        if (hint_font_) XSetFont(dpy_, hint_gc_, hint_font_->fid);
+        const int tw = hint_font_
+                           ? XTextWidth(hint_font_, hint_.c_str(),
+                                        (int)hint_.size())
+                           : (int)hint_.size() * 6;
+        const int x = (win_w_ - tw) / 2 > 0 ? (win_w_ - tw) / 2 : 10;
+        XDrawString(dpy_, win_, hint_gc_, x, win_h_ / 2, hint_.c_str(),
+                    (int)hint_.size());
+    }
+    bool hasNonAscii() const {
+        for (unsigned char c : hint_) {
+            if (c >= 0x80) return true;
+        }
+        return false;
     }
 
     // 【S2】首帧就绪后映射窗口（幂等）
@@ -320,6 +645,22 @@ public:
         //   "double free or corruption (!prev)"（崩在 XCloseDisplay 内）。
         //   同类陷阱在 probeGl33 内已有注释，本处此前漏改。
         fbc_ = nullptr;
+        // 引导文字资源：GC/字体都绑在 dpy_ 上，必须早于 XCloseDisplay 释放
+        if (hint_gc_) {
+            XFreeGC(dpy_, hint_gc_);
+            hint_gc_ = nullptr;
+        }
+        if (hint_font_) {
+            XFreeFont(dpy_, hint_font_);
+            hint_font_ = nullptr;
+        }
+#ifndef MNP_HAVE_XFT
+        if (hint_fs_) {
+            XFreeFontSet(dpy_, hint_fs_);
+            hint_fs_ = nullptr;
+        }
+        hint_fs_tried_ = false;
+#endif
         XCloseDisplay(dpy_);
         dpy_ = nullptr;
     }
@@ -479,6 +820,7 @@ public:
                 }
                 case Expose:
                     if (ev.xexpose.count == 0) {
+                        redrawHint();
                         out.type = MnpEventType::Redraw;
                         return true;
                     }
@@ -716,7 +1058,7 @@ public:
 
             const char* ver = (const char*)glGetString(GL_VERSION);
             int major = 0, minor = 0;
-            if (ver && sscanf(ver, "%d.%d", &major, &minor) == 2) {
+            if (mnpParseMajorMinor(ver, &major, &minor)) {
                 ok = (major > 3 || (major == 3 && minor >= 3));
                 MNP_LOGD_OUT("Window", "probe: OpenGL %d.%d (%s) -> %s", major,
                              minor, ver, ok ? "OK" : "too old");
@@ -890,6 +1232,13 @@ private:
     Atom wm_delete_atom_ = 0;
     Atom wm_protocols_atom_ = 0;
     int win_w_ = 0, win_h_ = 0;
+    std::string hint_;              // 启动引导文字（空=无提示）
+    GC hint_gc_ = nullptr;
+    XFontStruct* hint_font_ = nullptr;   // 纯 ASCII 兜底（Xft 找不到字体时）
+#ifndef MNP_HAVE_XFT
+    XFontSet hint_fs_ = nullptr;         // 覆盖中文的核心字体集（未编 Xft 时用）
+    bool hint_fs_tried_ = false;
+#endif
     bool fullscreen_ = false;
     bool fs_warned_ = false;  // 【复检】EWMH 全屏未确认告警只打一次
 
