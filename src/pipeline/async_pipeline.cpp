@@ -3225,18 +3225,122 @@ void AsyncPipeline::demuxLoop() {
     // 速率节制：控制解码速度不超过实时帧率（节流点=上一次视频拍结束时刻）
     auto pace_mark = std::chrono::steady_clock::now();
 
+    // 【直播取证】MNP_LIVE_PROF=1：每 2s 汇总读流/背压/队列水位。默认关、零行为；
+    // 统计窗口从上一行 live.prof 到现在，数值都是"本窗口"的累计/速率。
+    const bool live_prof = jishi::log::envOn("MNP_LIVE_PROF");
+    long long lp_last_ms = 0, lp_pkts = 0, lp_bytes = 0, lp_fail = 0;
+    double lp_read_ms = 0.0, lp_push_ms = 0.0;
+
+    // 【直播音频 priming】直播 + 音频队列见底时，demux 若就地阻塞在视频队列 push 上，
+    // 会先被视频包堵住、读不到音频包 ⇒ 音频队列恒 0 ⇒ 音频钟推进极慢 ⇒ 渲染端
+    // 按钟放帧很慢 ⇒ 队列一直满（实测硬解 4K 直播 0.08~0.17×，push_block≈99%）。
+    // 这里把视频**编码包**按序暂存（绝不丢弃、限 64 包/1s），让读包继续走到音频，
+    // 把 PCM 垫到阈值后再按序恢复解码；到上限仍没垫起来就回到原阻塞背压。
+    // 只在直播 + 有音频 + 非 seek 时生效；MNP_LIVE_AUDIO_PRIME=0 关闭。
+    const bool prime_enabled = [] {
+        const char* v = mnp_env("MNP_LIVE_AUDIO_PRIME");
+        return !(v && v[0] == '0');
+    }();
+    const double prime_aq_ms = [] {
+        const char* v = mnp_env("MNP_LIVE_PRIME_AQ_MS");
+        const double d = v ? atof(v) : 500.0;
+        return (d >= 0.0 && d <= 5000.0) ? d : 500.0;
+    }();
+    const double prime_cap_ms = [] {
+        const char* v = mnp_env("MNP_LIVE_PRIME_MAX_MS");
+        const double d = v ? atof(v) : 2000.0;
+        return (d >= 100.0 && d <= 8000.0) ? d : 2000.0;
+    }();
+    std::deque<AVPacket*> v_pending;
+    constexpr size_t kPrimeCapPkts = 96;
+    bool prime_active = false;
+    bool prime_logged = false;
+    int prime_peak = 0;
+    long long prime_t0_ms = 0;
+    long long prime_log_last_ms = 0;   // 日志去重限流：同一状态 10s 只首报一次
+    int prime_suppressed = 0;
+
+    auto audio_queue_ms = [this]() -> double {
+        if (!audio_queue_) return 0.0;
+        const int ar = audio_decoder_.getSampleRate();
+        const double bps = (double)(ar > 0 ? ar : 48000) * 2.0 * 2.0;
+        return bps > 0.0 ? (double)audio_queue_->logicalSize() / bps * 1000.0 : 0.0;
+    };
+
     while (running_) {
         // 【F2·2026-11-06】门控看门狗：播放态门控超过 1500ms 仍未释放时，
         // 按落点挑真实 PCM 强制起播。它只兜底"等首帧呈现"断链的情况，
         // 正常路径（首帧呈现即释放）不受影响。
         maybeForceAudioGateStart();
+        if (live_prof && is_live_stream_) {
+            const long long lp_now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (lp_last_ms == 0) {
+                lp_last_ms = lp_now;
+            } else if (lp_now - lp_last_ms >= 2000) {
+                const double dt = (lp_now - lp_last_ms) / 1000.0;
+                MNP_LOGI_OUT("Demuxer",
+                    "live.prof win_ms=%lld read_ms=%.0f call_s=%.1f fail=%lld pkt_s=%.1f "
+                    "mbit=%.2f push_block_ms=%.0f vq=%zu/%zu aq_kb=%.0f ioworker=%d",
+                    lp_now - lp_last_ms, lp_read_ms, lp_pkts / dt, lp_fail,
+                    lp_pkts / dt, lp_bytes * 8.0 / dt / 1e6, lp_push_ms,
+                    video_queue_ ? video_queue_->size() : 0,
+                    video_queue_ ? video_queue_->capacity() : 0,
+                    audio_queue_ ? (double)audio_queue_->logicalSize() / 1024.0 : 0.0,
+                    io_worker_active_ ? 1 : 0);
+                lp_last_ms = lp_now;
+                lp_pkts = lp_bytes = lp_fail = 0;
+                lp_read_ms = lp_push_ms = 0.0;
+            }
+        }
         if (handleSeekRequest(runSeekOnDemuxThread)) {
+            // 暂存包属于旧坐标系：整批丢弃（不丢的约束只对稳态续播成立）
+            for (AVPacket* p : v_pending) {
+                if (p) av_packet_free(&p);
+            }
+            v_pending.clear();
+            prime_active = false;
+            prime_peak = 0;
             continue;
         }
 
+        // 暂存包优先按序消费：音频已垫起来、到上限或发生 seek 时恢复解码。
+        bool have_pkt = false;
+        if (!v_pending.empty()) {
+            const bool audio_ok = audio_stream_index_ < 0 || audio_queue_ms() >= prime_aq_ms;
+            const bool cap_hit = v_pending.size() >= kPrimeCapPkts;
+            if (audio_ok || cap_hit || is_seeking_.load(std::memory_order_relaxed)) {
+                AVPacket* front = v_pending.front();
+                v_pending.pop_front();
+                av_packet_move_ref(pkt, front);
+                av_packet_free(&front);
+                have_pkt = true;
+                if (v_pending.empty() && prime_active) {
+                    prime_active = false;
+                    const long long now_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                    if (prime_logged) {
+                        prime_logged = false;
+                        MNP_LOGI_OUT("Demuxer",
+                            "live.audio_prime state=end peak=%d aq_ms=%.0f elapsed_ms=%lld suppressed=%d",
+                            prime_peak, audio_queue_ms(), (long long)(now_ms - prime_t0_ms),
+                            prime_suppressed);
+                        prime_suppressed = 0;
+                    }
+                }
+            }
+        }
         DemuxReadResult rd{};
         rd.ok = true;
-        rd = pumpPacket(pkt);
+        if (!have_pkt) {
+            rd = pumpPacket(pkt);
+        }
+        if (live_prof) {
+            lp_read_ms += rd.read_ms;
+            if (rd.ok) { ++lp_pkts; lp_bytes += pkt->size; }
+            else ++lp_fail;
+        }
         if (!rd.ok) {
             handleEofOrFailure(rd.worker_timeout);
             continue;
@@ -3318,6 +3422,48 @@ void AsyncPipeline::demuxLoop() {
                     skip_far = psec < trim_v0 - kTrimSkipMarginSec;
                 }
                 video_decoder_.setSkipNonRef(skip_far);
+            }
+
+            // 【直播音频 priming】见循环头注释：只暂存编码包，不丢。
+            if (prime_enabled && is_live_stream_ && audio_stream_index_ >= 0 &&
+                audio_queue_ && !is_seeking_.load(std::memory_order_relaxed) &&
+                seek_coord_.seek_trim_video_until_.load(std::memory_order_relaxed) < 0.0 &&
+                video_queue_ && video_queue_->size() >= video_queue_->capacity() &&
+                audio_queue_ms() < prime_aq_ms) {
+                const double tb_p = av_q2d(time_base_);
+                const bool span_ok =
+                    v_pending.empty() ||
+                    (pkt->pts != AV_NOPTS_VALUE &&
+                     v_pending.front()->pts != AV_NOPTS_VALUE &&
+                     (pkt->pts - v_pending.front()->pts) * tb_p * 1000.0 <= prime_cap_ms);
+                if (v_pending.size() < kPrimeCapPkts && span_ok) {
+                    AVPacket* cloned = av_packet_clone(pkt);
+                    if (cloned) {
+                        if (!prime_active) {
+                            prime_active = true;
+                            prime_peak = 0;
+                            prime_t0_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+                            if (prime_t0_ms - prime_log_last_ms >= 10000) {
+                                prime_log_last_ms = prime_t0_ms;
+                                prime_logged = true;
+                                MNP_LOGI_OUT("Demuxer",
+                                    "live.audio_prime state=begin aq_ms=%.0f vq=%zu/%zu",
+                                    audio_queue_ms(), video_queue_->size(),
+                                    video_queue_->capacity());
+                            } else {
+                                prime_logged = false;
+                                ++prime_suppressed;
+                            }
+                        }
+                        v_pending.push_back(cloned);
+                        if ((int)v_pending.size() > prime_peak) {
+                            prime_peak = (int)v_pending.size();
+                        }
+                        av_packet_unref(pkt);
+                        continue;
+                    }
+                }
             }
 
             if (seek_prof_enabled_) {
@@ -3537,7 +3683,12 @@ void AsyncPipeline::demuxLoop() {
                     if (seek_prof_enabled_) {
                         demux_phase_.store(kDemuxPhaseVideoPush, std::memory_order_relaxed);
                     }
+                    const auto lp_t0 = std::chrono::steady_clock::now();
                     video_queue_->push(frame);
+                    if (live_prof) {
+                        lp_push_ms += std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - lp_t0).count();
+                    }
                     if (seek_landing_pending_frame_) {
                         seek_landing_pending_frame_ = false;
                         if (pushed_pts != AV_NOPTS_VALUE) {
@@ -3672,6 +3823,10 @@ void AsyncPipeline::demuxLoop() {
         av_packet_unref(pkt);
     }
 
+    for (AVPacket* p : v_pending) {
+        if (p) av_packet_free(&p);
+    }
+    v_pending.clear();
     av_packet_free(&pkt);
     MNP_LOGD_OUT("Pipeline", "Demux thread exited");
 }

@@ -72,6 +72,8 @@
 | `MNP_AUDIO_CLOCK_PADDING` | `0` / `1`；默认 `0` | `1` 把设备未播出的 padding 从音频时钟里减掉（仅 WASAPI 有该读数） |
 | `MNP_DISPLAY_TEMPO` | `auto` 或 `0.98..1.02`；默认未设置=1.0 | 48Hz 等非整数倍刷新下的音视频重定时（opt-in） |
 | `MNP_LIVE_SKIPNONREF` | `0` / `1`；默认 `1` | 直播 + **软解**时在会话启动前设置 `AVDISCARD_NONREF`（跳过非参考帧解码，降低 4K10/50 软解负载，视频更省但帧率略降；不改直播+硬解与所有点播）。软解帧线程不允许运行期切换，所以只在新会话生效；`0` 关闭。打点：`[Pipeline] live.skip_nonref state=on reason=sw_live` |
+| `MNP_LIVE_AUDIO_PRIME` | `0` / `1`；默认 `1` | 直播 + 音频队列低于 `MNP_LIVE_PRIME_AQ_MS`（默认 `300` 毫秒）时，视频队列满不再就地阻塞：把视频**编码包**按序暂存（不丢、≤64 包且 PTS 跨度 ≤`MNP_LIVE_PRIME_MAX_MS`，默认 `1000` 毫秒），让 demux 继续读到音频包；音频垫起后恢复按序解码。到上限仍无音频则回到阻塞背压。`0` 关闭。打点仅在状态变化时各一行：`[Demuxer] live.audio_prime state=begin/end …` |
+| `MNP_LIVE_PROF` | `0` / `1`；默认 `0` | 直播读侧取证：每 2s 一行 `[Demuxer] live.prof`（读耗时/包率/码率/视频队列阻塞/音频水位/ioworker）。诊断专用，默认关闭；开启后只按固定周期输出、非事件流 |
 | `MNP_IOWORKER` | `0` / `1`；默认 `1` | `0` 回退为 demux 线程直读（诊断） |
 | `MNP_TIMER_RES` | `0` / `1`；Windows 默认 `1` | `0` 不请求 1ms `timeBeginPeriod` |
 | `MNP_STALL_SEC` | `0`=关 / `>=3` 秒；默认 `15` | 渲染心跳停摆检测窗口 |
