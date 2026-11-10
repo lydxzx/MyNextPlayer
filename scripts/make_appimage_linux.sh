@@ -70,7 +70,7 @@ cp "$APPDIR/jishi_player.desktop" "$APPDIR/usr/share/applications/jishi_player.d
 # 私有化的新版本反而不会被带上。
 : "${MNP_DEPS_PREFIX:=/opt/mnp}"
 export LD_LIBRARY_PATH="$MNP_DEPS_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-EXCLUDE='^(ld-linux|libc\.so|libm\.so|libmvec\.so|libpthread\.so|libdl\.so|librt\.so|libresolv\.so|libnss_|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libEGL\.so|libdrm\.so|libgbm\.so|libvulkan\.so)'
+EXCLUDE='^(ld-linux|libc\.so|libm\.so|libmvec\.so|libpthread\.so|libdl\.so|librt\.so|libresolv\.so|libnss_|libGL\.so|libGLX\.so|libGLESv2\.so|libGLdispatch\.so|libOpenGL\.so|libEGL\.so|libdrm\.so|libgbm\.so|libvulkan\.so)'
 ldd "$BIN" | awk '/=>/{print $3}' | sort -u | while read -r f; do
   [ -f "$f" ] || continue
   b="$(basename "$f")"

@@ -1041,6 +1041,23 @@ void AsyncPipeline::start() {
     video_skip_pkts_ = 0;
     video_wait_key_start_ms_ = 0;
 
+    // 【直播软解降载】软解帧线程下不允许运行期切 skip_frame（会与帧线程并发读
+    // 该字段），所以在会话启动前一次性决定：直播 + 软解 + 开关 → 解码时跳过
+    // 非参考帧。目的：降低软解 4K10/50 的解码成本，让视频队列能排空、demux
+    // 继续喂音频；参考帧链完整（只少显示非参考帧）。每片/每次换台按新会话重判。
+    {
+        static const bool skip_nonref_on = [] {
+            const char* v = mnp_env("MNP_LIVE_SKIPNONREF");
+            return !(v && v[0] == '0');
+        }();
+        const bool want = skip_nonref_on && is_live_stream_ &&
+                          !video_decoder_.isHardwareDecoding();
+        video_decoder_.setSkipNonRef(want);
+        if (want) {
+            MNP_LOGI_OUT("Pipeline", "live.skip_nonref state=on reason=sw_live");
+        }
+    }
+
     // 【P4】低延迟模式：跳非参考帧环路滤波（解码提速，画质略降）
     if (lowlat_) {
         video_decoder_.setSkipLoopFilterNonRef(true);
