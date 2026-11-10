@@ -45,6 +45,14 @@ bool cuda_gfx_context_ready();
 // probe_tex 必须是当前 GL 上下文中已存在的 2D 纹理；gl_target 传 GL_TEXTURE_2D (0x0DE1)。
 bool cuda_gfx_probe_gl_interop(unsigned probe_tex, unsigned gl_target);
 
+// 最近一次 GL interop 探测/注册/拷贝失败的 CUresult（0 = 成功或尚未执行）。
+// 协商失败时上层用它落诊断行：驱动返回码是判断"跨卡/不支持"的唯一硬证据。
+int cuda_gfx_last_gl_interop_error();
+
+// 最近一次 interop 失败的环节（register_y/register_uv/map/array/copy/sync/…）。
+// 降级日志必须报真实环节；未失败时返回 "none"。
+const char* cuda_gfx_last_gl_interop_reason();
+
 // 锁页内存可用性（决定能否使用模式 1）
 bool cuda_gfx_pinned_available();
 
@@ -58,10 +66,14 @@ AVFrame* cuda_gfx_pinned_transfer(AVFrame* hw_frame);
 void cuda_gfx_pinned_wait(const void* opaque_slot);
 
 // ---- 模式 2：CUDA-GL interop 零拷贝（渲染线程） ----
-// 将 Y/UV 两个 GL 纹理注册为 CUDA 资源（纹理 ID 变化时自动重注册）
+// 将 Y/UV 两个 GL 纹理注册为 CUDA 资源（纹理 ID / 尺寸变化时自动重注册）
 bool cuda_gfx_interop_register(unsigned tex_y, unsigned tex_uv, int width, int height);
-// 查询当前注册状态
-bool cuda_gfx_interop_registered(unsigned tex_y, unsigned tex_uv);
+// 查询当前注册状态：纹理 ID、尺寸与 CUDA 上下文必须全部一致才算“已注册”。
+// 只比纹理 ID 会在换流（CUDA 上下文变了、GL 纹理名被复用）时误判。
+bool cuda_gfx_interop_registered(unsigned tex_y, unsigned tex_uv, int width, int height);
+// 注销当前 interop 资源并复位失败标志（GL 纹理即将重建/换流时调用）。
+// 必须在旧 CUDA 上下文仍有效时调用，否则只能丢弃句柄。
+void cuda_gfx_interop_invalidate();
 // 将 HW 帧（AV_PIX_FMT_CUDA，data[0]/data[1] 为 CUdeviceptr）拷贝进已注册纹理
 bool cuda_gfx_interop_copy(AVFrame* hw_frame);
 // 运行期是否发生过不可恢复错误
@@ -72,6 +84,12 @@ bool cuda_gfx_interop_broken();
 void cuda_gfx_shutdown_gl();
 // 释放锁页内存环（~Decoder 时调用，所有帧引用已释放）
 void cuda_gfx_release_pinned();
+
+// 旧 CUDA 设备上下文即将被销毁（换台/重开解码器）时调用：
+// 在本上下文内注销 interop 资源、释放锁页环与自有 stream，并复位全部派生状态。
+// 不调用它 ⇒ 新流会拿旧上下文的事件/资源做同步/映射（挂死）或按旧分辨率
+// 写入过小的锁页缓冲（越界崩溃）。
+void cuda_gfx_release_session();
 
 }} // namespace jishi::gfx
 

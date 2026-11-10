@@ -66,6 +66,10 @@ EOF
 cp "$APPDIR/jishi_player.desktop" "$APPDIR/usr/share/applications/jishi_player.desktop"
 
 # 5) 捆绑共享库（不捆 glibc / GL / 显卡驱动侧库）
+# ldd 必须优先解析构建前缀：否则会把构建机系统的旧 libva 等当成依赖拷进包，
+# 私有化的新版本反而不会被带上。
+: "${MNP_DEPS_PREFIX:=/opt/mnp}"
+export LD_LIBRARY_PATH="$MNP_DEPS_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 EXCLUDE='^(ld-linux|libc\.so|libm\.so|libmvec\.so|libpthread\.so|libdl\.so|librt\.so|libresolv\.so|libnss_|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libEGL\.so|libdrm\.so|libgbm\.so|libvulkan\.so)'
 ldd "$BIN" | awk '/=>/{print $3}' | sort -u | while read -r f; do
   [ -f "$f" ] || continue
@@ -74,11 +78,29 @@ ldd "$BIN" | awk '/=>/{print $3}' | sort -u | while read -r f; do
   cp -L "$f" "$APPDIR/usr/lib/$b"
 done
 
+# libva 的 X11 display 后端由 libva 运行时 dlopen，不在 ldd 闭包里，需显式带上
+lvx11="$(readlink -f "$MNP_DEPS_PREFIX/lib/libva-x11.so.2" 2>/dev/null || true)"
+if [ -n "$lvx11" ] && [ -f "$lvx11" ]; then
+  cp -L "$lvx11" "$APPDIR/usr/lib/$(basename "$lvx11")"
+  ln -sf "$(basename "$lvx11")" "$APPDIR/usr/lib/libva-x11.so.2"
+fi
+
 # 6) AppRun：$APPDIR 定位库，再 exec 真正的二进制
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# 随包不自带 fontconfig 配置文本，委托发行版配置（引导窗提示/字幕字体需要）
+if [ -r /etc/fonts/fonts.conf ]; then
+  FONTCONFIG_FILE=/etc/fonts/fonts.conf
+  export FONTCONFIG_FILE
+fi
+# libva 随包私有，但厂商驱动由目标机提供：私有 libva 的默认搜索目录是构建
+# 前缀，这里显式指向发行版驱动目录（调用方已设置时以其为准）。
+if [ -z "${LIBVA_DRIVERS_PATH:-}" ] && [ -d /usr/lib/x86_64-linux-gnu/dri ]; then
+  LIBVA_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
+  export LIBVA_DRIVERS_PATH
+fi
 exec "$HERE/usr/bin/jishi_player" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"

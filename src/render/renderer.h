@@ -10,6 +10,9 @@ extern "C" {
     #include <SDL2/SDL.h>
     #include <libswscale/swscale.h>
     #include "../video/out/gpu_renderer.h"
+#ifndef _WIN32
+    #include "../video/out/vaapi_egl.h"   // 【VAAPI 零拷贝】导入通道句柄（Linux）
+#endif
 }
 
 #include <memory>
@@ -93,6 +96,12 @@ namespace jishi { namespace render {
         // 【方案1】CUDA 零拷贝支持
         bool probeCudaInterop();            // load 阶段探测 CUDA-GL interop（GL 上下文当前）
         bool cudaInteropBroken() const { return interop_broke_; }
+#ifndef _WIN32
+        // 【VAAPI 零拷贝】load 阶段探测 EGL dma-buf 导入能力（GL 上下文当前）。
+        // 失败只表示"不支持"，解码器继续走同步 DtoH，不影响可播性。
+        bool probeVaapiEglInterop();
+        bool vaapiEglReady() const { return vaapi_egl_ != nullptr; }
+#endif
         // 【第9章 R 项 / P2b】渲染后端是否为 D3D11（管线据此决定传输模式 3 与日志措辞）
         bool usingD3D11() const { return use_gpu_ && use_d3d11_; }
         // 【T6-③】换文件时复位。此前 interop_broke_ 只置 true、无人复位 ⇒
@@ -100,7 +109,6 @@ namespace jishi { namespace render {
         // 而 D3D11VA 的回读是 25~43ms/帧。只在 load() 复位（每片一次），
         // 不在帧内或 seek 时复位 ⇒ 不会出现单文件内的每帧重试风暴。
         void resetInteropHealth() { interop_broke_ = false; hw_direct_broke_ = false; }
-
 #ifdef _WIN32
         // 【蓝图 P 项 / P2.1 Windows】D3D11VA interop 零拷贝（WGL_NV_DX_interop2）
         // load 阶段协商用：窗口系统建上下文时的 WGL_NV_DX_interop2 探测结果
@@ -164,6 +172,11 @@ namespace jishi { namespace render {
     private:
         // 【方案1】HW 帧（AV_PIX_FMT_CUDA）零拷贝上传：注册 GL 纹理 + CUDA 设备拷贝
         bool uploadCudaFrameZeroCopy(AVFrame* frame);
+#ifndef _WIN32
+        // 【VAAPI 零拷贝】DRM_PRIME 平面 → EGLImage → GL 纹理（不落 CPU）
+        bool uploadVaapiFrameEgl(AVFrame* frame);
+        struct VaapiEgl* vaapi_egl_ = nullptr;
+#endif
 #ifdef _WIN32
         // 【蓝图 P 项】D3D11VA HW 帧（AV_PIX_FMT_D3D11）零拷贝上传：
         // GPU 内拷贝到可共享纹理 + WGL_DX 注册 + keyed mutex 锁定
@@ -215,6 +228,11 @@ namespace jishi { namespace render {
         // 【R-P2b】同 API 直采的运行期失败标志：与 interop_broke_ 同一个复位口径
         //（换文件重试一次的机会要给到，而不是整个进程余生都退回 CPU）
         bool hw_direct_broke_ = false;
+        // 上一帧零拷贝使用的纹理配置（宽/高/位深）。配置一变，gl_ensure_config
+        // 会删旧纹理重建；必须在那之前注销绑定在旧纹理上的 CUDA 资源。
+        int interop_cfg_w_ = -1;
+        int interop_cfg_h_ = -1;
+        int interop_cfg_10bit_ = -1;
         int view_mode_ = 0;           // 【P3.1】窗口缩放模式（0=适应 1=填充 2=拉伸）
         int render_scale_ = 0;        // 【P4.1】降分辨率除数（0=关 2=半分辨率）
     };

@@ -232,10 +232,19 @@ static CUgraphicsResource g_res_y = nullptr;
 static CUgraphicsResource g_res_uv = nullptr;
 static unsigned g_reg_y = 0, g_reg_uv = 0;
 static int g_reg_w = 0, g_reg_h = 0;
+// 注册时绑定的 CUDA 上下文。换台会换解码器/设备上下文，旧资源在新上下文里
+// 既不能映射也不能注销；只比纹理 ID 会把旧资源当成“已注册”。
+static CUcontext g_reg_ctx = nullptr;
 static std::atomic<bool> g_interop_broken{false};
 static bool g_interop_err_logged = false;
+static std::atomic<int> g_last_gl_interop_err{0};
+static const char* g_last_gl_interop_reason = "none";
 
 static void mark_interop_broken(const char* where, CUresult r) {
+    // 记录真实失败环节与返回码：降级日志若只写固定 reason，取证会失真
+    // （曾出现 copy/map 失败却报 register_failed、ret 取到上次成功的 0）。
+    g_last_gl_interop_reason = where;
+    if (r != 0) g_last_gl_interop_err.store((int)r);
     bool expected = false;
     if (g_interop_broken.compare_exchange_strong(expected, true) || !g_interop_err_logged) {
         g_interop_err_logged = true;
@@ -267,18 +276,24 @@ static int g_slot_next = 0;
 static int g_y_pitch = 0, g_uv_pitch = 0;
 static int g_bpp = 0;                    // 每采样字节数：NV12=1，P010=2（蓝图 2.1 10-bit 支持）
 static AVPixelFormat g_sw_fmt = AV_PIX_FMT_NONE;  // 槽位环对应的 SW 像素格式
+static int g_slot_w = 0, g_slot_h = 0;            // 槽位环对应的分辨率
 static std::mutex g_slot_mutex;
 static std::condition_variable g_slot_cv;
 static std::atomic<bool> g_pinned_shutdown{false};
 static std::atomic<bool> g_pinned_failed{false};
 
 static bool init_pinned_slots(int width, int height, AVPixelFormat sw_format) {
+    // 新的一轮初始化：清掉上一场留下的关闭/失败闩，否则一次失败会让后续每场都走同步回读。
+    g_pinned_shutdown = false;
+    g_pinned_failed = false;
     // 打包布局：stride = width × bpp 字节。
     // NV12: Y 每行 width 字节，UV 每行 width/2×2 = width 字节；
     // P010: Y 每行 width×2 字节，UV 每行 width/2 纹素×4 = width×2 字节（蓝图 2.1）。
     // 与 GL PBO 上传路径的"紧凑布局快路径"（src_stride == tex_w*bpp）对齐。
     g_bpp = (sw_format == AV_PIX_FMT_P010LE || sw_format == AV_PIX_FMT_P010BE) ? 2 : 1;
     g_sw_fmt = sw_format;
+    g_slot_w = width;
+    g_slot_h = height;
     g_y_pitch = width * g_bpp;
     g_uv_pitch = width * g_bpp;
     g_y_size = (size_t)width * height * g_bpp;
@@ -446,7 +461,39 @@ void cuda_gfx_set_context(AVBufferRef* cuda_hw_device_ctx) {
     AVHWDeviceContext* dctx = (AVHWDeviceContext*)cuda_hw_device_ctx->data;
     MnpCUDADeviceCtx* cctx = (MnpCUDADeviceCtx*)dctx->hwctx;
 
-    g_ctx = (CUcontext)cctx->cuda_ctx;
+    CUcontext new_ctx = (CUcontext)cctx->cuda_ctx;
+    if (!new_ctx) {
+        std::cout << "[Decoder] FFmpeg CUDA context is null" << "\n";
+        return;
+    }
+    if (g_ctx && new_ctx != g_ctx) {
+        // 兜底：正常路径由 Decoder::init 先调 cuda_gfx_release_session()（旧上下文
+        // 仍有效时注销资源/释放锁页环）。走到这里说明旧上下文可能已经销毁，
+        // 不能再执行任何 CUDA 调用，只能丢弃句柄，避免拿旧事件同步或越界写。
+        g_res_y = nullptr;
+        g_res_uv = nullptr;
+        g_reg_y = g_reg_uv = 0;
+        g_reg_w = g_reg_h = 0;
+        g_reg_ctx = nullptr;
+        g_interop_broken = false;
+        g_interop_err_logged = false;
+        g_last_gl_interop_err.store(0);
+        g_last_gl_interop_reason = "none";
+        {
+            std::lock_guard<std::mutex> lk(g_slot_mutex);
+            g_slots.clear();          // 旧上下文已回收其锁页内存/事件
+            g_slot_count = 0;
+        }
+        g_scratch = nullptr;
+        g_pinned_shutdown = false;
+        g_pinned_failed = false;
+        // 旧 stream 属于旧上下文，可能已随之销毁：只能丢弃句柄，不能再销毁它。
+        g_stream = nullptr;
+        g_own_stream = false;
+        g_ctx_ready = false;
+        MNP_LOGD_STREAM_OUT("Decoder", "cuda context changed -> interop/pinned state dropped");
+    }
+    g_ctx = new_ctx;
     if (!g_ctx) {
         std::cout << "[Decoder] FFmpeg CUDA context is null" << "\n";
         return;
@@ -489,12 +536,21 @@ bool cuda_gfx_context_ready() {
     return g_ctx_ready;
 }
 
+int cuda_gfx_last_gl_interop_error() {
+    return g_last_gl_interop_err.load();
+}
+
+const char* cuda_gfx_last_gl_interop_reason() {
+    return g_last_gl_interop_reason ? g_last_gl_interop_reason : "none";
+}
+
 bool cuda_gfx_probe_gl_interop(unsigned probe_tex, unsigned gl_target) {
     if (!cuda_gfx_load() || !g_ctx_ready) return false;
     CtxGuard g;
     if (!g.pushed) return false;
     CUgraphicsResource res = nullptr;
     CUresult r = g_fns.cuGraphicsGLRegisterImage(&res, probe_tex, gl_target, 0);
+    g_last_gl_interop_err.store((int)r);
     if (r == 0) {
         g_fns.cuGraphicsUnregisterResource(res);
         std::cout << "[Decoder] GL interop probe: SUPPORTED (zero-copy path available)" << "\n";
@@ -538,7 +594,15 @@ AVFrame* cuda_gfx_pinned_transfer(AVFrame* hw_frame) {
         return nullptr;
     }
 
-    // 槽位环按 (分辨率, 格式) 初始化一次；格式不匹配（同进程换流）则回退同步路径
+    // 槽位环按 (分辨率, 格式) 初始化。换台会换分辨率/位深：环还沿用上一场的
+    // 行距与容量就会按新帧尺寸写穿锁页内存（越界），必须整环重建。
+    if (g_slot_count > 0 &&
+        (hw_frame->width != g_slot_w || hw_frame->height != g_slot_h ||
+         fw->sw_format != g_sw_fmt)) {
+        MNP_LOGD_STREAM_OUT("Decoder", "pinned ring rebuild: " << g_slot_w << "x" << g_slot_h
+                        << " -> " << hw_frame->width << "x" << hw_frame->height);
+        cuda_gfx_release_pinned();
+    }
     if (g_slot_count == 0 && !init_pinned_slots(hw_frame->width, hw_frame->height, fw->sw_format)) {
         g_pinned_failed = true;
         return nullptr;
@@ -713,51 +777,106 @@ void cuda_gfx_pinned_wait(const void* opaque_slot) {
 
 bool cuda_gfx_interop_register(unsigned tex_y, unsigned tex_uv, int width, int height) {
     if (g_interop_broken.load()) return false;
-    if (tex_y == g_reg_y && tex_uv == g_reg_uv &&
+    // 注册只在“同一 CUDA 上下文 + 同一纹理 ID + 同一尺寸”时复用。
+    // 换台后上下文变了，旧资源属于已销毁的上下文，复用会让 map 返回 400。
+    if (g_reg_ctx == g_ctx && tex_y == g_reg_y && tex_uv == g_reg_uv &&
         width == g_reg_w && height == g_reg_h && g_res_y && g_res_uv) {
         return true;
     }
-    if (!cuda_gfx_load() || !g_ctx_ready) return false;
+    if (!cuda_gfx_load() || !g_ctx_ready) {
+        g_last_gl_interop_reason = "context_not_ready";
+        return false;
+    }
 
     CtxGuard g;
-    if (!g.pushed) return false;
+    if (!g.pushed) {
+        g_last_gl_interop_reason = "context_push_failed";
+        return false;
+    }
 
-    if (g_res_y) { g_fns.cuGraphicsUnregisterResource(g_res_y); g_res_y = nullptr; }
-    if (g_res_uv) { g_fns.cuGraphicsUnregisterResource(g_res_uv); g_res_uv = nullptr; }
+    // 只有“资源确实属于当前上下文”才能注销；否则只能丢弃句柄（旧上下文已释放）。
+    if (g_res_y || g_res_uv) {
+        if (g_reg_ctx == g_ctx) {
+            if (g_res_y) { g_fns.cuGraphicsUnregisterResource(g_res_y); g_res_y = nullptr; }
+            if (g_res_uv) { g_fns.cuGraphicsUnregisterResource(g_res_uv); g_res_uv = nullptr; }
+        } else {
+            g_res_y = nullptr;
+            g_res_uv = nullptr;
+        }
+    }
     g_reg_y = g_reg_uv = 0;
+    g_reg_ctx = nullptr;
 
     CUresult r1 = g_fns.cuGraphicsGLRegisterImage(&g_res_y, tex_y, GL_TEXTURE_2D_ENUM, 0);
-    if (r1 != 0) { mark_interop_broken("register Y texture", r1); return false; }
+    if (r1 != 0) {
+        g_res_y = nullptr;
+        mark_interop_broken("register_y", r1);
+        return false;
+    }
     CUresult r2 = g_fns.cuGraphicsGLRegisterImage(&g_res_uv, tex_uv, GL_TEXTURE_2D_ENUM, 0);
     if (r2 != 0) {
         g_fns.cuGraphicsUnregisterResource(g_res_y);
         g_res_y = nullptr;
-        mark_interop_broken("register UV texture", r2);
+        mark_interop_broken("register_uv", r2);
         return false;
     }
 
     g_reg_y = tex_y; g_reg_uv = tex_uv;
     g_reg_w = width; g_reg_h = height;
-    std::cout << "[Decoder] interop textures registered: y=" << tex_y << " uv=" << tex_uv
-              << " (" << width << "x" << height << ")" << "\n";
+    g_reg_ctx = g_ctx;
+    g_last_gl_interop_err.store(0);
+    g_last_gl_interop_reason = "none";
+    MNP_LOGD_STREAM_OUT("Decoder", "interop textures registered: y=" << tex_y << " uv=" << tex_uv
+                    << " (" << width << "x" << height << ")");
     return true;
 }
 
-bool cuda_gfx_interop_registered(unsigned tex_y, unsigned tex_uv) {
+bool cuda_gfx_interop_registered(unsigned tex_y, unsigned tex_uv, int width, int height) {
     return !g_interop_broken.load() && g_res_y && g_res_uv &&
-           tex_y == g_reg_y && tex_uv == g_reg_uv;
+           g_reg_ctx == g_ctx && g_ctx != nullptr &&
+           tex_y == g_reg_y && tex_uv == g_reg_uv &&
+           width == g_reg_w && height == g_reg_h;
+}
+
+void cuda_gfx_interop_invalidate() {
+    if (g_fns.ok && g_ctx_ready && g_ctx && g_reg_ctx == g_ctx) {
+        CtxGuard g;
+        if (g.pushed) {
+            if (g_res_y) { g_fns.cuGraphicsUnregisterResource(g_res_y); }
+            if (g_res_uv) { g_fns.cuGraphicsUnregisterResource(g_res_uv); }
+        }
+    }
+    // 上下文不匹配时不能调用 CUDA（旧上下文可能已销毁），只丢句柄。
+    g_res_y = nullptr;
+    g_res_uv = nullptr;
+    g_reg_y = g_reg_uv = 0;
+    g_reg_w = g_reg_h = 0;
+    g_reg_ctx = nullptr;
+    g_interop_broken = false;
+    g_interop_err_logged = false;
+    g_last_gl_interop_err.store(0);
+    g_last_gl_interop_reason = "none";
 }
 
 bool cuda_gfx_interop_copy(AVFrame* hw_frame) {
     if (g_interop_broken.load()) return false;
     if (!g_res_y || !g_res_uv || !hw_frame ||
         hw_frame->format != AV_PIX_FMT_CUDA || !hw_frame->hw_frames_ctx) {
-        mark_interop_broken("invalid frame", -1);
+        mark_interop_broken("invalid_frame", -1);
+        return false;
+    }
+    if (g_reg_ctx != g_ctx || !g_ctx) {
+        // 资源属于另一个（可能已销毁的）CUDA 上下文：映射会失败甚至挂死驱动。
+        // 只有真正“换了上下文”才降级；新的上下文会在下一帧重新注册。
+        mark_interop_broken("context_mismatch", -1);
         return false;
     }
 
     CtxGuard g;
-    if (!g.pushed) return false;
+    if (!g.pushed) {
+        mark_interop_broken("context_push_failed", -1);
+        return false;
+    }
 
     // 【P2.1】按帧池 sw_format 区分行字节宽：
     // NV12：Y 行 w 字节（1B/采样），UV 行 w/2 纹素×2B = w 字节
@@ -822,7 +941,14 @@ bool cuda_gfx_interop_copy(AVFrame* hw_frame) {
                   << " size=" << hw_frame->width << "x" << hw_frame->height
                   << " ypitch=" << hw_frame->linesize[0]
                   << " uvpitch=" << hw_frame->linesize[1] << "\n";
-        mark_interop_broken("copy", -1);
+        // 报真实失败环节与返回码：数组/拷贝/同步三类失败不能合并成一句 "copy"。
+        if (r_ay != 0 || r_au != 0) {
+            mark_interop_broken("array", r_ay != 0 ? r_ay : r_au);
+        } else if (r_my != 0 || r_mu != 0) {
+            mark_interop_broken("copy", r_my != 0 ? r_my : r_mu);
+        } else {
+            mark_interop_broken("sync", r_sync);
+        }
         return false;
     }
     return true;
@@ -843,6 +969,8 @@ void cuda_gfx_shutdown_gl() {
     if (g_res_y) { g_fns.cuGraphicsUnregisterResource(g_res_y); g_res_y = nullptr; }
     if (g_res_uv) { g_fns.cuGraphicsUnregisterResource(g_res_uv); g_res_uv = nullptr; }
     g_reg_y = g_reg_uv = 0;
+    g_reg_w = g_reg_h = 0;
+    g_reg_ctx = nullptr;
     MNP_LOGD_OUT("Decoder", "interop resources released");
 }
 
@@ -870,6 +998,37 @@ void cuda_gfx_release_pinned() {
         g_slot_count = 0;
     }
     MNP_LOGD_OUT("Decoder", "pinned ring released");
+}
+
+void cuda_gfx_release_session() {
+    // 旧 CUDA 设备上下文即将销毁：凡属于它的资源都必须在这里归还。
+    // 顺序：先 GL interop 资源，再锁页环，最后自有 stream。
+    cuda_gfx_shutdown_gl();
+    cuda_gfx_release_pinned();
+
+    if (g_own_stream && g_stream && g_fns.ok && g_ctx_ready) {
+        CtxGuard g;
+        if (g.pushed) g_fns.cuStreamDestroy(g_stream);
+    }
+
+    // 上下文句柄归 FFmpeg 所有（随后由上层 unref 销毁），这里只清本模块镜像。
+    g_stream = nullptr;
+    g_own_stream = false;
+    g_ctx = nullptr;
+    g_ctx_ready = false;
+    g_device_name.clear();
+    g_res_y = nullptr;
+    g_res_uv = nullptr;
+    g_reg_y = g_reg_uv = 0;
+    g_reg_w = g_reg_h = 0;
+    g_reg_ctx = nullptr;
+    g_interop_broken = false;
+    g_interop_err_logged = false;
+    g_last_gl_interop_err.store(0);
+    g_last_gl_interop_reason = "none";
+    g_pinned_shutdown = false;
+    g_pinned_failed = false;
+    g_slot_w = g_slot_h = 0;
 }
 
 }} // namespace jishi::gfx

@@ -118,16 +118,26 @@ inline std::string mnp_exe_dir() {
 // exe 在 <root>/build-win/Release/，向上 3 级即到项目根。
 static std::string findFontconfigConf() {
     std::string dir = mnp_exe_dir();
-    if (dir.empty()) return "";
-    const char* rel = "/third_party/fontconfig/etc/fonts/fonts.win.conf";
-    for (int i = 0; i < 4 && !dir.empty(); ++i) {
-        std::string cand = dir + rel;
-        FILE* f = fopen(cand.c_str(), "rb");
-        if (f) { fclose(f); return cand; }
-        size_t slash = dir.find_last_of("/\\");
-        if (slash == std::string::npos) break;
-        dir = dir.substr(0, slash);
+    if (!dir.empty()) {
+        const char* rel = "/third_party/fontconfig/etc/fonts/fonts.win.conf";
+        for (int i = 0; i < 4 && !dir.empty(); ++i) {
+            std::string cand = dir + rel;
+            FILE* f = fopen(cand.c_str(), "rb");
+            if (f) { fclose(f); return cand; }
+            size_t slash = dir.find_last_of("/\\");
+            if (slash == std::string::npos) break;
+            dir = dir.substr(0, slash);
+        }
     }
+#ifndef _WIN32
+    // Linux 发布包把库私有化后，编译期前缀 /opt/mnp/etc/fonts 在目标机并不
+    // 存在（随包只带 fonts.conf 文本），此时退回发行版配置：否则 fontconfig
+    // 报 "Cannot load default config file"，引导窗提示与字幕字体全部失效。
+    if (FILE* f = fopen("/etc/fonts/fonts.conf", "rb")) {
+        fclose(f);
+        return "/etc/fonts/fonts.conf";
+    }
+#endif
     return "";
 }
 
@@ -489,6 +499,44 @@ DropPickerResult runDropPicker(MnpMediaList* list, const char* hint) {
     return r;
 }
 
+// 【切台参考帧噪声限流】HLS 直播沿常落在半 GOP：FFmpeg 会按帧线程逐个报
+// "Could not find ref with POC" / "Error constructing the frame RPS" /
+// "Skipping invalid undecodable NALU"，一条 GOP 上百行，把真正的错误淹没。
+// 这些是同一原因的重复取证（不是不同故障），汇总为 5s 一行的计数；其它
+// FFmpeg 日志原样转发。真正的解码失败仍走 Decoder/ERROR 路径。
+static std::atomic<int> g_rps_gap_suppressed{0};
+static std::atomic<long long> g_rps_gap_last_ms{0};
+
+static void mnpAvLogCallback(void* avcl, int level, const char* fmt, va_list vl) {
+    if (fmt) {
+        const bool ref_gap =
+            std::strstr(fmt, "Could not find ref with POC") != nullptr ||
+            std::strstr(fmt, "Error constructing the frame RPS") != nullptr ||
+            std::strstr(fmt, "Skipping invalid undecodable NALU") != nullptr;
+        if (ref_gap) {
+            const int n = g_rps_gap_suppressed.fetch_add(1) + 1;
+            const long long now =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            const long long last = g_rps_gap_last_ms.load(std::memory_order_relaxed);
+            if (last == 0 || now - last >= 30000) {
+                g_rps_gap_last_ms.store(now, std::memory_order_relaxed);
+                MNP_LOGW_ERR("Decoder",
+                             "decode.rps_gap state=%s total=%d "
+                             "reason=missing_reference_at_gop_entry",
+                             n == 1 ? "begin" : "ongoing", n);
+            }
+            return;
+        }
+    }
+    av_log_default_callback(avcl, level, fmt, vl);
+}
+
+static void mnpResetRpsGapCounter() {
+    g_rps_gap_suppressed.store(0, std::memory_order_relaxed);
+    g_rps_gap_last_ms.store(0, std::memory_order_relaxed);
+}
+
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
     // 【修改335】把视频拖到 exe 上启动时不会经过 .bat，控制台保持默认 936(GBK)，
@@ -642,6 +690,7 @@ int main(int argc, char* argv[]) {
             else if (strcmp(fl, "error") == 0) avl = AV_LOG_ERROR;
         }
         av_log_set_level(avl);
+        av_log_set_callback(mnpAvLogCallback);
     }
     // 媒体参数检查移至播放列表构建后（playlist.empty() 判定）
 
@@ -924,6 +973,10 @@ int main(int argc, char* argv[]) {
 
     // 本次会话是不是"一帧都没呈现"收尾（自然 EOF）：失败后是否回引导窗靠它判定。
     bool zero_present = false;
+    // 【同窗口失败回滚】最近一次成功 load 的列表下标：用户选到打不开的条目
+    // （典型是拖进来的不支持格式/坏文件，且恰好是末项）时回到上一台继续播，
+    // 而不是 break 退出整个播放器。
+    int last_ok_index = -1;
     // 打不开 / 一帧都没呈现：**两条入口**都回到引导窗提示并继续等，不退出。
     // 返回 true = 用户又拖进了可入列的文件；false = 用户关窗，结束播放循环。
     auto backToPicker = [&](const std::string& failed_path) -> bool {
@@ -952,6 +1005,7 @@ int main(int argc, char* argv[]) {
         const std::string item_path = mediaUrlAt(media_list, current_index);
         if (item_path.empty()) break;
         zero_present = false;
+        mnpResetRpsGapCounter();   // 参考帧缺口计数按频道计，不跨台累加
         MNP_LOGI_OUT("Playlist", "(%d/%d) playing: %s", current_index + 1,
                      mnp_media_count(media_list), item_path.c_str());
 
@@ -966,7 +1020,35 @@ int main(int argc, char* argv[]) {
             jishi::pipeline::AsyncPipeline* raw = pipeline_holder.get();
             // 【媒体边界】next/prev 由媒体层（本函数的 playlist）处理：控制器
             // 只把意图转给 handler；handler 停当前会话，列表循环再选下一条 URL。
-            raw->setMediaNavHandler([raw, &nav_req](int delta) {
+            raw->setMediaNavHandler([raw, &nav_req, media_list](int delta) {
+                // 【切台去重·列表边界】已是末项按 next / 首项按 prev 时，旧行为
+                // 仍会 stop 当前会话、main 再以"already last/current"重开同一
+                // URL ⇒ 与重复点击一样出现两条 playing + 二次解码。这里在
+                // 停止之前就把无效方向吃掉（repeat=LIST 时仍按循环语义放行）。
+                const int cur = mnp_media_current(media_list);
+                const int n = mnp_media_count(media_list);
+                const int rep = mnp_media_get_repeat(media_list);
+                const bool at_edge = (delta > 0 && cur >= n - 1) ||
+                                     (delta < 0 && cur <= 0);
+                if (at_edge && rep != MNP_MEDIA_REPEAT_LIST) {
+                    struct timespec ts;
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    const long long now_ms =
+                        (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+                    static long long last_log_ms = 0;
+                    static int suppressed = 0;
+                    if (now_ms - last_log_ms >= 30000) {
+                        MNP_LOGI_OUT("Media",
+                                     "nav.ignored reason=playlist_edge delta=%d "
+                                     "index=%d size=%d suppressed=%d",
+                                     delta, cur, n, suppressed);
+                        last_log_ms = now_ms;
+                        suppressed = 0;
+                    } else {
+                        ++suppressed;
+                    }
+                    return;
+                }
                 nav_req.store(delta);
                 raw->requestStopPlayback();
             });
@@ -975,7 +1057,7 @@ int main(int argc, char* argv[]) {
             raw->setPluginManager(&plugins);  // 【P4.4】注入插件总线（load 前生效）
             // 【T6-①】拖放与 loadfile 文本命令汇入播放列表：插在"当前之后"，
             // 因此正在播的这首播完就接到；不重启管线、不打断当前播放。
-            raw->setOnDroppedFile([media_list](const std::string& path) {
+            raw->setOnDroppedFile([raw, media_list, &nav_req](const std::string& path) {
                 if (path.empty()) return false;
                 const int cur = mnp_media_current(media_list);
                 const int at = cur < 0 ? mnp_media_count(media_list) : cur + 1;
@@ -995,6 +1077,18 @@ int main(int argc, char* argv[]) {
                 const int rc = cur < 0 ? mnp_media_add(media_list, path.c_str())
                                        : mnp_media_insert(media_list, at, path.c_str());
                 if (rc < 0) return false;
+                // 【拖放语义】默认"入列不打断"（蓝图 §17.18：插在当前之后，
+                // 当前曲目播完再接）。但当前是**直播**时没有"播完"这一刻：
+                // 直播中拖入一个本地文件，用户意图就是立刻看它。此时直接
+                // 选中插入项并停当前会话，main 用 req=2 在同一窗口重开；
+                // VOD 仍保持"入列不打断"。
+                if (cur >= 0 && raw->isLiveStream() &&
+                    mnp_media_set_current(media_list, at) == 0) {
+                    nav_req.store(2);
+                    MNP_LOGI_OUT("Playlist",
+                                 "drop.play_now index=%d reason=live_current", at);
+                    raw->requestStopPlayback();
+                }
                 printf("[Playlist] size=%d after insert\n",
                        mnp_media_count(media_list));
                 fflush(stdout);
@@ -1021,6 +1115,31 @@ int main(int argc, char* argv[]) {
                     return true;
                 });
             raw->setPlaylistSelect([raw, media_list, &nav_req](int index) {
+                // 【切台去重】列表/键盘重复投递（X11 按住 Enter 自动重复、双击
+                // 同一行）会把"当前正在播的这一项"再选一次。旧实现照样
+                // requestStopPlayback → main 以 req=2 重开同一条 URL：日志里
+                // 同一索引连续两条 playing，解码器被顺序重建两次（第二份
+                // 上下文还会从半 GOP 起解，刷 RPS 错误）。
+                // 选中的就是当前项 ⇒ 这是重复命令，不是换台，直接丢弃。
+                // 正常换台（index != current）语义不变。
+                if (index == mnp_media_current(media_list)) {
+                    struct timespec ts;
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    const long long now_ms =
+                        (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+                    static long long last_log_ms = 0;
+                    static int suppressed = 0;
+                    if (now_ms - last_log_ms >= 30000) {
+                        MNP_LOGI_OUT("Media",
+                                     "select.ignored reason=same_index index=%d "
+                                     "suppressed=%d", index, suppressed);
+                        last_log_ms = now_ms;
+                        suppressed = 0;
+                    } else {
+                        ++suppressed;
+                    }
+                    return;
+                }
                 if (mnp_media_set_current(media_list, index) < 0) return;
                 nav_req.store(2);   // 2=已指定当前项，main 不再自动推进
                 raw->requestStopPlayback();
@@ -1052,6 +1171,9 @@ int main(int argc, char* argv[]) {
             // 固定了后端就尊重它（那种情况下静默换后端才是错），把失败如实报出来。
             if (pipeline.rendererInitFailed() && !ffwd_used && !user_pinned_backend) {
                 ffwd_used = true;
+                MNP_LOGI_OUT("Pipeline",
+                             "session.retry reason=renderer_init_failed attempt=1 "
+                             "max=1 backend=gl");
                 fprintf(stderr, "[Pipeline] %s 渲染器初始化失败 => 本条媒体改用 gl 重开\n",
                         getenv("RENDER_BACKEND") ? getenv("RENDER_BACKEND") : "-");
                 fflush(stderr);
@@ -1062,9 +1184,35 @@ int main(int argc, char* argv[]) {
                 continue;   // 不推进播放列表：重播同一条
             }
             MNP_LOGE_ERR("ERROR", "Failed to load video file: %s", item_path.c_str());
-            pipeline_holder.reset();
-            build_new_pipeline = true;
+            // 【同窗口切台】渲染器已就绪 = 窗口/GL 上下文属于当前管线实例。
+            // 单条流打不开（死链/404/超时）时不能 reset 管线：那会销毁窗口，
+            // 下一条只能在**新窗口**里打开（现场"有时同窗口、有时关掉再开一个"）。
+            // 保留实例直接 load 下一条，窗口/控制条/列表面板全部原地保留。
+            if (!pipeline.rendererReady()) {
+                pipeline_holder.reset();
+                build_new_pipeline = true;
+            } else {
+                MNP_LOGI_OUT("Pipeline", "session.load_failed action=keep_window "
+                             "path=%s", item_path.c_str());
+            }
             if (mnp_media_next(media_list) < 0) {
+                // 没有下一条：先回滚到最近一次成功播放的条目，保持同一窗口；
+                // 典型现场是"直播中拖入一个打不开的本地文件，选中后它是末项"，
+                // 旧逻辑直接 break 会让播放器退出。
+                if (pipeline.rendererReady() && last_ok_index >= 0 &&
+                    last_ok_index != current_index &&
+                    mnp_media_set_current(media_list, last_ok_index) == 0) {
+                    MNP_LOGI_OUT("Pipeline",
+                                 "session.load_failed action=rollback index=%d",
+                                 last_ok_index);
+                    continue;
+                }
+                // 没有可回滚的条目：渲染器还在就停在原窗口（给出错误提示），
+                // 不再拉起引导窗（引导窗是另一个窗口，会被读成"又开了一个"）。
+                if (pipeline.rendererReady()) {
+                    pipeline.showOsd("文件不可播放，请从播放列表另选", 3000, 1);
+                    break;
+                }
                 // 两条入口一致：打不开就回到引导窗提示并继续等（argv 入口同样给窗口），
                 // 不再"弹一次窗就退出"。
                 if (backToPicker(item_path)) continue;
@@ -1072,6 +1220,8 @@ int main(int argc, char* argv[]) {
             }
             continue;  // 单文件加载失败 → 跳到下一曲
         }
+        // 本条已成功加载：记录可回滚点（同窗口失败回滚用）。
+        last_ok_index = current_index;
 
         // 字幕（【P3.2】多外挂）：--subtitle 可重复指定；否则按视频文件名
         // 自动探测全部候选（同基名 .srt/.ass/.ssa/.sub）。
@@ -1268,6 +1418,20 @@ int main(int argc, char* argv[]) {
         // 回退路径上行为不同）。回退只属于默认路径。
         if (pipeline.firstFrameStalled() && !ffwd_used && !user_pinned_backend) {
             ffwd_used = true;
+            // 【同窗口重试】Linux 默认后端就是 gl：再"回退到 gl"没有第二个
+            // 后端可换，却会 reset 管线 ⇒ 关掉当前窗口再开一个新的（现场
+            // "有时同窗口、有时另开一个"）。已在 gl 时就在**同一实例**重载
+            // 同一条，窗口/上下文原地保留；只有当前不是 gl 才需要重建实例。
+            if (jishi::render::renderBackendIsGl()) {
+                MNP_LOGI_OUT("Pipeline",
+                             "session.retry reason=first_frame_stall attempt=1 "
+                             "max=1 backend=gl mode=inplace");
+                ffwd_notice = "首帧超时：已在当前窗口重试";
+                continue;   // 不推进播放列表、不 reset 管线
+            }
+            MNP_LOGI_OUT("Pipeline",
+                         "session.retry reason=first_frame_stall attempt=1 max=1 "
+                         "backend=gl mode=rebuild");
             fprintf(stderr, "[Pipeline] 首帧超时：本条媒体改用 gl 重开（原后端=%s）\n",
                     backend ? backend : "-");
             fflush(stderr);
@@ -1280,6 +1444,9 @@ int main(int argc, char* argv[]) {
             continue;   // 不推进播放列表：重播同一条
         }
         if (pipeline.firstFrameStalled()) {
+            MNP_LOGE_ERR("Pipeline",
+                         "session.retry state=giveup reason=first_frame_stall "
+                         "attempts=%d", ffwd_used ? 1 : 0);
             // 【#81】这条从"写了但不可达"变成真会走到：回退后的会话现在也会声明停摆。
             // 【#82】它现在有第二个入口：用户钉了后端 ⇒ 不回退，直接走到这里收口。
             // 两种来路的措辞必须分开——对钉过卡的人说"已回退过一次"是假的（从没回退过）。

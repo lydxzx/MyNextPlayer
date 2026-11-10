@@ -81,8 +81,17 @@ public:
      */
     bool dropBefore(double target_pts, double* first_kept_pts);
 
-    /** 当前可读字节数 */
+    /** 当前可读字节数（物理水位 write-read；clear 后由消费线程惰性更新） */
     size_t size() const;
+
+    /**
+     * 逻辑可读字节：与 size() 相同口径但扣掉 clear()/dropBefore() 已丢弃的
+     * 前缀（horizon = max(read_pos, clear_mark)）。预取/欠载判据必须用它，
+     * 否则"清队后、设备尚未 pop"的窗口会把旧 PCM 误当成可读数据。
+     */
+    size_t logicalSize() const {
+        return static_cast<size_t>(usedBytes());
+    }
 
     /** clear() 调用次数（世代计数，诊断/测试用于检测流断裂） */
     uint64_t clearGeneration() const {

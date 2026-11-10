@@ -5,6 +5,10 @@
 #include <cctype>
 #include <string>
 
+#ifndef _WIN32
+#include <unistd.h>   // access()：硬件后端驱动预判
+#endif
+
 // d3d11.h **必须在 extern "C" 之前**包含：hwcontext_d3d11va.h 自己会拉 d3d11.h，
 // 而 d3d11.h 里有 C++ 运算符重载（operator==），落在 extern "C" 块里直接 C2733。
 // 先包含一次让它的 include guard 生效。（同 d3d11_renderer.cpp 的做法）
@@ -29,10 +33,13 @@ namespace jishi { namespace core {
 // Platform-specific HW backend priority lists
 // ─────────────────────────────────────────────────────
 
-// Linux priority: VAAPI → CUDA → VULKAN → VDPAU
+// Linux priority: CUDA → VAAPI → VULKAN → VDPAU
+// CUDA（NVDEC）排最前：NVIDIA 卡上优先用独立解码器。没有 NVIDIA 驱动的机器由
+// hwBackendDriverPresent() 用一次 access() 直接剔除，codec 本身不被 NVDEC 支持
+// 时 findHwConfig() 也会剔除，两种情况下一个后端尝试都不会白付，照常落 VAAPI。
 static const HwBackend kLinuxHwPriority[] = {
-    HwBackend::VAAPI,
     HwBackend::CUDA,
+    HwBackend::VAAPI,
     HwBackend::VULKAN,
     HwBackend::VDPAU,
 };
@@ -70,6 +77,20 @@ const HwBackend* getPlatformHwPriority(int* count) {
 }
 
 // ─────────────────────────────────────────────────────
+
+bool hwBackendDriverPresent(HwBackend backend) {
+#if defined(_WIN32) || defined(__APPLE__)
+    (void)backend;
+    return true;   // 这两个平台没有"内核模块未加载"这条零成本判据
+#else
+    if (backend != HwBackend::CUDA) return true;
+    // CUDA 依赖 NVIDIA 内核模块：模块没加载时 /dev/nvidiactl 不存在，
+    // av_hwdevice_ctx_create(CUDA) 只会在 dlopen("libcuda.so.1") / cuInit 上
+    // 白花一次初始化。CUDA 现在排在优先级最前，每台 Intel/AMD 机器都会先走到
+    // 它，所以用一次 access() 预判；探测本身不建上下文、不加载驱动。
+    return access("/dev/nvidiactl", F_OK) == 0;
+#endif
+}
 
 AVHWDeviceType hwBackendToAVType(HwBackend backend) {
     switch (backend) {

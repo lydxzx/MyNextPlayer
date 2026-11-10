@@ -43,6 +43,7 @@ int g_count = 0;
 char g_build_head[24] = "unknown";
 
 std::atomic<bool> g_started{false};
+std::atomic<bool> g_active{false};     // 当前是否有播放会话在跑（load 间隙=false）
 std::atomic<bool> g_paused{false};
 std::atomic<bool> g_gate_armed{false};
 std::atomic<int64_t> g_last_present_ms{0};
@@ -50,6 +51,7 @@ std::atomic<int64_t> g_last_audio_ms{0};
 std::atomic<int> g_valid{0};
 std::atomic<int> g_running{0};
 std::atomic<int> g_devlost{0};
+std::atomic<int> g_underrun{0};
 std::atomic<double> g_aclock{0.0};
 std::atomic<double> g_anchor{0.0};
 std::atomic<double> g_pcm_bytes{0.0};
@@ -97,6 +99,11 @@ const char* verdict_of(const char* reason) {
         if (g_devlost.load()) {
             return "video_no_data+audio_output_dead（视频没数据；音频设备失效）";
         }
+        // 【切台音频取证】PCM 回调持续 0 字节：这是音频"供数断"，不是
+        // "音频在走"。旧判词把它归到 video_no_data，掩盖了真正起点。
+        if (g_underrun.load() && g_pcm_bytes.load() <= 0.0) {
+            return "video_no_data+audio_underrun_zero（视频没数据；音频回调 0 字节=PCM 供数断）";
+        }
         if (g_pcm_bytes.load() <= 0.0 && !g_valid.load()) {
             return "both_no_data（音视频都没数据）";
         }
@@ -122,6 +129,9 @@ void watchdog_loop() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         if (g_paused.load()) continue;
+        // 切台 load 间隙没有会话：不是停摆，也不该拿上一场的 last_present
+        // 继续计数（网络打开 2~5s 会被误报 video_stall 并落盘）。
+        if (!g_active.load()) continue;
         const int64_t t = now_ms();
         const int64_t lp = g_last_present_ms.load();
         const int64_t la = g_last_audio_ms.load();
@@ -158,6 +168,16 @@ void set_paused(bool paused) {
     g_paused.store(paused);
 }
 
+void set_session_active(bool active) {
+    if (active) {
+        // 新会话起点：上一场的 present/audio 时间戳不得作为本次停摆基准。
+        const int64_t now = now_ms();
+        g_last_present_ms.store(now);
+        g_last_audio_ms.store(now);
+    }
+    g_active.store(active);
+}
+
 void set_gate_armed(bool armed) {
     g_gate_armed.store(armed);
 }
@@ -168,16 +188,43 @@ void note_present(double pts, double clock, int renders, int backlog, int qdepth
 }
 
 void note_audio(bool valid, bool running, bool dev_lost,
-                double clock, double anchor, double pcm_bytes) {
+                double clock, double anchor, double pcm_bytes,
+                bool underrun) {
     g_last_audio_ms.store(now_ms());
     g_valid.store(valid ? 1 : 0);
     g_running.store(running ? 1 : 0);
     g_devlost.store(dev_lost ? 1 : 0);
+    g_underrun.store(underrun ? 1 : 0);
     g_aclock.store(clock);
     g_anchor.store(anchor);
     g_pcm_bytes.store(pcm_bytes);
     record(kAudioSample, (valid ? 1 : 0) | (running ? 2 : 0) | (dev_lost ? 4 : 0),
            0, clock, anchor, pcm_bytes);
+}
+
+void note_audio_fill(bool valid, bool running, bool dev_lost,
+                     double clock, double anchor, double pcm_bytes,
+                     bool underrun, bool pcm_progress) {
+    // 只有真实 PCM 才推进"音频还在走"的心跳；补零静音不是内容进展。
+    if (pcm_progress) g_last_audio_ms.store(now_ms());
+    g_valid.store(valid ? 1 : 0);
+    g_running.store(running ? 1 : 0);
+    g_devlost.store(dev_lost ? 1 : 0);
+    g_underrun.store(underrun ? 1 : 0);
+    g_aclock.store(clock);
+    g_anchor.store(anchor);
+    g_pcm_bytes.store(pcm_bytes);
+    // 回调 47 次/秒，环形缓冲只为停摆取证：250ms 记一条足够。
+    static std::atomic<int64_t> last_rec_ms{0};
+    const int64_t t = now_ms();
+    const int64_t prev = last_rec_ms.load(std::memory_order_relaxed);
+    if (t - prev >= 250) {
+        last_rec_ms.store(t, std::memory_order_relaxed);
+        record(kAudioSample,
+               (valid ? 1 : 0) | (running ? 2 : 0) | (dev_lost ? 4 : 0) |
+                   (underrun ? 8 : 0),
+               0, clock, anchor, pcm_bytes);
+    }
 }
 
 void dump_now(const char* reason) {
@@ -224,9 +271,10 @@ void dump_now(const char* reason) {
     fprintf(f, "reason=%s\n", reason);
     fprintf(f, "verdict=%s\n", verdict_of(reason));
     fprintf(f, "state paused=%d gate_armed=%d valid=%d running=%d dev_lost=%d "
-               "aclock=%.3f anchor=%.3f pcm_bytes=%.0f\n",
+               "underrun=%d aclock=%.3f anchor=%.3f pcm_bytes=%.0f\n",
             g_paused.load(), g_gate_armed.load(), g_valid.load(), g_running.load(),
-            g_devlost.load(), g_aclock.load(), g_anchor.load(), g_pcm_bytes.load());
+            g_devlost.load(), g_underrun.load(), g_aclock.load(), g_anchor.load(),
+            g_pcm_bytes.load());
     fprintf(f, "\n# t_ms  event  i1 i2 d1 d2 d3 (最近 60s)\n");
     const int64_t t0 = (count > 0) ? copy[0].t_ms : t;
     for (int i = 0; i < count; ++i) {

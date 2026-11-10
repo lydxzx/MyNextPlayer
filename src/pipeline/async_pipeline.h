@@ -222,6 +222,12 @@ public:
     // 【#66】渲染器建不起来（后端在这台机器上不可用）。与停摆不同：这条不需要等 8s，
     // load() 当场就知道，所以由 main 在 load 失败处决定是否换后端重开。
     bool rendererInitFailed() const { return renderer_.initFailedForBackend(); }
+    // 【同窗口切台】渲染器是否已就绪（窗口/GL 上下文属于本管线实例）。
+    // load() 失败时宿主据此决定"保留窗口继续下一条"还是"重建管线"。
+    bool rendererReady() const { return renderer_ready_; }
+    // 【直播边界】当前源是否按直播处理（RTSP/RTMP、无 ENDLIST 的 HLS、
+    // 未知/超长 duration）。直播禁止倍速；宿主可用它置灰倍速入口。
+    bool isLiveStream() const { return is_live_stream_; }
     bool userQuitRequested() const {
         return user_quit_.load(std::memory_order_relaxed);
     }
@@ -422,7 +428,7 @@ private:
     // 【修改353】直播起播按视频首帧基线对齐音频内容：音频内容更早 ⇒ 裁掉基线
     // 之前的 PCM；更晚 ⇒ 视频基线后移同样时长（丢 δ 的视频）。修正上限 1s，
     // 两路纪元差过大（如 ts2hls 转封装）时不做，保留原有相对对齐。
-    bool alignLiveAudioStart(double& anchor_pts);
+    bool alignLiveAudioStart(double& anchor_pts, bool* no_kept_pcm = nullptr);
     // 【修改353】视频基线刚建立时（门控已放行音频、队列里仍压着门控期音频）
     // 按基线裁掉更早的 PCM 并重锚音频时钟 —— 这是换台后"声音落后画面"的主修正点。
     void alignLiveAudioToBaseline(double baseline_sec);
@@ -433,6 +439,10 @@ private:
     // 拿请求目标当参考会把落点附近合法音频判成"陈旧 4s"→反复清队/重试上限→
     // 带着陈旧锚点 start anyway（音画永久偏移 + 帧调度等音频钟 → 画面不动）。
     double audioGateLandingRef() const;
+    // 【切台】当前视频内容时间（绝对 PTS 秒，与音频 anchor 同口径）。
+    // checkAudioAnchor 必须拿它比较；getCurrentTime() 是相对秒，换台把
+    // clock_offset_ 复位后会差出整段绝对 PTS（实测 WARN delta=36109s）。
+    double videoContentClock() const;
     // 【G2·2026-11-07】门控放行时把视频相对基线对齐到音频锚点：音频首帧比
     // 落点基线晚 δ(0.75~3s) 时，把 first_video_pts_ 后移 δ，使
     // video_time=(frame−baseline) 与 mediaClock=(已播秒) 同原点；否则相对钟
@@ -533,6 +543,8 @@ private:
     // 【#63】首帧停滞自证：本会话是否已经成功走过一次"取帧→渲染"。
     // 用它而不是"窗口是否已显示"，因为 S2 那条兜底会把窗口提前亮出来——那时首帧还没到。
     bool first_frame_rendered_ = false;
+    // 本次 load 的 interop 降级原因只报一次（同一源里可能还有多帧排队 CUDA 帧）
+    bool interop_downgrade_logged_ = false;
     // 【修改406·④-1】会话结局三布尔：渲染线程写、宿主在 start() 返回（thread join）
     // 后读。按"跨线程只读 ⇒ 原子只读快照"统一成 atomic<bool>，公开 getter 的
     // 返回类型与语义不变；first_frame_rendered_ 的两个写点不动（本轮硬约束）。
@@ -902,6 +914,15 @@ private:
     jishi::pipeline::FrameScheduler::StatsWindow stats_win_;
     double stats_fps_ = 0.0;
     std::atomic<int64_t> demux_buffered_pts_{AV_NOPTS_VALUE};  // demux 已解出的最后视频帧 PTS（进度条缓冲终点）
+    // 【切台/起播关键帧门】新会话从 HLS 直播沿进入时，首个视频包常落在
+    // 半 GOP 上：HEVC 参考帧缺失会刷 "Could not find ref with POC" /
+    // "Error constructing the frame RPS"（两条帧线程上下文交替报，看起来
+    // 像两个解码器，其实是 FFmpeg 每帧线程各有一个 AVCodecContext）。
+    // 新会话先跳到第一个关键帧再喂解码器；最多等 600 包，超过则放行并留一行
+    // warn（不能为了等 IDR 把整场卡死）。只有 demux 线程读写。
+    bool video_wait_key_ = false;
+    int video_skip_pkts_ = 0;
+    int64_t video_wait_key_start_ms_ = 0;
     bool advanced_optimization_enabled_ = false;
     bool is_4k_resolution_ = false;
     // 【嵌入式前端·窗口自适应】load 时确定的视频源尺寸（headless 无渲染器，

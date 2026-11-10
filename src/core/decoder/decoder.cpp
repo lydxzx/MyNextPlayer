@@ -8,6 +8,10 @@
 #include "pipeline/startup_probe_c.h"  // 【T5-① 定靶】decoder_init 内部分段计时
 #include "../predict/DecodePredictor.h"
 
+extern "C" {
+#include <libavutil/pixdesc.h>   // av_get_pix_fmt_name：降级日志要写格式名而不是数字
+}
+
 #include <cstring>
 #include <cstdio>
 #include <thread>
@@ -359,8 +363,11 @@ Decoder::~Decoder() {
         out_frames_.pop_front();
         if (f) av_frame_free(&f);
     }
-    // 【方案1】释放锁页内存环（此时所有帧引用均已释放）
-    jishi::gfx::cuda_gfx_release_pinned();
+    // 本解码器马上要 unref 掉自己持有的 CUDA 设备上下文（引用归零即销毁）。
+    // 属于该上下文的 GL interop 资源、锁页环、自有 stream 必须在这之前归还：
+    // 上下文一销毁，模块里留下的就是悬空句柄，下一次 init 再拿它去销毁/同步
+    // 会直接把驱动层打崩（实测 cuStreamDestroy_v2 -> free(): invalid pointer）。
+    jishi::gfx::cuda_gfx_release_session();
     if (hw_frames_ctx_) {
         av_buffer_unref(&hw_frames_ctx_);
     }
@@ -399,6 +406,10 @@ bool Decoder::init(int streamIndex, AVFormatContext* fmtCtx) {
     }
     if (codec_ctx_) avcodec_free_context(&codec_ctx_);
     if (hw_frames_ctx_) av_buffer_unref(&hw_frames_ctx_);
+    // 换台/重开：旧 CUDA 设备上下文马上要被 unref 销毁。凡是绑定在它上面的
+    // GL interop 资源与锁页环都必须在这里（上下文仍有效时）归还，否则新流会
+    // 拿旧上下文的事件同步（挂死）或按旧分辨率写穿锁页缓冲（崩溃）。
+    jishi::gfx::cuda_gfx_release_session();
     if (hw_device_ctx_) av_buffer_unref(&hw_device_ctx_);   // 复用引用在 hw_device_reuse_ 上
     active_hw_backend_ = HwBackend::NONE;
     consecutive_hw_errors_ = 0;
@@ -500,6 +511,14 @@ bool Decoder::tryInitHwDecoder(AVCodecParameters* codecpar, AVFormatContext* fmt
             if (t != AV_HWDEVICE_TYPE_NONE) {
                 if (no_cuda && t == AV_HWDEVICE_TYPE_CUDA) {
                     std::cout << "[Decoder] MNP_NO_CUDA set, skipping CUDA backend" << "\n";
+                    continue;
+                }
+                // CUDA 排在 Linux 优先级最前：没有 NVIDIA 内核模块的机器在这里
+                // 直接剔除，不付 av_hwdevice_ctx_create 的驱动初始化开销。
+                if (!hwBackendDriverPresent(priority[i])) {
+                    MNP_LOGD_STREAM_OUT("Decoder", "backend.skip backend="
+                                    << hwBackendName(priority[i])
+                                    << " reason=driver_absent");
                     continue;
                 }
                 target_types[num_types++] = t;
@@ -757,6 +776,8 @@ bool Decoder::fallbackToSw() {
 
     // 清理当前 HW 上下文
     avcodec_free_context(&codec_ctx_);
+    // 设备上下文 unref 后即销毁：先用仍然是活的上下文归还 interop/锁页资源
+    jishi::gfx::cuda_gfx_release_session();
     if (hw_device_ctx_) {
         av_buffer_unref(&hw_device_ctx_);
     }
@@ -1167,7 +1188,9 @@ AVFrame* Decoder::postProcessHwFrame(AVFrame* hw_frame) {
     // 0→2 升级；sw_format 不支持则永久关闭（不反复重试）。
     const bool sink_frame =
         hw_frame->format == AV_PIX_FMT_D3D11 ||
-        (hw_frame->format == AV_PIX_FMT_CUDA && passthrough_target_ == 2);
+        (hw_frame->format == AV_PIX_FMT_CUDA && passthrough_target_ == 2) ||
+        // Linux VAAPI：帧原样交给 GL 渲染端，由 EGLImage 直接采样 DRM_PRIME 平面
+        (hw_frame->format == AV_PIX_FMT_VAAPI && passthrough_target_ == 2);
     if (transfer_mode_ == 0 && interop_available_ && sink_frame &&
         !interop_neg_failed_) {
         const bool swfmt_ok = (sw_format == AV_PIX_FMT_NV12 ||
@@ -1176,13 +1199,43 @@ AVFrame* Decoder::postProcessHwFrame(AVFrame* hw_frame) {
         if (swfmt_ok) {
             transfer_mode_ = passthrough_target_;   // 【R-P2b】2=GL interop / 3=同 API 直采
             transfer_mode_logged_ = false;  // 让模式日志按新模式重打
-            MNP_LOGD_STREAM_OUT("Decoder", "D3D11 negotiation deferred to first frame"
-                            << " -> mode " << transfer_mode_ << " zero-copy ("
-                            << (sw_format == AV_PIX_FMT_NV12 ? "NV12" : "P010") << ")");
+            const char* swfmt_name = av_get_pix_fmt_name(sw_format);
+            if (hw_frame->format == AV_PIX_FMT_VAAPI) {
+                MNP_LOGD_STREAM_OUT("Decoder", "VAAPI negotiation deferred to first frame"
+                                << " -> mode " << transfer_mode_ << " zero-copy ("
+                                << (sw_format == AV_PIX_FMT_NV12 ? "NV12" : "P010") << ")");
+            } else if (hw_frame->format == AV_PIX_FMT_CUDA) {
+                MNP_LOGD_STREAM_OUT("Decoder", "CUDA negotiation confirmed on first frame"
+                                << " -> mode " << transfer_mode_ << " zero-copy ("
+                                << (swfmt_name ? swfmt_name : "unknown") << ")");
+            } else {
+                MNP_LOGD_STREAM_OUT("Decoder", "D3D11 negotiation deferred to first frame"
+                                << " -> mode " << transfer_mode_ << " zero-copy ("
+                                << (sw_format == AV_PIX_FMT_NV12 ? "NV12" : "P010") << ")");
+            }
         } else {
             interop_neg_failed_ = true;
-            MNP_LOGD_STREAM_OUT("Decoder", "D3D11 sw_format " << (int)sw_format
-                            << " not interop-capable -> keep SYNC-CPU");
+            const char* swfmt_name = av_get_pix_fmt_name(sw_format);
+            const int reg_ret = jishi::gfx::cuda_gfx_last_gl_interop_error();
+            if (hw_frame->format == AV_PIX_FMT_VAAPI) {
+                MNP_LOGD_STREAM_OUT("Decoder", "VAAPI sw_format " << (int)sw_format
+                                << " not interop-capable -> keep SYNC-CPU");
+            } else if (hw_frame->format == AV_PIX_FMT_CUDA) {
+                // 同卡探测成功但真实 sw_format 不能零拷贝：一次性降到 pinned（不再重试），
+                // 降级原因必须带格式名与探测/注册返回码。
+                const bool pinned_ok = jishi::gfx::cuda_gfx_pinned_available();
+                transfer_mode_ = pinned_ok ? 1 : 0;
+                transfer_mode_logged_ = false;
+                MNP_LOGW_STREAM_ERR("Decoder", "cuda.interop state=downgraded"
+                                << " reason=sw_format_unsupported"
+                                << " swfmt=" << (swfmt_name ? swfmt_name : "unknown")
+                                << " swfmt_id=" << (int)sw_format
+                                << " ret=" << reg_ret
+                                << " -> " << (pinned_ok ? "pinned 异步 DtoH" : "同步 DtoH"));
+            } else {
+                MNP_LOGD_STREAM_OUT("Decoder", "D3D11 sw_format " << (int)sw_format
+                                << " not interop-capable -> keep SYNC-CPU");
+            }
         }
     }
 
@@ -1195,15 +1248,33 @@ AVFrame* Decoder::postProcessHwFrame(AVFrame* hw_frame) {
                 transfer_mode_logged_ = true;
                 // 【蓝图 P 项】措辞通用化：模式 2 直通对 CUDA 与 D3D11VA 同语义
                 //（Windows 启动时由管线按 D3D11VA 后端协商 setTransferMode(2)）
+                const char* sink_label =
+                    (transfer_mode_ == 3) ? "same-API D3D11 sampling"
+                    : (hw_frame->format == AV_PIX_FMT_VAAPI) ? "GL interop/EGLImage"
+                                                             : "GL interop";
                 MNP_LOGD_STREAM_OUT("Decoder", "zero-copy passthrough: HW frames -> "
-                                  << (transfer_mode_ == 3 ? "same-API D3D11 sampling" : "GL interop") << " ("
+                                  << sink_label << " ("
                                   << (sw_format == AV_PIX_FMT_NV12 ? "NV12" : "P010") << ")");
             }
             return hw_frame;  // 所有权移交调用方
         }
-        MNP_LOGD_STREAM_OUT("Decoder", "sw_format " << (int)sw_format
-                        << " not interop-capable, downgrading interop -> sync transfer");
-        transfer_mode_ = 0;
+        // 运行中 sw_format 变了且不再可零拷贝：CUDA 一次性降到 pinned（而非同步回读），
+        // 与首帧确认失败同一套降级口径。
+        const char* swfmt_name = av_get_pix_fmt_name(sw_format);
+        if (hw_frame->format == AV_PIX_FMT_CUDA && jishi::gfx::cuda_gfx_pinned_available()) {
+            transfer_mode_ = 1;
+            transfer_mode_logged_ = false;
+            MNP_LOGW_STREAM_ERR("Decoder", "cuda.interop state=downgraded"
+                            << " reason=sw_format_unsupported"
+                            << " swfmt=" << (swfmt_name ? swfmt_name : "unknown")
+                            << " swfmt_id=" << (int)sw_format
+                            << " ret=" << jishi::gfx::cuda_gfx_last_gl_interop_error()
+                            << " -> pinned 异步 DtoH");
+        } else {
+            MNP_LOGD_STREAM_OUT("Decoder", "sw_format " << (int)sw_format
+                            << " not interop-capable, downgrading interop -> sync transfer");
+            transfer_mode_ = 0;
+        }
     }
 
     // 模式 1：pinned 异步 DtoH

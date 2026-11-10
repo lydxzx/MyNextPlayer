@@ -554,8 +554,12 @@ function(mnp_add_test name mode)
     endif()
     add_test(NAME ${name} COMMAND ${name} ${MT_ARGS})
     # 工作目录统一为项目根：部分用例内部仍用相对片源路径（bench/media/...）
+    # 【测试隔离】e2e 会切 2x/0.5x 验证功能；禁止测试进程落盘用户配置，
+    # 否则 ~/.jishi_player.conf 的 speed 会被写成 2.0，下一次真实播放
+    # 启动即 2x（直播流尤其会音画失步）。
     set_tests_properties(${name} PROPERTIES
         LABELS "${_label}" TIMEOUT ${_timeout}
+        ENVIRONMENT "MNP_NO_CONFIG_SAVE=1"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endfunction()
 
@@ -570,7 +574,7 @@ mnp_add_test(test_plugin_bus logic tests/test_plugin_bus.cpp
 mnp_add_test(test_media_abi logic tests/test_media_abi.c)
 target_link_libraries(test_media_abi mnp_media)
 set_tests_properties(test_media_abi PROPERTIES
-    ENVIRONMENT "MNP_TEST_STATE_DIR=${CMAKE_BINARY_DIR}")
+    ENVIRONMENT "MNP_TEST_STATE_DIR=${CMAKE_BINARY_DIR};MNP_NO_CONFIG_SAVE=1")
 if(WIN32 AND TARGET mnp_media)
     add_custom_command(TARGET test_media_abi POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

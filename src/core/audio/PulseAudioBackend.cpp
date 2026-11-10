@@ -420,9 +420,23 @@ void PulseAudioBackend::onStreamWrite(pa_stream* s, size_t nbytes) {
     // 正确语义：**被叫就填**；是否消费由 PA 的 cork 决定（cork=1 时 PA
     // 不会调用本回调），running_ 只作状态记录。
     static int s_write_calls = 0;
-    if (++s_write_calls <= 3 || s_write_calls % 50 == 0) {
-        MNP_LOGD_ERR("Audio", "write cb #%d nbytes=%zu running=%d",
+    // 【日志规则】write 回调约 94 次/秒，逐条打印会刷屏；按规则只报首次 +
+    // 每 30s 一条摘要（带 suppressed）。这是 debug 取证，正常 info 级别不可见。
+    static int s_write_suppressed = 0;
+    static auto s_write_last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (++s_write_calls <= 3) {
+        MNP_LOGD_ERR("Audio", "audio.write_cb state=begin n=%d nbytes=%zu running=%d",
                      s_write_calls, nbytes, (int)running_);
+    } else if (now - s_write_last >= std::chrono::seconds(30)) {
+        MNP_LOGD_ERR("Audio",
+                     "audio.write_cb state=summary calls=%d suppressed=%d "
+                     "nbytes=%zu running=%d",
+                     s_write_calls, s_write_suppressed, nbytes, (int)running_);
+        s_write_last = now;
+        s_write_suppressed = 0;
+    } else {
+        ++s_write_suppressed;
     }
 
     void* buf = nullptr;

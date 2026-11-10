@@ -666,22 +666,65 @@ int AudioOutput::fillAudio(uint8_t* stream, int len) {
     // 静音段时钟冻结，恢复后同一位置继续（ffplay 同语义），画面按音频主时钟等住。
     const bool underrun = (filled < len) || starved;
     if (underrun) {
-        const bool was_ok = !aclock_underrun_.exchange(true, std::memory_order_relaxed);
         // 设备位置口径会把静音算进"已播位置"（位置时钟来自设备，不是内容），
         // 欠载期间作废它；下次重新锚定/恢复后由锚点重建。
         aclock_pos_mode_.store(false, std::memory_order_relaxed);
+        if (!playing_) {
+            // 门控/未起播时 PA 会先要几轮数据（音频输出尚未 start）：这是
+            // 计划内静音，不是供数故障，不计数也不报（否则每次切台固定多
+            // 一条 0/5760）。真实 PCM 仍按 filled 计入 delivered。
+            aclock_underrun_.store(false, std::memory_order_relaxed);
+        } else {
+        const bool was_ok = !aclock_underrun_.exchange(true, std::memory_order_relaxed);
+        const long long now = steadyNowMs();
+        const int queued_b = (queue_ != nullptr) ? (int)queue_->logicalSize() : 0;
         if (was_ok) {
-            const long long now = steadyNowMs();
+            underrun_begin_ms_.store(now, std::memory_order_relaxed);
+            underrun_events_.store(1, std::memory_order_relaxed);
+            underrun_suppressed_.store(0, std::memory_order_relaxed);
+            underrun_log_ms_.store(now, std::memory_order_relaxed);
+            MNP_LOGW_ERR("AudioClock",
+                         "audio.underrun state=begin filled=%d len=%d "
+                         "src_starved=%d pcm_b=%d suppressed=0",
+                         filled, len, starved ? 1 : 0, queued_b);
+        } else {
+            underrun_events_.fetch_add(1, std::memory_order_relaxed);
             const long long last = underrun_log_ms_.load(std::memory_order_relaxed);
-            if (now - last >= 1000) {
+            if (now - last >= 30000) {
+                const int suppressed =
+                    underrun_suppressed_.exchange(0, std::memory_order_relaxed);
                 underrun_log_ms_.store(now, std::memory_order_relaxed);
-                std::fprintf(stderr,
-                    "[AudioClock] PCM underrun: %d/%d bytes -> clock frozen at last "
-                    "real PCM (pos-clock off)\n", filled, len);
+                const long long began =
+                    underrun_begin_ms_.load(std::memory_order_relaxed);
+                MNP_LOGW_ERR("AudioClock",
+                             "audio.underrun state=ongoing elapsed_ms=%lld "
+                             "events=%d suppressed=%d filled=%d len=%d "
+                             "src_starved=%d pcm_b=%d",
+                             began > 0 ? now - began : 0,
+                             underrun_events_.load(std::memory_order_relaxed),
+                             suppressed, filled, len, starved ? 1 : 0, queued_b);
+            } else {
+                underrun_suppressed_.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        }
     } else {
-        aclock_underrun_.store(false, std::memory_order_relaxed);
+        if (aclock_underrun_.exchange(false, std::memory_order_relaxed)) {
+            const long long now = steadyNowMs();
+            const long long began =
+                underrun_begin_ms_.load(std::memory_order_relaxed);
+            const int suppressed =
+                underrun_suppressed_.exchange(0, std::memory_order_relaxed);
+            MNP_LOGI_OUT("AudioClock",
+                         "audio.underrun state=recovered underrun_ms=%lld "
+                         "events=%d suppressed=%d",
+                         began > 0 ? now - began : 0,
+                         underrun_events_.load(std::memory_order_relaxed),
+                         suppressed);
+            underrun_begin_ms_.store(0, std::memory_order_relaxed);
+            underrun_events_.store(0, std::memory_order_relaxed);
+            underrun_log_ms_.store(now, std::memory_order_relaxed);
+        }
     }
     // 只计真实 PCM：直通路径欠载时 filled 就是真实部分；WSOLA 路径只要本轮
     // 取源断过（starved）整段都按静音处理（该回调 ≤ 一个设备缓冲，误差有界）。
@@ -727,6 +770,21 @@ int AudioOutput::fillAudio(uint8_t* stream, int len) {
         spectrum_->feed(reinterpret_cast<int16_t*>(stream),
                         (size_t)filled / sizeof(int16_t),
                         channels_ > 0 ? channels_ : 2);
+    }
+
+    // 【切台音频取证】回调线程 250ms 上报一次实时状态。视频停摆时渲染线程
+    // 不再 note_present，旧诊断只剩最后一次上屏的旧值，判词会把"音频 0
+    // 字节供数断"说成"音频在走"。这里让 diag 在没帧可画时也能看到音频真相。
+    {
+        const long long now = steadyNowMs();
+        if (now - diag_last_ms_.load(std::memory_order_relaxed) >= 250) {
+            diag_last_ms_.store(now, std::memory_order_relaxed);
+            jishi::pipeline::diag::note_audio_fill(
+                audioClockValid(), isOpen(), deviceLost(),
+                anchorPts(), anchorPts(),
+                queue_ ? (double)queue_->logicalSize() : 0.0,
+                underrun, filled > 0);
+        }
     }
 
     return filled;

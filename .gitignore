@@ -6,6 +6,7 @@ build*/
 build_win_vcpkg*
 build_win_*.log*
 dist/
+dist-packages/
 
 # ===== 测试/门禁/私有资产 =====
 # 目录级忽略（替代逐文件白名单）

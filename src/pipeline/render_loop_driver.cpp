@@ -48,8 +48,16 @@ void RenderLoopDriver::tickUiMain() {
         bar_.tickControlBar(o_.pause_.paused_.load(std::memory_order_relaxed),
                           services_.getCurrentTime(), services_.getDuration(), true);
         if (o_.control_host_.bar().dirty()) {
+            // 本圈紧接着 A12 就会渲染视频帧，而视频帧本身会合成控制栏并清脏；
+            // 这里再整屏重画一次属于重复上屏（4K 下等于每 33ms 多一次全屏
+            // GPU pass + swap，鼠标移动时尤其明显）。只有本圈不会出视频帧
+            // （暂停/seek/队列空/等待门控）时，才需要单独重画上一帧补上 UI。
+            const bool frame_coming =
+                !o_.pause_.paused_.load(std::memory_order_relaxed) &&
+                !o_.is_seeking_ &&
+                o_.video_queue_ && o_.video_queue_->size() > 0;
             const long long now_ms = uiNowMs();
-            if (now_ms - bar_osd_once_ms_ >= 33) {
+            if (!frame_coming && now_ms - bar_osd_once_ms_ >= 33) {
                 bar_osd_once_ms_ = now_ms;
                 overlay_.renderOsdOnce();
             }

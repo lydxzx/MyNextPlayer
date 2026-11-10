@@ -187,7 +187,9 @@ sudo apt-get install -y build-essential cmake ninja-build pkg-config nasm python
   libvulkan-dev libgl1-mesa-dev libdrm-dev \
   libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
   libxkbcommon-dev libwayland-dev libdecor-0-dev \
-  libasound2-dev libpulse-dev libbz2-dev libssl-dev
+  libasound2-dev libpulse-dev libbz2-dev libssl-dev libva-dev libx11-xcb-dev
+# libva-dev 提供 FFmpeg 的 VAAPI 硬解（Intel/AMD）所需头文件与 libva-drm/libva-x11；
+# libx11-xcb-dev 是 libva 的 VA/X11 后端（X11 display 方式初始化）所需
 # 方式 A：meson 装到系统路径（/usr/local/bin），sudo 的 secure_path 能找到
 sudo pip3 install "meson>=1.11.0"     # fontconfig 2.18 的 meson 下限
 sudo bash scripts/build_linux_deps.sh
@@ -226,7 +228,8 @@ Linux 侧支持版本（当前产物实测）：
 | freetype | 2.15.0 | | |
 | fribidi | 1.0.18 | | |
 | harfbuzz | 15.1.0 | | |
-| fontconfig | 2.18.3（expat 后端） | | |
+| fontconfig | 2.18.3（expat 后端） | libva | 2.22.0 |
+| nv-codec-headers | n13.1.15.0（仅头文件） | | |
 
 关键构建开关（理由附后）：
 
@@ -240,6 +243,8 @@ Linux 侧支持版本（当前产物实测）：
 | FFmpeg | `--enable-libdav1d` | AV1 软解用 dav1d（上游默认选择），比 FFmpeg 原生 `av1` 解码器快；原生解码器同时保留 |
 | FFmpeg | `--enable-bzlib --enable-zlib --enable-lzma` | bzlib=Matroska 的 bzip2 压缩轨道；zlib=PNG/APNG 与 Matroska 的 zlib 压缩轨道；lzma=TIFF 内的 LZMA 压缩（实测仅 `libavcodec/tiff.c` 引用）。见下方"静默降级拦截" |
 | FFmpeg | `--enable-openssl` | lavf 的 `https`（HLS/ABR）需要 TLS 后端，Windows 侧同样启用了 `ffmpeg[openssl]` |
+| FFmpeg | `--enable-vaapi` | Intel/AMD 硬解（VAAPI）。缺 libva-dev 时 configure 会把它静默关成 0，产物只能软解且运行时不报错，因此脚本对它同样做探测与断言 |
+| FFmpeg | `--enable-ffnvcodec --enable-nvdec` | NVIDIA 硬解（NVDEC）。只需要 nv-codec-headers 头文件，运行时 dlopen `libcuda.so.1`，不链接也不分发 CUDA toolkit |
 | OpenSSL | 只构建 3.5 LTS | 4.x 刚发主版本，FFmpeg 9 兼容性未验证 |
 
 > SDL2 用源码编（2.32.10），不使用 jammy 自带的 2.0.20。
@@ -255,13 +260,13 @@ Linux 侧支持版本（当前产物实测）：
 任一不满足即中止构建：
 
 1. **configure 前**：用真实链接探测（不只是查头文件）确认库可用——
-   `-lbz2`、`-lz`、`-llzma`、`-lssl -lcrypto`，以及 `pkg-config` 的
-   `dav1d/libass/freetype2/fontconfig/harfbuzz/fribidi`；
+   `-lbz2`、`-lz`、`-llzma`、`-lssl -lcrypto`、`-lva -lva-drm -lva-x11`，以及 `pkg-config` 的
+   `dav1d/libass/freetype2/fontconfig/harfbuzz/fribidi/libva/libva-drm/libva-x11/ffnvcodec`；
 2. **configure 后**：读 `config.h`/`config_components.h`，断言
-   `CONFIG_BZLIB/ZLIB/LZMA/OPENSSL/LIBDAV1D/LIBASS/LIBFREETYPE/FONTCONFIG/LIBHARFBUZZ/LIBFRIBIDI/LIBDAV1D_DECODER`
+   `CONFIG_BZLIB/ZLIB/LZMA/OPENSSL/LIBDAV1D/LIBASS/LIBFREETYPE/FONTCONFIG/LIBHARFBUZZ/LIBFRIBIDI/LIBDAV1D_DECODER/VAAPI/FFNVCODEC/CUDA/NVDEC`
    全为 1，任何一项为 0 立即失败并打印是哪一项；
 3. **install 后**：用 `objdump -p` 复核产物确实 `NEEDED` 对应库
-   （`libavformat`→`libbz2/libz/libssl/libcrypto`、`libavcodec`→`libdav1d/liblzma`、
+   （`libavformat`→`libbz2/libz/libssl/libcrypto`、`libavcodec`→`libdav1d/liblzma/libva`、
    `libfontconfig`→`libexpat`、`libharfbuzz`→`libfreetype`、
    `libass`→`libfontconfig/libfreetype/libharfbuzz/libfribidi`），避免"开关为 1
    但没真链上"。SDL2 另用 `CMakeCache.txt` 断言 `SDL_X11/SDL_WAYLAND/SDL_ALSA/
@@ -295,6 +300,25 @@ LD_LIBRARY_PATH=/opt/mnp/lib ./build/jishi_player --help
 `third_party/` 里那批预编译 `.a`（libass 0.17.3 / harfbuzz 10.2.0 / freetype 2.13.2 /
 fribidi 1.0.16 / fontconfig 2.17.1）**已淘汰**，Linux 不再链接它们，原因见
 `third_party/MANIFEST.md` 与 2.5 节。
+
+#### 硬解运行条件与切换
+
+随包 FFmpeg 同时启用两条 Linux 硬解路径：VAAPI（`CONFIG_VAAPI=1`）与
+NVDEC（`CONFIG_CUDA=1 / CONFIG_NVDEC=1`）。`--hwdec auto`（默认）的尝试顺序是
+**VAAPI → CUDA → VULKAN → VDPAU**，即先集显（低功耗），不可用再尝试独显。
+
+- **VAAPI**：libva 随包私有（2.22），厂商驱动由目标机提供。Intel 需
+  `intel-media-va-driver`（Deepin 为 `intel-media-va-driver-non-free`），
+  AMD 需 `mesa-va-drivers`。`vainfo` 能看到 `VAProfileH264*` / `VAProfileHEVC*`
+  即表示驱动栈可用。
+- **NVDEC**：只需 NVIDIA 驱动（内核模块 + `libcuda.so.1`），不随包携带 CUDA。
+  `nvidia-smi` 可运行、`ldconfig -p | grep libcuda.so.1` 有结果即表示可用。
+- **切换**：`--hwdec vaapi` 强制集显，`--hwdec cuda` 强制独显，
+  `--hwdec none` 软解；嵌入式前端用环境变量 `MNP_HWDEC=<同名取值>`。
+- **混合显卡**：NVDEC 经 libcuda 直接建上下文，不依赖 PRIME render offload。
+  只有当 GL 渲染也要走独显时才需要 `__NV_PRIME_RENDER_OFFLOAD=1` 与
+  `__GLX_VENDOR_LIBRARY_NAME=nvidia`；本项目默认 GL 走集显、硬解帧回读上传，
+  因此这两项不是 NVDEC 的前置条件。
 
 ### 2.4 第 4 步：打 AppImage
 

@@ -32,6 +32,12 @@ enum class HwBackend : int {
 // Returns a pointer to a static array and sets count to the number of entries.
 const HwBackend* getPlatformHwPriority(int* count);
 
+// 【CUDA 优先】零成本驱动预判：Linux 上 CUDA 需要 NVIDIA 内核模块（/dev/nvidiactl）。
+// 优先级表把 CUDA 排在最前时，Intel/AMD 机器不该为它付一次失败的驱动初始化；
+// 返回 false 表示"这个后端在这台机器上必然建不出来"，调用方直接跳过。
+// Windows/macOS 恒 true（没有等价的低成本判据，交给 FFmpeg 自己判）。
+bool hwBackendDriverPresent(HwBackend backend);
+
 // Convert HwBackend to FFmpeg AVHWDeviceType.
 AVHWDeviceType hwBackendToAVType(HwBackend backend);
 

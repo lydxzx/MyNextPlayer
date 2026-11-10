@@ -43,6 +43,7 @@ public:
 
     // 硬件解码控制
     void setPreferredHwBackend(HwBackend backend) { preferred_hw_backend_ = backend; }
+    HwBackend getPreferredHwBackend() const { return preferred_hw_backend_; }
 
     // 【#46 T7】D3D11VA 适配器选择（--gpu-adapter）。空=不选，行为与历史一致。
     void setGpuAdapter(const std::string& s) { gpu_adapter_ = s; }

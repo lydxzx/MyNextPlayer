@@ -28,11 +28,23 @@ void set_build_head(const char* head);
 void record(int code, int i1, int i2, double d1, double d2, double d3);
 
 // 状态快照（供看门狗与落盘判词）
+// 【切台/load 窗口】会话未启动（stop 后到下一次 start 前）不是"停摆"：
+// 这段可能包含网络打开/demux 初始化数秒，旧看门狗会把切换间隔误报成
+// video_stall 并落盘。宿主在 start/stop 边界显式置位。
+void set_session_active(bool active);
 void set_paused(bool paused);
 void set_gate_armed(bool armed);
 void note_present(double pts, double clock, int renders, int backlog, int qdepth);
 void note_audio(bool valid, bool running, bool dev_lost,
-                double clock, double anchor, double pcm_bytes);
+                double clock, double anchor, double pcm_bytes,
+                bool underrun = false);
+// 【切台音频取证】由音频回调线程按 ~250ms 节流上报：视频停摆时渲染线程
+// 不再 note_present，旧实现里音频状态就停在最后一次上屏（pcm=0/valid=1），
+// 判词因此只会说"video_no_data"，看不出真正断在音频供数。pcm_progress=true
+// 表示本轮确实交付了真实 PCM（静音补偿不算）。
+void note_audio_fill(bool valid, bool running, bool dev_lost,
+                     double clock, double anchor, double pcm_bytes,
+                     bool underrun, bool pcm_progress);
 
 // 手动落盘（reason 见 impl：video_stall / audio_stall / manual）
 void dump_now(const char* reason);

@@ -240,6 +240,9 @@ bool AudioFrameQueue::dropBefore(double target_pts, double* first_kept_pts) {
 }
 
 size_t AudioFrameQueue::size() const {
+    // 物理水位（write-read）。clear() 之后 read_pos 由消费线程惰性推进，
+    // 所以这里会暂时仍报旧值——这是既有契约（test_audio_ring T7 固化）。
+    // 需要"逻辑可读量"（已扣掉 clear/dropBefore 前缀）的调用方用 logicalSize()。
     uint64_t w = write_pos_.load(std::memory_order_acquire);
     uint64_t r = read_pos_.load(std::memory_order_acquire);
     return (w >= r) ? static_cast<size_t>(w - r) : 0;

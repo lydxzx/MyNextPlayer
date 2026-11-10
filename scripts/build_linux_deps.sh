@@ -28,10 +28,21 @@ export LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib${LDFLAGS:+ $LDFLAGS}"
 
 log() { printf '[deps] %s\n' "$*"; }
 
+# GitHub 直连在部分构建机上不可用（TCP 握手 133s 后 curl 28 超时）。
+# MNP_GH_PROXY 是前缀式镜像（默认 gh-proxy.com），只重写 github.com 与
+# api.github.com；ffmpeg.org / code.videolan.org 等上游保持直连。
+GH_PROXY="${MNP_GH_PROXY-https://gh-proxy.com/}"
+gh_proxy() {
+  case "$1" in
+    https://github.com/*|https://api.github.com/*) printf '%s%s\n' "$GH_PROXY" "$1" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 # GitHub 最新 release 的 tag（去掉前缀 v）。失败时返回空，由调用方报错。
 gh_tag() {
   local repo="$1"
-  curl -sSL -m 60 "https://api.github.com/repos/$repo/releases/latest" \
+  curl -sSL -m 60 "$(gh_proxy "https://api.github.com/repos/$repo/releases/latest")" \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 \
     | sed 's/^v//'
 }
@@ -40,11 +51,12 @@ gh_tag() {
 fetch() {
   local url="$1" name="$2"
   local f="$SRC/$(basename "$url")"
-  [ -f "$f" ] || curl -fSL --retry 3 -m 600 -o "$f" "$url"
+  [ -f "$f" ] || curl -fSL --retry 3 -m 600 -o "$f" "$(gh_proxy "$url")"
   rm -rf "$SRC/$name"
   mkdir -p "$SRC/$name.extract"
   case "$f" in
     *.tar.xz) tar -xJf "$f" -C "$SRC/$name.extract" ;;
+    *.tar.bz2) tar -xjf "$f" -C "$SRC/$name.extract" ;;
     *.tar.gz|*.tgz) tar -xzf "$f" -C "$SRC/$name.extract" ;;
     *.zip) unzip -q "$f" -d "$SRC/$name.extract" ;;
     *) echo "unsupported archive: $f" >&2; return 1 ;;
@@ -304,6 +316,34 @@ build_dav1d() {
   log "dav1d $v"
 }
 
+# ---------------------------------------------------------------- libva
+# 硬解接口层：FFmpeg 的 VAAPI 经 libva 与厂商驱动通信。发行版自带的 libva
+# 通常落后于目标机的驱动（新 iHD 要求 libva >= 2.20），因此源码编一份随包
+# 分发；厂商驱动（iHD/radeonsi）仍由目标机提供，与内核和 GPU 保持匹配。
+build_libva() {
+  local v="${MNP_LIBVA_VERSION:-2.22.0}"
+  require_pkg "libva 依赖 libdrm" libdrm
+  local d; d="$(fetch "https://github.com/intel/libva/releases/download/$v/libva-$v.tar.bz2" "libva-$v")"
+  # 厂商驱动不随包：默认驱动目录指向目标发行版的 dri，而不是私有前缀
+  # （否则 libva 只会在 /opt/mnp/lib/dri 里找驱动，目标机必然找不到）。
+  ( cd "$d" && ./configure --prefix="$PREFIX" \
+      --with-drivers-path=/usr/lib/x86_64-linux-gnu/dri \
+      --enable-x11 --disable-glx \
+      --disable-static --enable-shared --disable-docs \
+      && make -j"$JOBS" && make install )
+  log "libva $v"
+}
+
+# ------------------------------------------------------- nv-codec-headers
+# NVDEC 只需要 ffnvcodec 头文件：FFmpeg 运行时 dlopen libcuda.so.1，不链接
+# CUDA toolkit，因此不把整套 CUDA 放进构建机依赖，包里也不带 NVIDIA 库。
+build_ffnvcodec() {
+  local v="${MNP_FFNVCODEC_VERSION:-n13.1.15.0}"
+  local d; d="$(fetch "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/$v.tar.gz" "nv-codec-headers-$v")"
+  ( cd "$d" && make install PREFIX="$PREFIX" )
+  log "nv-codec-headers $v"
+}
+
 # ---------------------------------------------------------------- FFmpeg
 # 项目只用 avcodec/avformat/avutil/swscale/swresample：关 avdevice/avfilter 与
 # 全部编码器（只保留解码器）。openssl 用于 lavf 的 https（HLS）协议。
@@ -313,6 +353,14 @@ build_ffmpeg() {
   cclink "FFmpeg zlib" -lz
   cclink "FFmpeg lzma（TIFF 内的 LZMA 压缩）" -llzma
   cclink "FFmpeg openssl（lavf 的 https/HLS）" -lssl -lcrypto
+  # VAAPI 硬解是可选能力：缺 libva 时 configure 只把 CONFIG_VAAPI 置 0，
+  # 构建照样成功，产物完全不能硬解且运行时没有任何提示。因此先做真实
+  # 链接探测，构建后再断言开关与 NEEDED，绝不接受静默降级的产物。
+  cclink "FFmpeg vaapi（Intel/AMD 硬解）" -lva -lva-drm -lva-x11
+  require_pkg "FFmpeg vaapi" libva
+  require_pkg "FFmpeg vaapi（DRM）" libva-drm
+  require_pkg "FFmpeg vaapi（X11）" libva-x11
+  require_pkg "FFmpeg ffnvcodec（NVDEC）" ffnvcodec
   require_pkg "FFmpeg dav1d" dav1d
   require_pkg "FFmpeg libass" libass
   require_pkg "FFmpeg freetype" freetype2
@@ -340,24 +388,31 @@ build_ffmpeg() {
       --enable-libass --enable-libfreetype --enable-fontconfig \
       --enable-libharfbuzz --enable-libfribidi \
       --enable-zlib --enable-bzlib --enable-lzma --enable-openssl \
-      --enable-libdav1d \
+      --enable-libdav1d --enable-vaapi \
+      --enable-ffnvcodec --enable-nvdec \
       --extra-cflags="-I$PREFIX/include" \
       --extra-ldflags="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib" \
       && assert_ffmpeg_features BZLIB ZLIB LZMA OPENSSL LIBDAV1D LIBASS \
          LIBFREETYPE FONTCONFIG LIBHARFBUZZ LIBFRIBIDI LIBDAV1D_DECODER \
+         VAAPI FFNVCODEC CUDA NVDEC \
       && make -j"$JOBS" && make install \
       && assert_needed "$PREFIX/lib/libavformat.so.*" libbz2.so libz.so libssl.so libcrypto.so \
-      && assert_needed "$PREFIX/lib/libavcodec.so.*" libdav1d.so liblzma.so )
+      && assert_needed "$PREFIX/lib/libavcodec.so.*" libdav1d.so liblzma.so libva.so )
   log "FFmpeg $v"
 }
 
-ALL=(zlib libpng brotli xz expat freetype fribidi harfbuzz fontconfig libass sdl2 openssl dav1d ffmpeg)
-targets=("${@:-}")
-[ ${#targets[@]} -eq 0 ] && targets=("${ALL[@]}")
+ALL=(zlib libpng brotli xz expat freetype fribidi harfbuzz fontconfig libass sdl2 openssl dav1d libva ffnvcodec ffmpeg)
+# 无参数时必须取全部目标："${@:-}" 在 $# 为 0 时会展开成一个空字符串元素，
+# 后续循环把它当目标名，报"未知目标："后直接退出。
+if [ $# -eq 0 ]; then
+  targets=("${ALL[@]}")
+else
+  targets=("$@")
+fi
 
 for t in "${targets[@]}"; do
   case "$t" in
-    zlib|libpng|brotli|xz|expat|freetype|fribidi|harfbuzz|fontconfig|libass|sdl2|openssl|dav1d|ffmpeg)
+    zlib|libpng|brotli|xz|expat|freetype|fribidi|harfbuzz|fontconfig|libass|sdl2|openssl|dav1d|libva|ffnvcodec|ffmpeg)
       "build_$t" ;;
     *) echo "未知目标：$t（可用：${ALL[*]}）" >&2; exit 2 ;;
   esac

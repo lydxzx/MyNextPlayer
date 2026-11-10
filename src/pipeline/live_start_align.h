@@ -11,9 +11,14 @@ namespace pipeline {
 //   |delta| < 50ms      → None（已在容差内，不动）
 //   delta < 0           → TrimAudio（音频内容更早 ⇒ 裁掉视频基线之前的 PCM）
 //   delta > 0           → SkipVideo（音频内容更晚 ⇒ 视频基线后移 delta）
-//   1s < |delta| < 5s   → OutOfRange（超出有界修正范围，不动；避免一次砍掉数秒）
+//   |delta| > 2s        → OutOfRange（超出有界修正范围，不动；避免一次砍掉数秒）
 //   |delta| >= 5s       → EpochMismatch（IPTV 转封装流 A/V 纪元可能差数万秒，
 //                          不能按内容时间对齐，保持原有相对对齐）
+//
+// 【切台 4K】修正窗从 1s 放宽到 2s：实测 4K 频道首个音频帧比首帧视频早
+// 0.7~1.03s（TS 转封装把音频读前了一段），旧边界把 1.0~1.03s 判成
+// OutOfRange 直接不动 ⇒ 音频内容永久落后画面 ~1s（时钟差接近 0，日志
+// 看不出问题，听众却能听出来）。2s 内都属于"起播读前"，可以安全裁掉。
 enum class LiveStartAlignAction { None, TrimAudio, SkipVideo, OutOfRange, EpochMismatch };
 
 struct LiveStartAlignDecision {
@@ -33,7 +38,7 @@ inline LiveStartAlignDecision decideLiveStartAlign(double anchor_pts,
     if (!(magnitude < 5.0)) {
         return {LiveStartAlignAction::EpochMismatch, delta, magnitude};
     }
-    if (magnitude > 1.0) {
+    if (magnitude > 2.0) {
         return {LiveStartAlignAction::OutOfRange, delta, magnitude};
     }
     return {delta < 0.0 ? LiveStartAlignAction::TrimAudio

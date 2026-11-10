@@ -32,7 +32,34 @@ void SeekCoordinator::resetForLoad() {
     settle_post_seq_.store(0);
     settle_post_ms_.store(0);
     need_settle_ = false;
+    // 【切台复位】上一片的 seek 记账必须整组清空。旧实现只清请求/结算，
+    // seek_landing_known_/just_seeked_/seek_anchor_pending_ 等残留会带进
+    // 新频道：
+    //   · just_seeked_=true ⇒ getCurrentTime() 永远返回上一片的 seek 目标；
+    //   · seek_landing_known_=true + 旧 last_seek_landing_sec_ ⇒ 新片首个
+    //     音频帧被当成"陈旧门控"反复丢弃（音频 0 字节/门控重试）；
+    //   · seek_anchor_pending_=true ⇒ 新片首帧把 clock_offset_ 改写成
+    //     它的绝对 PTS，进度/时钟基准错位。
+    // 这里等价于 pause 很久后 resume 触发的 live smart-seek 复位语义。
+    seek_in_flight_.store(false);
+    seek_target_time_.store(0.0, std::memory_order_relaxed);
+    just_seeked_.store(false, std::memory_order_relaxed);
+    seek_anchor_pending_.store(false, std::memory_order_relaxed);
+    seek_landing_known_.store(false, std::memory_order_relaxed);
+    seek_trim_video_until_.store(-1.0, std::memory_order_relaxed);
+    seek_trim_deadline_ms_.store(0, std::memory_order_relaxed);
+    seek_trim_decide_pending_.store(false, std::memory_order_relaxed);
+    seek_exact_target_.store(-1.0, std::memory_order_relaxed);
+    seek_audio_decide_pending_.store(false, std::memory_order_relaxed);
+    seek_audio_decide_deadline_ms_.store(0, std::memory_order_relaxed);
+    seek_audio_gate_retries_.store(0, std::memory_order_relaxed);
+    just_seeked_to_eof_.store(false, std::memory_order_relaxed);
+    reached_eof_by_seek_.store(false, std::memory_order_relaxed);
+    // 代数归零：新会话重新从"未发生 seek"的坐标系开始（F6 冷启动钉帧
+    // 判据就是 gen==0；若在这里自增，每换一次台都会把冷启动钉帧永久关掉）。
+    seek_gen_.store(0, std::memory_order_acq_rel);
 }
+
 
 // 【修改398】松手结算：静默窗 120ms（滤掉 X11 自动重复的 Release/KeyPress 对，
 // 也避免用户"刚松手又立刻按"时补跳一次）；宽限 2000ms——单发点按若精确 seek

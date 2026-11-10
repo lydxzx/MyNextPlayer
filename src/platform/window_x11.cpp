@@ -20,6 +20,7 @@
 #include "platform/platform_window.h"
 #include "platform/window_common.h"
 #include "platform/window_icon.h"
+#include "platform/window_x11_egl.h"
 #include "util/log.h"
 
 #ifdef MNP_HAVE_XFT
@@ -33,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -341,7 +343,26 @@ public:
     }
     ~X11WindowSystem() override { destroyWindow(); }
 
-    const char* name() const override { return "x11"; }
+    const char* name() const override {
+        // 带上真实 GL 后端，日志/回归能直接看出走的是 EGL 还是回退 GLX。
+        if (gl_backend_ == GlBackend::Egl) return "x11-egl";
+        if (gl_backend_ == GlBackend::Glx) return "x11-glx";
+        return "x11";
+    }
+
+    // 引导窗底色与 Win32 端 kHintBg 一致（#17181A）：窗口映射瞬间显示的就是
+    // 它，而不是合成器缓存的屏幕残留。
+    unsigned long hintBgPixel() {
+        Colormap cmap =
+            cmap_ ? cmap_ : DefaultColormap(dpy_, DefaultScreen(dpy_));
+        XColor c{};
+        c.red = 0x17 * 257;
+        c.green = 0x18 * 257;
+        c.blue = 0x1A * 257;
+        c.flags = DoRed | DoGreen | DoBlue;
+        if (XAllocColor(dpy_, cmap, &c)) return c.pixel;
+        return BlackPixel(dpy_, DefaultScreen(dpy_));
+    }
 
     // ---------------- 建窗 + GL 上下文 ----------------
     bool createWindow(const WindowConfig& cfg) override {
@@ -353,17 +374,30 @@ public:
         }
         XSetErrorHandler(x11ErrorHandler);
 
-        // GLX 1.3+（FBConfig）
-        int glx_major = 0, glx_minor = 0;
-        if (!glXQueryVersion(dpy_, &glx_major, &glx_minor) ||
-            (glx_major < 1 || (glx_major == 1 && glx_minor < 3))) {
-            fprintf(stderr, "[Window] GLX %d.%d < 1.3 required\n", glx_major,
-                    glx_minor);
-            return false;
+        // ---- GL 后端：Linux 默认 EGL；EGL 初始化/上下文/表面失败才回落 GLX ----
+        // 选路必须与 probeGl33 同一套判据，否则探测与实际渲染会建出不同后端。
+        if (cfg.gl) {
+            const char* glenv = std::getenv("MNP_X11_GL");
+            const bool force_glx = glenv && std::strcmp(glenv, "glx") == 0;
+            if (!force_glx) {
+                egl_.reset(new X11EglBackend());
+                if (egl_->init(dpy_) &&
+                    egl_->createContext(cfg.gl_major, cfg.gl_minor)) {
+                    vis_info_ = egl_->takeVisual();
+                    gl_backend_ = GlBackend::Egl;
+                    MNP_LOGI_ERR("Window", "x11.egl backend=egl info=\"%s\"",
+                                 egl_->info());
+                } else {
+                    MNP_LOGW_ERR("Window",
+                                 "x11.egl path=fallback reason=%s fallback=glx",
+                                 (egl_ && egl_->error()[0]) ? egl_->error()
+                                                            : "unknown");
+                    egl_->destroy();
+                    egl_.reset();
+                }
+            }
         }
-
-        if (cfg.gl && !chooseFbConfig()) {
-            fprintf(stderr, "[Window] no suitable GLX FBConfig\n");
+        if (cfg.gl && gl_backend_ != GlBackend::Egl && !prepareGlx(cfg)) {
             return false;
         }
 
@@ -383,34 +417,23 @@ public:
         win_w_ = w;
         win_h_ = h;
 
-        XSetWindowAttributes swa;
-        memset(&swa, 0, sizeof(swa));
-        swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask |
-                         KeyReleaseMask | FocusChangeMask | ButtonPressMask |
-                         ButtonReleaseMask | PointerMotionMask;
-        swa.background_pixmap = None;
-        swa.border_pixel = 0;
+        if (!createXWindow(cfg)) return false;
 
-        Window root = DefaultRootWindow(dpy_);
-        if (cfg.gl && fbc_) {
-            swa.colormap = cmap_ = XCreateColormap(dpy_, root, vis_info_->visual,
-                                                   AllocNone);
-            swa.override_redirect = cfg.hidden ? True : False;
-            win_ = XCreateWindow(dpy_, root, (sw - w) / 2, (sh - h) / 2, w, h, 0,
-                                 vis_info_->depth, InputOutput,
-                                 vis_info_->visual,
-                                 CWEventMask | CWColormap | CWBorderPixel |
-                                     CWOverrideRedirect,
-                                 &swa);
-        } else {
-            win_ = XCreateSimpleWindow(dpy_, root, (sw - w) / 2, (sh - h) / 2, w,
-                                       h, 0, 0, BlackPixel(dpy_, scr));
-            XSelectInput(dpy_, win_, swa.event_mask);
+        // EGL 窗口表面必须绑在"用同一 config visual 建出的窗口"上。这一步
+        // 失败（驱动拒绝/visual 不匹配）同样整体回落 GLX——换 visual 只能重建窗口。
+        if (gl_backend_ == GlBackend::Egl && !egl_->createWindowSurface(win_)) {
+            MNP_LOGW_ERR("Window",
+                         "x11.egl path=fallback reason=%s fallback=glx step=surface",
+                         egl_->error());
+            releaseXWindow();
+            egl_->destroy();
+            egl_.reset();
+            gl_backend_ = GlBackend::Off;
+            if (!prepareGlx(cfg) || !createXWindow(cfg)) return false;
         }
-        if (!win_) {
-            fprintf(stderr, "[Window] XCreateWindow failed\n");
-            return false;
-        }
+        // 映射前先落一次确定像素，避免合成器缓存映射瞬间背后的画面。
+        XSetWindowBackground(dpy_, win_, hintBgPixel());
+        XClearWindow(dpy_, win_);
 
         // 关窗协议（WM_DELETE_WINDOW → Quit 事件）
         Atom del = XInternAtom(dpy_, "WM_DELETE_WINDOW", False);
@@ -440,10 +463,6 @@ public:
         // 的时机在映射通知之后。
         if (!cfg.hidden) applyWindowIcon();
 
-        if (cfg.gl && !createGlContext(cfg)) {
-            return false;
-        }
-
         // deferShow：留到首帧 swap 后由 showWindow() 映射，避免用户看到
         // 未映射/未初始化表面（WSLg 上表现为 ~1.3s 黑窗）
         if (!cfg.hidden && !cfg.deferShow) {
@@ -459,11 +478,20 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
-        if (cfg.hint && *cfg.hint) setHintText(cfg.hint);
         // 上下文绑定与映射解耦：延迟显示时也必须绑好，否则首帧无处可画
-        if (gl_ctx_ && !cfg.hidden) {
-            glXMakeCurrent(dpy_, win_, gl_ctx_);
+        if (cfg.gl && !cfg.hidden) {
+            makeCurrent();
         }
+        // 引导窗没有渲染循环，映射后必须主动呈现一帧不透明底色：否则合成器
+        // 会一直显示映射前的屏幕快照（桌面壁纸）。底色先于提示文字绘制，
+        // 文字才不会被随后的 swap 覆盖。
+        if (cfg.gl && !cfg.deferShow && !cfg.hidden) {
+            glClearColor(0x17 / 255.0f, 0x18 / 255.0f, 0x1A / 255.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            swapBuffers();
+            XSync(dpy_, False);
+        }
+        if (cfg.hint && *cfg.hint) setHintText(cfg.hint);
         return true;
     }
 
@@ -491,7 +519,8 @@ public:
         XFlush(dpy_);
     }
 
-    // 启动引导：X11 无现成控件，直接画一行。
+    // 启动引导：照 Win32 端的排版画——一句话拆主/副两行（22px/13px，行距
+    // 10px）居中成块，外圈内缩 16px 的 1px 圆角描边，配色取同一组值。
     // 画之前先按**实际文本**找字体：找到才画；找不到且文本是纯 ASCII 才退回
     // 核心字体；两者都不行就什么都不画。缺字形时绝不交给 X 去画方块。
     void setHintText(const char* text) override {
@@ -508,16 +537,23 @@ public:
     void redrawHint() {
         if (!dpy_ || !win_ || hint_.empty()) return;
         XClearWindow(dpy_, win_);
+        drawHintFrame();
 #ifdef MNP_HAVE_XFT
         // 每帧重开字体：引导窗只在启动期画一次，没必要为省这点开销寄存
         // XftFont 生命周期（窗口重建/DPI 变化时寄存反而容易漏释放）。
-        XftFont* xf = openFontForUtf8(dpy_, hint_.c_str(), 20.0);
-        if (xf) {
-            drawHintXft(xf);
-            XftFontClose(dpy_, xf);
+        std::string main, sub;
+        splitHintLines(hint_, main, sub);
+        XftFont* main_font = openFontForUtf8(dpy_, main.c_str(), 22.0);
+        XftFont* sub_font = (main_font && !sub.empty())
+                                ? openFontForUtf8(dpy_, sub.c_str(), 13.0)
+                                : nullptr;
+        if (main_font) {
+            drawHintXft(main_font, sub_font, main, sub);
         } else if (!hasNonAscii()) {
             drawHintCoreFont();
         }
+        if (sub_font) XftFontClose(dpy_, sub_font);
+        if (main_font) XftFontClose(dpy_, main_font);
 #else
         ensureHintGc();
         if (!hint_fs_tried_) {
@@ -538,38 +574,117 @@ public:
         XFlush(dpy_);
     }
 
+    // 一句话拆两档（与 Win32 splitHintText 同规则）：优先换行，其次中文逗号，
+    // 最后英文逗号+空格；没有分隔符就一行。
+    static void splitHintLines(const std::string& t, std::string& main,
+                               std::string& sub) {
+        main = t;
+        sub.clear();
+        std::string::size_type pos = t.find('\n');
+        std::string::size_type skip = 1;
+        if (pos == std::string::npos) {
+            pos = t.find("，");
+            skip = 3;  // UTF-8 全角逗号 3 字节
+        }
+        if (pos == std::string::npos) {
+            pos = t.find(", ");
+            skip = 2;
+        }
+        if (pos == std::string::npos) return;
+        main = t.substr(0, pos);
+        sub = t.substr(pos + skip);
+        while (!sub.empty() && (sub.front() == ' ' || sub.front() == '\t'))
+            sub.erase(sub.begin());
+        while (!main.empty() && main.back() == ' ') main.pop_back();
+    }
+
+    // 拖放区域暗示：与 Win32 一致，内缩 16px、圆角 12px、1px #33373D。
+    void drawHintFrame() {
+        GC gc = ensureHintGc();
+        if (!gc) return;
+        XSetForeground(dpy_, gc, allocRgb(0x33, 0x37, 0x3D));
+        const int inset = 16, radius = 12, d = radius * 2;
+        const int l = inset, t = inset;
+        const int r = win_w_ - inset - 1, b = win_h_ - inset - 1;
+        XDrawLine(dpy_, win_, gc, l + radius, t, r - radius, t);
+        XDrawLine(dpy_, win_, gc, l + radius, b, r - radius, b);
+        XDrawLine(dpy_, win_, gc, l, t + radius, l, b - radius);
+        XDrawLine(dpy_, win_, gc, r, t + radius, r, b - radius);
+        XDrawArc(dpy_, win_, gc, l, t, d, d, 90 * 64, 90 * 64);
+        XDrawArc(dpy_, win_, gc, r - d, t, d, d, 0, 90 * 64);
+        XDrawArc(dpy_, win_, gc, l, b - d, d, d, 180 * 64, 90 * 64);
+        XDrawArc(dpy_, win_, gc, r - d, b - d, d, d, 270 * 64, 90 * 64);
+        // 描边改过前景色，画完恢复成文字用的白色（无 Xft 的兜底路径共用 GC）。
+        XSetForeground(dpy_, gc, WhitePixel(dpy_, DefaultScreen(dpy_)));
+    }
+
+    // 取一个 RGB 像素：22/13px 字号与外圈描边都从这里取色。
+    unsigned long allocRgb(int r, int g, int b) {
+        Colormap cmap =
+            cmap_ ? cmap_ : DefaultColormap(dpy_, DefaultScreen(dpy_));
+        XColor c{};
+        c.red = (unsigned short)(r * 257);
+        c.green = (unsigned short)(g * 257);
+        c.blue = (unsigned short)(b * 257);
+        c.flags = DoRed | DoGreen | DoBlue;
+        if (XAllocColor(dpy_, cmap, &c)) return c.pixel;
+        return WhitePixel(dpy_, DefaultScreen(dpy_));
+    }
+
 #ifdef MNP_HAVE_XFT
-    // 白字居中：Xft 只管字形光栅化，颜色/绘制目标由 XRender 合成到窗口。
-    void drawHintXft(XftFont* xf) {
+    // 主句 #E8EAED、副句 #9AA0A6，两行居中成块。Xft 只管字形光栅化，
+    // 颜色/绘制目标由 XRender 合成到窗口。
+    void drawHintXft(XftFont* main_font, XftFont* sub_font,
+                     const std::string& main, const std::string& sub) {
         const int scr = DefaultScreen(dpy_);
         Visual* vis = vis_info_ ? vis_info_->visual : DefaultVisual(dpy_, scr);
         Colormap cmap = cmap_ ? cmap_ : DefaultColormap(dpy_, scr);
         XftDraw* draw = XftDrawCreate(dpy_, win_, vis, cmap);
         if (!draw) return;
-        XRenderColor white{0xffff, 0xffff, 0xffff, 0xffff};
-        XftColor color;
-        if (XftColorAllocValue(dpy_, vis, cmap, &white, &color)) {
+        XftColor c_main{}, c_sub{};
+        XRenderColor rm{0xE8 * 257, 0xEA * 257, 0xED * 257, 0xffff};
+        XRenderColor rs{0x9A * 257, 0xA0 * 257, 0xA6 * 257, 0xffff};
+        const bool ok_main = XftColorAllocValue(dpy_, vis, cmap, &rm, &c_main);
+        const bool ok_sub =
+            sub_font && XftColorAllocValue(dpy_, vis, cmap, &rs, &c_sub);
+        const int gap = 10;
+        const int main_h = main_font->ascent + main_font->descent;
+        const int sub_h = sub_font ? sub_font->ascent + sub_font->descent : 0;
+        const int block_h = main_h + (sub_h > 0 ? gap + sub_h : 0);
+        const int top = (win_h_ - block_h) / 2;
+        if (ok_main) {
             XGlyphInfo ext{};
-            XftTextExtentsUtf8(dpy_, xf, (const FcChar8*)hint_.c_str(),
-                               (int)hint_.size(), &ext);
+            XftTextExtentsUtf8(dpy_, main_font, (const FcChar8*)main.c_str(),
+                               (int)main.size(), &ext);
             const int tw = (int)ext.xOff;
             const int x = (win_w_ > tw) ? (win_w_ - tw) / 2 : 10;
-            const int y = win_h_ / 2 + xf->ascent / 2;
-            XftDrawStringUtf8(draw, &color, xf, x, y,
-                              (const FcChar8*)hint_.c_str(),
-                              (int)hint_.size());
-            XftColorFree(dpy_, vis, cmap, &color);
+            XftDrawStringUtf8(draw, &c_main, main_font, x,
+                              top + main_font->ascent,
+                              (const FcChar8*)main.c_str(), (int)main.size());
+            XftColorFree(dpy_, vis, cmap, &c_main);
+        }
+        if (ok_sub) {
+            XGlyphInfo ext{};
+            XftTextExtentsUtf8(dpy_, sub_font, (const FcChar8*)sub.c_str(),
+                               (int)sub.size(), &ext);
+            const int tw = (int)ext.xOff;
+            const int x = (win_w_ > tw) ? (win_w_ - tw) / 2 : 10;
+            XftDrawStringUtf8(draw, &c_sub, sub_font, x,
+                              top + main_h + gap + sub_font->ascent,
+                              (const FcChar8*)sub.c_str(), (int)sub.size());
+            XftColorFree(dpy_, vis, cmap, &c_sub);
         }
         XftDrawDestroy(draw);
     }
 #endif
 
     // 引导文字的 GC：显式取白色前景。XCreateGC 的默认前景是像素 0（黑），
-    // 而引导窗没有背景（background_pixmap=None，GL 未开画前是黑的），
-    // 不设前景会画出"黑底黑字"——文字确实画了，但用户只看到一块空白窗。
+    // 而引导窗映射后是确定的深灰底（CWBackPixel + 首帧底色），不设前景会
+    // 画出"黑底黑字"——文字确实画了，但用户只看到一块空白窗。
     GC ensureHintGc() {
         if (hint_gc_) return hint_gc_;
         hint_gc_ = XCreateGC(dpy_, win_, 0, nullptr);
+
         if (hint_gc_) {
             XSetForeground(dpy_, hint_gc_,
                            WhitePixel(dpy_, DefaultScreen(dpy_)));
@@ -613,6 +728,14 @@ public:
         //   ② 销毁 context（其仍引用 drawable，故须先于窗口）
         //   ③ 销毁 drawable（X 窗口）与 colormap
         //   ④ 释放本方分配的 XVisualInfo，最后 XCloseDisplay
+        if (egl_) {
+            // EGL：surface/context/display 一起回收（surface 引用 X 窗口，
+            // 必须先于 XDestroyWindow；vaapi 导入通道已在 Renderer::cleanup
+            // 先行销毁，这里的 terminate 不会把别人的显示关掉）。
+            egl_->destroy();
+            egl_.reset();
+            gl_backend_ = GlBackend::Off;
+        }
         if (gl_ctx_) {
             glXMakeCurrent(dpy_, None, nullptr);
         }
@@ -633,7 +756,7 @@ public:
             cmap_ = 0;
         }
         if (vis_info_) {
-            XFree(vis_info_);       // glXGetVisualFromFBConfig 分配，属本方
+            XFree(vis_info_);       // glXGetVisualFromFBConfig/XGetVisualInfo 分配
             vis_info_ = nullptr;
         }
         // 【修改73 根因修复】fbc_ 不可释放：
@@ -883,15 +1006,29 @@ public:
     }
 
     // ---------------- GL 上下文操作 ----------------
+    // 后端在 createWindow 时定档（EGL 默认 / GLX 回退），这里只做分派；
+    // 未建 GL 的场景（D3D11/Vulkan 后端）gl_backend_ 为 None，全部 no-op。
     void makeCurrent() override {
-        if (dpy_ && gl_ctx_) glXMakeCurrent(dpy_, win_, gl_ctx_);
+        if (gl_backend_ == GlBackend::Egl) {
+            egl_->makeCurrent();
+        } else if (dpy_ && gl_ctx_) {
+            glXMakeCurrent(dpy_, win_, gl_ctx_);
+        }
     }
 
     void swapBuffers() override {
-        if (dpy_ && gl_ctx_ && win_) glXSwapBuffers(dpy_, win_);
+        if (gl_backend_ == GlBackend::Egl) {
+            egl_->swapBuffers();
+        } else if (dpy_ && gl_ctx_ && win_) {
+            glXSwapBuffers(dpy_, win_);
+        }
     }
 
     void setSwapInterval(int interval) override {
+        if (gl_backend_ == GlBackend::Egl) {
+            egl_->setSwapInterval(interval);
+            return;
+        }
         if (!dpy_) return;
         // EXT（按 drawable）→ MESA（按当前上下文）；都没有 = 无 vsync 控制
         using PFN_glXSwapIntervalEXT = void (*)(Display*, GLXDrawable, int);
@@ -913,6 +1050,7 @@ public:
 
     void* getProcAddress(const char* name) override {
         if (!name) return nullptr;
+        if (gl_backend_ == GlBackend::Egl) return egl_->getProcAddress(name);
         return (void*)glXGetProcAddress((const GLubyte*)name);
     }
 
@@ -1018,9 +1156,30 @@ public:
     }
 
     // ---------------- GL 3.3 探测（PBuffer，不建可见窗口） ----------------
+    // 探测必须与实际渲染同后端：默认 EGL pbuffer；EGL 连上下文都建不起来时
+    // 才探测 GLX（此时 createWindow 也会同样回落，两边判据一致）。
     bool probeGl33() override {
         Display* dpy = XOpenDisplay(nullptr);
         if (!dpy) return false;
+
+        const char* glenv = std::getenv("MNP_X11_GL");
+        const bool force_glx = glenv && std::strcmp(glenv, "glx") == 0;
+        if (!force_glx) {
+            X11EglBackend egl;
+            const bool setup = egl.init(dpy) && egl.createContext(3, 3) &&
+                               egl.createPbufferSurface(32, 32);
+            if (setup) {
+                egl.makeCurrent();
+                const bool ok = logProbeVersion("egl");
+                egl.destroy();
+                XCloseDisplay(dpy);
+                return ok;
+            }
+            MNP_LOGD_OUT("Window", "x11.egl probe=fallback reason=%s fallback=glx",
+                         egl.error()[0] ? egl.error() : "unknown");
+            egl.destroy();
+        }
+
         bool ok = false;
         GLXFBConfig fbc = nullptr;
         GLXFBConfig* configs = nullptr;  // fbc 指向其中元素 → 数组最后统一释放
@@ -1056,13 +1215,7 @@ public:
             pb = glXCreatePbuffer(dpy, fbc, pb_attr);
             if (!pb || !glXMakeContextCurrent(dpy, pb, pb, ctx)) break;
 
-            const char* ver = (const char*)glGetString(GL_VERSION);
-            int major = 0, minor = 0;
-            if (mnpParseMajorMinor(ver, &major, &minor)) {
-                ok = (major > 3 || (major == 3 && minor >= 3));
-                MNP_LOGD_OUT("Window", "probe: OpenGL %d.%d (%s) -> %s", major,
-                             minor, ver, ok ? "OK" : "too old");
-            }
+            ok = logProbeVersion("glx");
             glXMakeContextCurrent(dpy, None, None, nullptr);
         } while (false);
         if (pb) glXDestroyPbuffer(dpy, pb);
@@ -1071,6 +1224,17 @@ public:
         // 内部指针释放，"double free or corruption (!prev)" 实测踩坑）
         if (configs) XFree(configs);
         XCloseDisplay(dpy);
+        return ok;
+    }
+
+    // 读当前上下文的 GL 版本并判定是否 >= 3.3（探测日志的唯一出处）。
+    static bool logProbeVersion(const char* backend) {
+        const char* ver = (const char*)glGetString(GL_VERSION);
+        int major = 0, minor = 0;
+        if (!mnpParseMajorMinor(ver, &major, &minor)) return false;
+        const bool ok = (major > 3 || (major == 3 && minor >= 3));
+        MNP_LOGD_OUT("Window", "probe: OpenGL %d.%d (%s) -> %s backend=%s",
+                     major, minor, ver, ok ? "OK" : "too old", backend);
         return ok;
     }
 
@@ -1099,6 +1263,85 @@ private:
     }
     static void trampCurrent(void* impl) {
         static_cast<X11WindowSystem*>(impl)->makeCurrent();
+    }
+
+    // GLX 回退准备：版本门槛 + FBConfig（含 visual）+ 3.3 Core 上下文。
+    // 上下文不依赖窗口，因此能在建窗之前完成——EGL 中途失败时可直接换后端重建。
+    bool prepareGlx(const WindowConfig& cfg) {
+        int glx_major = 0, glx_minor = 0;
+        if (!glXQueryVersion(dpy_, &glx_major, &glx_minor) ||
+            (glx_major < 1 || (glx_major == 1 && glx_minor < 3))) {
+            fprintf(stderr, "[Window] GLX %d.%d < 1.3 required\n", glx_major,
+                    glx_minor);
+            return false;
+        }
+        if (!chooseFbConfig()) {
+            fprintf(stderr, "[Window] no suitable GLX FBConfig\n");
+            return false;
+        }
+        if (!createGlContext(cfg)) return false;
+        gl_backend_ = GlBackend::Glx;
+        return true;
+    }
+
+    // 按已选定的 visual（EGL config 的 native visual 或 GLX FBConfig 的 visual）
+    // 建 X 窗口。EGL 回落 GLX 时需要重建窗口，故独立成函数。
+    bool createXWindow(const WindowConfig& cfg) {
+        int scr = DefaultScreen(dpy_);
+        int sw = DisplayWidth(dpy_, scr);
+        int sh = DisplayHeight(dpy_, scr);
+        XSetWindowAttributes swa;
+        memset(&swa, 0, sizeof(swa));
+        swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask |
+                         KeyReleaseMask | FocusChangeMask | ButtonPressMask |
+                         ButtonReleaseMask | PointerMotionMask;
+        // 必须给窗口一个确定的底色：background_pixmap=None 时，窗口在映射
+        // 瞬间的内容是"未定义"的，Deepin 等合成器会把映射前该区域的屏幕画面
+        // （桌面壁纸/背后窗口）缓存成窗口内容，表现为"窗口截到桌面背景"。
+        // GL 路径同样要设，首帧渲染会自然覆盖它。
+        swa.background_pixel = hintBgPixel();
+        swa.border_pixel = 0;
+
+        Window root = DefaultRootWindow(dpy_);
+        if (cfg.gl && vis_info_) {
+            swa.colormap = cmap_ = XCreateColormap(dpy_, root, vis_info_->visual,
+                                                   AllocNone);
+            swa.override_redirect = cfg.hidden ? True : False;
+            win_ = XCreateWindow(dpy_, root, (sw - win_w_) / 2,
+                                 (sh - win_h_) / 2, win_w_, win_h_, 0,
+                                 vis_info_->depth, InputOutput,
+                                 vis_info_->visual,
+                                 CWEventMask | CWColormap | CWBorderPixel |
+                                     CWOverrideRedirect | CWBackPixel,
+                                 &swa);
+        } else {
+            win_ = XCreateSimpleWindow(dpy_, root, (sw - win_w_) / 2,
+                                       (sh - win_h_) / 2, win_w_, win_h_, 0, 0,
+                                       hintBgPixel());
+            XSelectInput(dpy_, win_, swa.event_mask);
+        }
+        if (!win_) {
+            fprintf(stderr, "[Window] XCreateWindow failed\n");
+            return false;
+        }
+        return true;
+    }
+
+    // 丢弃窗口与 visual（不关 display）：EGL -> GLX 后端切换时重建窗口用。
+    void releaseXWindow() {
+        if (win_) {
+            XDestroyWindow(dpy_, win_);
+            win_ = 0;
+        }
+        if (cmap_) {
+            XFreeColormap(dpy_, cmap_);
+            cmap_ = 0;
+        }
+        if (vis_info_) {
+            XFree(vis_info_);
+            vis_info_ = nullptr;
+        }
+        fbc_ = nullptr;
     }
 
     bool chooseFbConfig() {
@@ -1224,6 +1467,10 @@ private:
 
     Display* dpy_ = nullptr;
     Window win_ = 0;
+    // GL 后端定档：Linux 默认 EGL，初始化/上下文/窗口表面任一失败回落 GLX。
+    enum class GlBackend { Off, Egl, Glx };
+    GlBackend gl_backend_ = GlBackend::Off;
+    std::unique_ptr<X11EglBackend> egl_;
     GLXFBConfig fbc_ = nullptr;
     XVisualInfo* vis_info_ = nullptr;
     Colormap cmap_ = 0;

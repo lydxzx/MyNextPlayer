@@ -19,6 +19,7 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>   // chmod：帧转储只给属主读写
+#include <dlfcn.h>      // GLX 上下文判定（libGL.so.1）
 #endif
 
 extern "C" {
@@ -30,6 +31,9 @@ extern "C" {
 }
 
 #include "../core/decoder/cuda_gfx.h"
+#ifndef _WIN32
+#include "../video/out/vaapi_egl.h"   // 【VAAPI 零拷贝】DRM_PRIME → EGLImage → GL 纹理
+#endif
 
 namespace jishi { namespace render {
 
@@ -469,6 +473,22 @@ bool Renderer::render(AVFrame* frame) {
             gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_);
             return true;
         }
+
+#ifndef _WIN32
+        // ════════════════════════════════════════════════════════
+        // 【VAAPI 零拷贝】AV_PIX_FMT_VAAPI：DRM_PRIME 平面直接导入成 GL 纹理，
+        // 消除每帧 av_hwframe_transfer_data 的同步回读 + CPU→GL 二次上传。
+        // 失败 ⇒ 置降级位并跳过本帧，管线下一帧改走同步 DtoH（不会不可播）。
+        // ════════════════════════════════════════════════════════
+        if (frame->format == AV_PIX_FMT_VAAPI) {
+            if (!uploadVaapiFrameEgl(frame)) {
+                interop_broke_ = true;
+                return false;
+            }
+            gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_);
+            return true;
+        }
+#endif
 
 #ifdef _WIN32
         // ════════════════════════════════════════════════════════
@@ -995,15 +1015,24 @@ bool Renderer::uploadCudaFrameZeroCopy(AVFrame* frame) {
     if (fw->sw_format != AV_PIX_FMT_NV12 && !is_p010) return false;
 
     // 确保 GL 侧纹理为对应位深双平面配置（首次或配置变化时重建）
-    gpu_renderer_ensure_config(&gpu_renderer_, frame->width, frame->height, 1,
-                               is_p010 ? 1 : 0, 0);
+    const int ten_bit = is_p010 ? 1 : 0;
+    if (frame->width != interop_cfg_w_ || frame->height != interop_cfg_h_ ||
+        ten_bit != interop_cfg_10bit_) {
+        // 配置变化 ⇒ 下面 ensure_config 会删旧纹理。旧纹理上还挂着 CUDA 资源时
+        // 直接删会让驱动持有失效的 GL 对象（换分辨率切台时崩溃/挂死）。
+        jishi::gfx::cuda_gfx_interop_invalidate();
+        interop_cfg_w_ = frame->width;
+        interop_cfg_h_ = frame->height;
+        interop_cfg_10bit_ = ten_bit;
+    }
+    gpu_renderer_ensure_config(&gpu_renderer_, frame->width, frame->height, 1, ten_bit, 0);
 
     unsigned tex_y = 0, tex_uv = 0, tex_u = 0, tex_v = 0;
     gpu_renderer_get_video_textures(&gpu_renderer_, &tex_y, &tex_uv, &tex_u, &tex_v);
     if (!tex_y || !tex_uv) return false;
 
-    // 纹理 ID 变化（重建）时重注册
-    if (!jishi::gfx::cuda_gfx_interop_registered(tex_y, tex_uv)) {
+    // 纹理 ID / 尺寸 / CUDA 上下文任一变化都要重注册
+    if (!jishi::gfx::cuda_gfx_interop_registered(tex_y, tex_uv, frame->width, frame->height)) {
         if (!jishi::gfx::cuda_gfx_interop_register(tex_y, tex_uv, frame->width, frame->height)) {
             return false;
         }
@@ -1014,6 +1043,87 @@ bool Renderer::uploadCudaFrameZeroCopy(AVFrame* frame) {
                                 mapColorRange((AVColorRange)frame->color_range),
                                 mapColorTRC((AVColorTransferCharacteristic)frame->color_trc));
     return jishi::gfx::cuda_gfx_interop_copy(frame);
+}
+
+#ifndef _WIN32
+// 当前线程的 GL 上下文是否来自 GLX。Mesa 的 GLX 上下文虽然 advertise
+// GL_OES_EGL_image，但消费 libEGL 创建的 EGLImage 会在驱动内部崩溃（实测
+// glEGLImageTargetTexture2DOES 处 SIGSEGV，不是可捕获的 GL 错误）。因此
+// VAAPI 直通只在 EGL 上下文下启用；GLX 必须在此处提前拒绝，保证安全回退。
+static bool currentGlContextIsGlx() {
+    void* h = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    typedef void* (*PFN_glXGetCurrentContext)(void);
+    PFN_glXGetCurrentContext fn =
+        (PFN_glXGetCurrentContext)dlsym(h, "glXGetCurrentContext");
+    const bool glx = (fn && fn() != nullptr);
+    dlclose(h);
+    return glx;
+}
+#endif
+
+// ─────────────────────────────────────────────────────
+// 【VAAPI 零拷贝】load 阶段探测：EGL dma-buf 导入 + GL_OES_EGL_image + VA 导出入口。
+// 探测失败 = 本机/本驱动不支持，解码器保持同步 DtoH；不影响可播性。
+// ─────────────────────────────────────────────────────
+bool Renderer::probeVaapiEglInterop() {
+    if (!use_gpu_ || use_vk_ || use_d3d11_) return false;
+    if (vaapi_egl_) return true;
+    ensureGlCurrent();   // 探测要查 GL 扩展、且后续绑定要求上下文在当前线程
+    if (currentGlContextIsGlx()) {
+        MNP_LOGW_ERR("GL", "vaapi.egl probe=fail reason=glx_frontend_unsupported");
+        return false;
+    }
+    mnpStartupProbeTick("vaapi_egl_probe_enter");
+    vaapi_egl_ = mnp_vaapi_egl_create();
+    mnpStartupProbeTick("vaapi_egl_probe_done");
+    return vaapi_egl_ != nullptr;
+}
+
+// ─────────────────────────────────────────────────────
+// 【VAAPI 零拷贝】HW 帧（AV_PIX_FMT_VAAPI）直采：
+// vaExportSurfaceHandle(DRM_PRIME_2) → EGLImage → glEGLImageTargetTexture2DOES，
+// 帧全程留在显存，不再 av_hwframe_transfer_data。NV12(R8+RG88) / P010(R16+GR16)。
+// ─────────────────────────────────────────────────────
+bool Renderer::uploadVaapiFrameEgl(AVFrame* frame) {
+    if (!vaapi_egl_ || !frame->hw_frames_ctx) return false;
+    AVHWFramesContext* fw = (AVHWFramesContext*)frame->hw_frames_ctx->data;
+    const bool is_p010 = (fw->sw_format == AV_PIX_FMT_P010LE ||
+                          fw->sw_format == AV_PIX_FMT_P010BE);
+    if (fw->sw_format != AV_PIX_FMT_NV12 && !is_p010) return false;
+
+    gpu_renderer_ensure_config(&gpu_renderer_, frame->width, frame->height, 1,
+                               is_p010 ? 1 : 0, 0);
+
+    unsigned tex_y = 0, tex_uv = 0, tex_u = 0, tex_v = 0;
+    gpu_renderer_get_video_textures(&gpu_renderer_, &tex_y, &tex_uv, &tex_u, &tex_v);
+    if (!tex_y || !tex_uv) return false;
+
+    // interop 路径不经 upload_frame，显式推送色彩参数（与 CUDA 路径同口径）
+    gpu_renderer_set_colorspace(&gpu_renderer_,
+                                mapColorSpace((AVColorSpace)frame->colorspace, frame->height),
+                                mapColorRange((AVColorRange)frame->color_range),
+                                mapColorTRC((AVColorTransferCharacteristic)frame->color_trc));
+
+    char err[192] = { 0 };
+    if (mnp_vaapi_egl_bind(vaapi_egl_, frame, tex_y, tex_uv,
+                           frame->width, frame->height, is_p010 ? 1 : 0,
+                           err, (int)sizeof(err)) != 0) {
+        // 只报首个失败原因；持续失败由模块内 30s 摘要限流，避免逐帧刷屏
+        static bool logged_fallback = false;
+        if (!logged_fallback) {
+            logged_fallback = true;
+            MNP_LOGW_ERR("GL", "vaapi.egl path=fallback reason=%s", err[0] ? err : "unknown");
+        }
+        return false;
+    }
+    static bool logged_ok = false;
+    if (!logged_ok) {
+        logged_ok = true;
+        MNP_LOGI_ERR("GL", "vaapi.egl path=zero-copy surface=%s info=\"%s\"",
+                     is_p010 ? "P010" : "NV12", mnp_vaapi_egl_info(vaapi_egl_));
+    }
+    return true;
 }
 
 // 【S2】首帧就绪后揭示窗口（跨平台）。幂等：未延迟或已揭示时直接返回。
@@ -1065,6 +1175,13 @@ void Renderer::cleanup() {
         jishi::gfx::cuda_gfx_shutdown_gl();
         // 【OpenGL 模式】清理 GPU 渲染器
         gpu_renderer_destroy(&gpu_renderer_);
+#ifndef _WIN32
+        // 【VAAPI 零拷贝】纹理已随 gpu_renderer_destroy 释放，再拆 EGL 导入通道
+        if (vaapi_egl_) {
+            mnp_vaapi_egl_destroy(vaapi_egl_);
+            vaapi_egl_ = nullptr;
+        }
+#endif
     } else {
         // 【软件模式】清理 SDL 资源
         if (rgb_buffer_) {

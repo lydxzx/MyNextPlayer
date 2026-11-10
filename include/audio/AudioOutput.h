@@ -199,6 +199,13 @@ private:
     std::atomic<long long> delivered_bytes_{0};   // 回调累计真实 PCM 字节（静音不计）
     std::atomic<bool>      aclock_underrun_{false};   // 最近一轮供数欠载（补了静音）
     std::atomic<long long> underrun_log_ms_{0};
+    // 【欠载限流/汇总】同一段欠载只报首条 + 每 5s 一条摘要，恢复时给总量。
+    // 旧实现 1s 窗口 + 只在 false→true 转换时打印，PCM 一有零星补齐就会
+    // 反复触发转换，实测 30s 内二十多条 0/2048，既刷屏又没有总量。
+    std::atomic<long long> underrun_begin_ms_{0};
+    std::atomic<int>       underrun_events_{0};
+    std::atomic<int>       underrun_suppressed_{0};
+    std::atomic<long long> diag_last_ms_{0};   // 回调侧 diag 上报节流（250ms）
     std::atomic<bool>      aclock_valid_{false};
     std::atomic<long long> aclock_anchor_bytes_{0};
     std::atomic<double>    aclock_pts_{0.0};

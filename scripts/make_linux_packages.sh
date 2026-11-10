@@ -153,11 +153,30 @@ printf '%s\n' "$PRIVATE" | while read -r f; do
     install -m 644 "$f" "$STAGE$INSTALL_DIR/lib/$(basename "$f")"
 done
 
+# libva 的 X11 display 后端由 libva 在运行时 dlopen，不会出现在 ldd 闭包里，
+# 必须显式随包，否则 X11 display 方式初始化 VAAPI 时找不到 libva-x11.so.2。
+lvx11="$(readlink -f "$LIB_PATH/libva-x11.so.2" 2>/dev/null || true)"
+if [ -n "$lvx11" ] && [ -f "$lvx11" ]; then
+    install -m 644 "$lvx11" "$STAGE$INSTALL_DIR/lib/$(basename "$lvx11")"
+    ln -sf "$(basename "$lvx11")" "$STAGE$INSTALL_DIR/lib/libva-x11.so.2"
+fi
+
 # 启动包装：私有目录置于搜索路径最前，其余保持调用方原有设置
 cat > "$STAGE/usr/bin/$NAME" <<EOF
 #!/bin/sh
 LD_LIBRARY_PATH="$INSTALL_DIR/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export LD_LIBRARY_PATH
+# 随包不自带 fontconfig 配置文本，委托发行版配置（引导窗提示/字幕字体需要）
+if [ -r /etc/fonts/fonts.conf ]; then
+    FONTCONFIG_FILE=/etc/fonts/fonts.conf
+    export FONTCONFIG_FILE
+fi
+# libva 随包私有，但厂商驱动由目标机提供：私有 libva 的默认搜索目录是构建
+# 前缀，这里显式指向发行版驱动目录（调用方已设置时以其为准）。
+if [ -z "\${LIBVA_DRIVERS_PATH:-}" ] && [ -d /usr/lib/x86_64-linux-gnu/dri ]; then
+    LIBVA_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
+    export LIBVA_DRIVERS_PATH
+fi
 exec "$INSTALL_DIR/bin/jishi_player" "\$@"
 EOF
 chmod 755 "$STAGE/usr/bin/$NAME"
@@ -217,10 +236,13 @@ Section: video
 Priority: optional
 Description: 轻量视频播放器（自带私有依赖，无需预装 FFmpeg/libass/SDL2）
  随包携带 FFmpeg、libass、freetype、harfbuzz、fribidi、fontconfig、expat、
- SDL2、dav1d、libpng、zlib、brotli、xz、bz2、OpenSSL 等到 $INSTALL_DIR/lib，
+ SDL2、dav1d、libpng、zlib、brotli、xz、bz2、OpenSSL、libva 等到 $INSTALL_DIR/lib，
  运行时由 /usr/bin/$NAME 包装定位。仅依赖 glibc（>= $GLIBC_FLOOR）、libgcc-s1、
- libstdc++6 与 GL/Vulkan 驱动侧库。
-Depends: libc6 (>= $GLIBC_FLOOR), libgcc-s1, libstdc++6, libgl1, libglx0, libopengl0, libvulkan1
+ libstdc++6 与 GL/Vulkan/VA-API 驱动侧库。
+ VA-API 的厂商驱动（iHD/radeonsi）由目标机提供，以便与内核和 GPU 匹配：
+ Intel 显卡需 intel-media-va-driver（Deepin 为 intel-media-va-driver-non-free）；
+ NVDEC 走 NVIDIA 驱动运行时 dlopen libcuda.so.1，不随包携带 CUDA。
+Depends: libc6 (>= $GLIBC_FLOOR), libgcc-s1, libstdc++6, libgl1, libglx0, libopengl0, libvulkan1, libdrm2, intel-media-va-driver | intel-media-va-driver-non-free
 EOF
 
 # 文件校验和（dpkg -V / dpkg --verify 可用；路径不带 ./ 前缀）
@@ -312,7 +334,7 @@ build_rpm() {
         return 1
     fi
     local top="$WORK/rpmbuild"
-    mkdir -p "$top"/{BUILD,BUILDROOT,RPM,SOURCES,SPECS,SRPMS}
+    mkdir -p "$top"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
     # Requires 交给 rpm 的自动依赖生成：按 ELF NEEDED 生成 soname 依赖
     # （libc.so.6(GLIBC_2.35)(64bit)、libGL.so.1()(64bit) 等），比手写包名精确。
     cat > "$top/SPECS/$NAME.spec" <<EOF
@@ -332,8 +354,9 @@ SDL2、dav1d、libpng、zlib、brotli、xz、bz2、OpenSSL 等到 $INSTALL_DIR/l
 %install
 mkdir -p %{buildroot}
 cp -a "$STAGE/opt" %{buildroot}/
-cp -a "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/usr/share/icons" \
-      "$STAGE/usr/share/doc" %{buildroot}/usr/
+mkdir -p %{buildroot}/usr
+cp -a "$STAGE/usr/bin" %{buildroot}/usr/
+cp -a "$STAGE/usr/share" %{buildroot}/usr/
 
 %files
 $INSTALL_DIR
@@ -348,7 +371,8 @@ EOF
     rpmbuild --define "_topdir $top" --define "_binary_payload w9.xzdio" \
              -bb "$top/SPECS/$NAME.spec" >/dev/null
     local built
-    built="$(ls "$top/RPM"/*.rpm | head -1)"
+    built="$(find "$top/RPMS" -name '*.rpm' | head -1)"
+    [ -n "$built" ] || { echo "[rpm] rpmbuild 未产出包" >&2; return 1; }
     local out="$OUTDIR/${NAME}-${FULLVER}-1.x86_64.rpm"
     cp "$built" "$out"
     echo "RPM=$out"

@@ -34,6 +34,7 @@ extern "C" {
     #include <libavutil/hwcontext.h>     // 【#41】AVHWFramesContext：解码表面池自报
     #include <libavutil/imgutils.h>     // 【#41】av_image_get_buffer_size：表面字节数必须
                                         // 按色度子采样算，不能把分量位深直接相加
+    #include <libavutil/pixdesc.h>      // av_get_pix_fmt_name：降级日志写格式名
 }
 // 【第9章 R 项 / P1】GL 覆盖层/探测函数的 extern 声明原来就写在这个文件里（上面那段），
 // 管线因此能直接拿 GL 私件当 ctx 调用。声明已收进 include/render/gl_overlay.h，
@@ -333,6 +334,7 @@ bool AsyncPipeline::load(const std::string& path) {
     MNP_LOGD_STREAM_OUT("Config", "interop health reset (was_broken=" <<
                     (renderer_.cudaInteropBroken() ? "1" : "0") << ")");
     renderer_.resetInteropHealth();
+    interop_downgrade_logged_ = false;      // 每个源允许报一次真实降级原因
     seek_coord_.seek_done_flag_.store(0);   // 【修改394a】随迁
     audio_flush_req_.store(false);
 
@@ -341,6 +343,17 @@ bool AsyncPipeline::load(const std::string& path) {
     if (renderer_ready_) {
         if (video_queue_) video_queue_->reopen();
         if (audio_packet_queue_) audio_packet_queue_->reopen();
+        // 【切台·会话级调优复位】4K 收紧过的队列容量/高级优化标志不能带进
+        // 新频道：从 4K HEVC(8 帧/5 帧) 切到 1080p 后仍按 4K 的上限调优，
+        // 队列偏浅会让 demux 预取不足（音频包同样被节流）；反向从 1080p
+        // 切到 4K 则要重新由 initVideoDecoderRest 按新分辨率收紧。
+        // 这里回到会话默认值，随后的 init 会按新片重新决定。
+        advanced_optimization_enabled_ = false;
+        is_4k_resolution_ = false;
+        sw_prefill_cap_ = 0;
+        queue_capacity_max_ = lowlat_ ? 3 : 30;
+        queue_capacity_target_ = 0;
+        if (video_queue_) video_queue_->setCapacity(lowlat_ ? 3 : 30);
         stop_done_ = false;
         user_quit_.store(false, std::memory_order_relaxed);
         ffwd_stalled_.store(false, std::memory_order_relaxed);
@@ -579,6 +592,51 @@ bool AsyncPipeline::load(const std::string& path) {
     }
     time_base_ = video_decoder_.get_time_base();
 
+    // 【同适配器零拷贝】Linux 自动硬解优先级是 CUDA→VAAPI；混合显卡机器
+    // 默认 GL 落在 Intel（Mesa），CUDA 却在 NVIDIA ⇒ cross_adapter，interop
+    // probe 直接失败（实测 ret=219），传输降为 pinned/CPU。渲染器此时已就绪，
+    // 按 GL 厂商复核一次：GL 在 Intel/AMD 就把 AUTO 硬解切到 VAAPI（同卡，
+    // VAAPI/EGLImage 仍走 mode 2 零拷贝）；GL 在 NVIDIA 才保留 CUDA。
+    // 显式 --hwdec 不改，尊重用户选择（只由上面的 cross_adapter 告警说明代价）。
+#ifndef _WIN32
+    if (!headless_ && renderer_ready_ &&
+        video_decoder_.getPreferredHwBackend() == jishi::core::HwBackend::AUTO &&
+        video_decoder_.isHardwareDecoding()) {
+        const std::string glv = gpuVendorOf(renderer_.gpuRendererName());
+        std::string hwv = gpuVendorOf(video_decoder_.hwAdapterName());
+        // CUDA 上下文的首帧前 hwAdapterName 可能尚未就绪：后端本身就是
+        // NVIDIA 的稳定判据，别因空串跳过同适配器修正。
+        if (hwv.empty() &&
+            video_decoder_.getActiveHwBackend() == jishi::core::HwBackend::CUDA) {
+            hwv = "nvidia";
+        }
+        if (!glv.empty() && !hwv.empty() && glv != hwv) {
+            const auto orig = video_decoder_.getActiveHwBackend();
+            const auto want = (glv == "nvidia")
+                                  ? jishi::core::HwBackend::CUDA
+                                  : jishi::core::HwBackend::VAAPI;
+            if (want != orig) {
+                MNP_LOGI_STREAM_OUT("Decoder",
+                    "hwdec.same_adapter from=" << jishi::core::hwBackendName(orig)
+                    << " to=" << jishi::core::hwBackendName(want)
+                    << " gl_vendor=" << glv);
+                video_decoder_.setPreferredHwBackend(want);
+                bool ok = video_decoder_.init(video_stream_index_, fmt_ctx);
+                if (!ok || !video_decoder_.isHardwareDecoding()) {
+                    video_decoder_.setPreferredHwBackend(orig);
+                    ok = video_decoder_.init(video_stream_index_, fmt_ctx);
+                    MNP_LOGW_STREAM_ERR("Decoder",
+                        "hwdec.same_adapter state=failed backend="
+                        << jishi::core::hwBackendName(want)
+                        << " -> restore=" << jishi::core::hwBackendName(orig));
+                }
+                video_decoder_.setPreferredHwBackend(jishi::core::HwBackend::AUTO);
+                time_base_ = video_decoder_.get_time_base();
+            }
+        }
+    }
+#endif
+
     if (!initVideoDecoderRest(fmt_ctx)) {
         return false;
     }
@@ -625,26 +683,72 @@ bool AsyncPipeline::load(const std::string& path) {
         bool use_gpu = !headless_ && renderer_.gpuPathActive();
         int tmode = 0;
         bool is_d3d11_backend = false;
+        bool is_vaapi_backend = false;
         // 【解码路径可观测】D3D11 的 sw_format 要首帧才读得到，此时若 interop 能力
         // 在，mode 0 只是**暂定**——标记出来，日志就别写 SYNC-CPU 冒充终态
         bool d3d11_negotiation_pending = false;
+        bool vaapi_negotiation_pending = false;
+        bool cuda_negotiation_pending = false;
         if (video_decoder_.isHardwareDecoding() &&
             video_decoder_.getActiveHwBackend() == jishi::core::HwBackend::CUDA) {
             if (!headless_ && use_gpu) {
                 // 提取 FFmpeg 的 CUDA 上下文/流，GL 当前线程上探测 interop
                 jishi::gfx::cuda_gfx_set_context(video_decoder_.getHwDeviceCtx());
                 const char* fi = mnp_env("MNP_FORCE_INTEROP");
-                bool force_interop = (fi && strcmp(fi, "1") == 0);
-                int swfmt_ok = 0;
-                {
-                    int sf = video_decoder_.getHwSwFormat();
-                    swfmt_ok = (sf == AV_PIX_FMT_NV12 ||
-                                sf == AV_PIX_FMT_P010LE || sf == AV_PIX_FMT_P010BE);
-                }
-                if (force_interop || (swfmt_ok && renderer_.probeCudaInterop())) {
+                const bool force_interop = (fi && strcmp(fi, "1") == 0);
+                // MNP_NO_INTEROP=1 是 A/B 开关：协商期直接关掉零拷贝（落 pinned）。
+                const char* ni = mnp_env("MNP_NO_INTEROP");
+                const bool no_interop = (ni && strcmp(ni, "1") == 0);
+                // load 阶段 hw_frames_ctx 尚未挂载（FFmpeg 首帧才协商格式），
+                // sf 在这里通常是 NONE。探测只注册一张 4x4 纹理，代价可忽略。
+                const int sf = video_decoder_.getHwSwFormat();
+                const bool swfmt_ok = (sf == AV_PIX_FMT_NV12 ||
+                                       sf == AV_PIX_FMT_P010LE || sf == AV_PIX_FMT_P010BE);
+                const bool probe_ok = no_interop ? false : renderer_.probeCudaInterop();
+                const bool pinned_ok = jishi::gfx::cuda_gfx_pinned_available();
+                if (force_interop) {
+                    // 诊断开关：即使探测失败也强制 interop（首帧注册失败会降级）
                     tmode = 2;
-                } else if (jishi::gfx::cuda_gfx_pinned_available()) {
+                } else if (probe_ok) {
+                    // 同卡即乐观开启零拷贝：探测成功说明 GL 纹理能被 CUDA 注册。
+                    // 真实 sw_format 与首帧注册结果由 postProcessHwFrame 确认一次：
+                    // 支持 NV12/P010 且注册成功保持 2，否则降 1（pinned）。
+                    video_decoder_.setInteropAvailable(true);
+                    video_decoder_.setPassthroughTarget(2);
+                    if (swfmt_ok) {
+                        tmode = 2;
+                    } else {
+                        tmode = 0;   // 待首帧确认，别谎报 SYNC-CPU
+                        cuda_negotiation_pending = true;
+                    }
+                } else if (pinned_ok) {
                     tmode = 1;
+                }
+                if (!probe_ok) {
+                    // 协商失败诊断：CUDA 驱动返回码 + GL 侧与 CUDA 侧设备名/厂商，
+                    // cross_adapter=1 表示解码卡与渲染卡不同厂商（跨卡必然注册失败）。
+                    const std::string cuda_dev = video_decoder_.hwAdapterName();
+                    const std::string gl_dev = renderer_.gpuRendererName();
+                    const std::string v_cuda = gpuVendorOf(cuda_dev),
+                                      v_gl = gpuVendorOf(gl_dev);
+                    const bool cross_adapter =
+                        (!v_cuda.empty() && !v_gl.empty() && v_cuda != v_gl);
+                    MNP_LOGW_STREAM_ERR("GL", "cuda.interop state="
+                        << (no_interop ? "disabled" : "unavailable")
+                        << " reason=" << (no_interop ? "no_interop_env" : "probe_failed")
+                        << " ret=" << jishi::gfx::cuda_gfx_last_gl_interop_error()
+                        << " ctx_ready=" << (jishi::gfx::cuda_gfx_context_ready() ? 1 : 0)
+                        << " swfmt=" << sf
+                        << " cuda_dev=\"" << cuda_dev << "\""
+                        << " cuda_vendor=" << (v_cuda.empty() ? "unknown" : v_cuda.c_str())
+                        << " gl_dev=\"" << gl_dev << "\""
+                        << " gl_vendor=" << (v_gl.empty() ? "unknown" : v_gl.c_str())
+                        << " cross_adapter=" << (cross_adapter ? 1 : 0)
+                        << " -> 零拷贝不可用，落 "
+                        << (tmode == 1 ? "pinned 异步 DtoH" : "同步 DtoH"));
+                } else if (cuda_negotiation_pending) {
+                    MNP_LOGD_STREAM_OUT("GL", "cuda.interop state=pending ret=0"
+                                    << " cross_adapter=0 -> 首帧确认 sw_format 与注册结果");
                 }
             } else if (headless_) {
                 // 【修改324】headless 也必须先绑定 CUDA 上下文：pinned_available()
@@ -716,6 +820,33 @@ bool AsyncPipeline::load(const std::string& path) {
 #endif
             is_d3d11_backend = true;
         }
+        // ── 【VAAPI 零拷贝】Linux：DRM_PRIME → EGLImage → GL 纹理 ──
+        // 与 D3D11 同形：load 阶段 sw_format 可能还读不到（hw_frames_ctx 首帧
+        // 才挂载），这里先只宣告"能力可用"，由 postProcessHwFrame 首帧补 0→2。
+        // 探测失败（缺 EGL dma-buf / GL_OES_EGL_image / VA 导出入口）⇒ 保持 SYNC-CPU。
+        else if (video_decoder_.isHardwareDecoding() &&
+                 video_decoder_.getActiveHwBackend() == jishi::core::HwBackend::VAAPI) {
+#ifndef _WIN32
+            if (!headless_ && use_gpu && !renderer_.usingD3D11()) {
+                const char* ni = mnp_env("MNP_NO_INTEROP");
+                const bool no_interop = (ni && strcmp(ni, "1") == 0);
+                const int sf = video_decoder_.getHwSwFormat();
+                const bool swfmt_ok = (sf == AV_PIX_FMT_NV12 ||
+                                       sf == AV_PIX_FMT_P010LE || sf == AV_PIX_FMT_P010BE);
+                const bool avail = !no_interop && renderer_.probeVaapiEglInterop();
+                MNP_LOGD_STREAM_OUT("GL", "vaapi.interop no_interop=" << no_interop
+                                  << " avail=" << avail << " swfmt=" << sf
+                                  << " swfmt_ok=" << swfmt_ok);
+                if (avail) {
+                    video_decoder_.setInteropAvailable(true);
+                    video_decoder_.setPassthroughTarget(2);
+                    vaapi_negotiation_pending = true;
+                }
+                if (avail && swfmt_ok) tmode = 2;
+            }
+#endif
+            is_vaapi_backend = true;
+        }
         video_decoder_.setTransferMode(tmode);
         const char* mode_names[] = {"SYNC-CPU", "PINNED-ASYNC", "GL-INTEROP(zero-copy)",
                                     "HW-DIRECT(same-API)"};
@@ -732,12 +863,22 @@ bool AsyncPipeline::load(const std::string& path) {
             if (tmode == 0 && d3d11_negotiation_pending) dname = "待首帧协商(pending)";
             MNP_LOGD_STREAM_OUT("Pipeline", "D3D11 transfer mode: " << tmode
                             << " (" << dname << ")");
+        } else if (is_vaapi_backend) {
+            // VAAPI 的 mode 0 同样可能是"待首帧定档"，别写成 SYNC-CPU 冒充终态
+            const char* vname = (tmode == 2) ? "VAAPI-GL-INTEROP(zero-copy)"
+                                             : mode_names[tmode];
+            if (tmode == 0 && vaapi_negotiation_pending) vname = "待首帧协商(pending)";
+            MNP_LOGD_STREAM_OUT("Pipeline", "VAAPI transfer mode: " << tmode
+                            << " (" << vname << ")");
         } else if (video_decoder_.isHardwareDecoding()) {
             // 【解码路径可观测】软解不再打这一行：没有 HW 帧就没有"传输模式"，
             // 而无条件打 "CUDA transfer mode: 0" 会让一次纯 CPU 解码的会话
             // 看起来像在用什么 CUDA——正是这类误导让人把日志读反。
+            // CUDA 的 mode 0 也可能是"同卡已登记 interop、待首帧确认"，别冒充 SYNC-CPU。
+            const char* cname = (tmode == 2) ? "GL-INTEROP(zero-copy)" : mode_names[tmode];
+            if (tmode == 0 && cuda_negotiation_pending) cname = "待首帧协商(pending)";
             MNP_LOGD_STREAM_OUT("Pipeline", "CUDA transfer mode: " << tmode
-                            << " (" << mode_names[tmode] << ")");
+                            << " (" << cname << ")");
         }
     }
 
@@ -746,6 +887,18 @@ bool AsyncPipeline::load(const std::string& path) {
         initSubtitleRenderer();
     }
     detectLiveStream(path, fmt_ctx);
+    // 【直播边界】从 2x VOD 切到直播时，上一场的 speed_ 不能带进来：
+    // 直接复位有效速度（不写配置，保留用户对 VOD 的倍速偏好）。
+    if (is_live_stream_) {
+        const double cur = speed_.load(std::memory_order_relaxed);
+        if (std::fabs(cur - 1.0) > 0.001) {
+            speed_.store(1.0, std::memory_order_relaxed);
+            audio_output_.setSpeed(1.0f);
+            MNP_LOGI_OUT("Pipeline",
+                         "speed.forced value=1.00 reason=live_stream from=%.2f",
+                         cur);
+        }
+    }
 
     // 【P4】网络韧性：记录源 URL + 网络源判定（重连条件）
     source_url_ = path;
@@ -819,6 +972,21 @@ void AsyncPipeline::start() {
     // 【修改343】墙钟回退原点随新会话重锚：无音频片源走 wallMediaClock()，
     // 沿用上一场的原点会把 diff 直接拉成"负十几秒"⇒ 连续丢帧、几秒钟播完整部片子。
     demux_wall_origin_ms_.store(0, std::memory_order_relaxed);   // 【修改389d】原子化
+    // 【切台与 seek 语义对齐】新会话是一个新的媒体原点：上一片的 seek 落点偏移、
+    // 落点帧标记、缓冲终点都不能继承。旧实现只清 first_audio/first_video PTS，
+    // clock_offset_ 仍是上一片的 seek 目标（进度/节流/门控比较全用绝对量），
+    // 而 seek_landing_known_/seek_landing_pts_ 残留会让新片首帧走"落点直显"、
+    // 首个音频帧被当成陈旧门控——这正是"切到 4K 频道后音画不同步，暂停几分钟
+    // 再恢复（live smart-seek 会做同一组复位）反而正常"的来源。
+    clock_offset_.store(0.0, std::memory_order_relaxed);
+    clock_epoch_.fetch_add(1, std::memory_order_acq_rel);   // 暂停冻结秒/旧锚点作废
+    demux_buffered_pts_.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
+    seek_landing_pts_.store(-1.0, std::memory_order_relaxed);
+    last_seek_landing_sec_.store(-1.0, std::memory_order_relaxed);
+    seek_landing_pending_frame_ = false;
+    seek_landing_out_ = true;
+    audio_decoder_.setTrimUntil(-1.0);
+    video_decoder_.setSkipNonRef(false);
     // 【修改345】换台也是一次"新会话"：允许首帧再次弹启动 OSD。
     // 旧标志只在进程内第一次置真，换台前 load() 刚清掉 OSD 事件，于是
     // 顶部播放图标/时间要等用户按空格才回来（用户实测"切频道后 OSD 丢失"）。
@@ -828,6 +996,11 @@ void AsyncPipeline::start() {
     // 【修改353】换台/重载也要清已解码 PCM：只 reopen 压缩包队列时，上一频道
     // 残留的 0.5~1s 音频会先播出来，并把起播锚点带偏（实测 δ 143~395ms）。
     if (audio_queue_) audio_queue_->clear();
+    // 【切台 vs 暂停语义】pause 只 cork、保留设备内未播样本（恢复要连续）；
+    // 换台是新内容，设备里上一频道的 ~40ms PCM 必须在起播前丢弃，否则新
+    // 频道的音频时钟从 0 起算、耳朵先听到旧频道的尾巴 ⇒ 恒定音画偏差。
+    // 这里无条件 flush（设备未开时是 no-op；只影响新会话起播，不动暂停路径）。
+    audio_output_.flushDevice();
     {
         // 【复审修复】与 stop() 同锁：若宿主已在 start 之前请求停止，
         // 这里不能把 running_ 再翻回 true（否则 stop 的 join 永不返回）。
@@ -841,6 +1014,9 @@ void AsyncPipeline::start() {
         running_ = true;
     }
     pause_.paused_ = false;
+    // 【诊断会话边界】从这里到 stop() 才是"有播放会话"；load 间隙的
+    // 2~5s 网络打开不计停摆（否则每次慢切台都误落一张 video_stall）。
+    jishi::pipeline::diag::set_session_active(true);
     first_audio_pts_ = AV_NOPTS_VALUE;
     first_video_pts_ = AV_NOPTS_VALUE;
     video_baseline_has_audio_ = false;
@@ -860,6 +1036,10 @@ void AsyncPipeline::start() {
     gate_arm_seq_.store(display_seq_.load(std::memory_order_relaxed),
                         std::memory_order_relaxed);
     headless_gate_timeout_.store(false, std::memory_order_relaxed);
+    // 【切台关键帧门】新会话首个视频包可能落在半 GOP：先等关键帧再喂解码器。
+    video_wait_key_ = video_stream_index_ >= 0;
+    video_skip_pkts_ = 0;
+    video_wait_key_start_ms_ = 0;
 
     // 【P4】低延迟模式：跳非参考帧环路滤波（解码提速，画质略降）
     if (lowlat_) {
@@ -909,7 +1089,15 @@ void AsyncPipeline::start() {
             }
             double sp = cfg.getDouble("speed", 1.0);
             if (sp > 0.05 && sp < 4.05 && std::fabs(sp - 1.0) > 0.01) {
-                setSpeed(sp);
+                // 【直播边界】直播没有"未来数据"可追赶：2x 只会把已解码
+                // 音频/视频耗尽后失步。配置里的倍速是给 VOD 的偏好，不能
+                // 套到直播上；本会话强制 1x，配置值保留，下一条 VOD 再恢复。
+                if (is_live_stream_) {
+                    MNP_LOGD_STREAM_OUT("Pipeline",
+                        "speed.restore skipped reason=live_stream saved=" << sp);
+                } else {
+                    setSpeed(sp);
+                }
             }
             // 字幕字号缩放统一在 SubtitleRenderer::applyStyleOverrides 处理
             // （subtitle.font_scale 为规范键，subtitle_scale 仅作兼容别名），
@@ -1207,6 +1395,7 @@ void AsyncPipeline::stop() {
     }
     stop_done_ = true;
     stop_requested_ = true;
+    jishi::pipeline::diag::set_session_active(false);
     // 停止后不再让宿主读本管线；回退到状态 map（仍可读最后快照）。
     mnp_ctl_set_state_provider(mnp_ctl_default(), nullptr, nullptr);
     running_ = false;
@@ -1229,11 +1418,17 @@ void AsyncPipeline::stop() {
     }
 
     // 【P3.6】退出时持久化用户设置（音量/视图模式/倍速）
-    {
+    // 测试/门禁进程禁止写用户配置：e2e 会切 2x/0.5x 验证功能，若落盘会把
+    // 下一条真实播放带进 2x（MNP_NO_CONFIG_SAVE=1 由 ctest/回归脚本设置）。
+    if (!mnp_env("MNP_NO_CONFIG_SAVE")) {
         auto& cfg = jishi::config::ConfigManager::getInstance();
         cfg.setInt("volume", volume_);
         cfg.setInt("view_mode", renderer_.getViewMode());
-        cfg.setDouble("speed", speed_);
+        // 直播会话的有效速度被强制 1x；不能把它写回配置，否则用户给 VOD
+        // 设的 2x 偏好会被一次直播退出抹掉。
+        if (!is_live_stream_) {
+            cfg.setDouble("speed", speed_);
+        }
         if (cfg.save()) {
             MNP_LOGD_STREAM_OUT("Config", "config.saved path=" << cfg.getConfigPath());
         }
@@ -1373,6 +1568,7 @@ void AsyncPipeline::resumePlayback() {
 void AsyncPipeline::stopPlayback() {
     running_ = false;
     pause_.paused_ = false;
+    jishi::pipeline::diag::set_session_active(false);
     audio_output_.stop();
 }
 
@@ -1608,8 +1804,10 @@ void AsyncPipeline::revealWindow() {
 // 本函数只结束当前会话；列表/下一条 URL 由宿主决定（内核不持有）。
 // ===================================================================
 void AsyncPipeline::requestStopPlayback() {
+    MNP_LOGD_OUT("Media", "playback.stop requested");
     pause_.paused_ = false;
     running_ = false;
+    jishi::pipeline::diag::set_session_active(false);
     audio_output_.stop();
 }
 
@@ -1631,6 +1829,24 @@ void AsyncPipeline::requestRepaint() {
 void AsyncPipeline::setSpeed(double speed) {
     if (speed < 0.25) speed = 0.25;
     if (speed > 4.0) speed = 4.0;
+    // 【直播边界】直播流的时间轴只到 live edge，没有可 2x 消耗的余量：
+    // 强行变速会让音频先耗尽 PCM、时钟冻结，画面随后失步。速度命令在直播
+    // 一律忽略（只允许 1x）；配置里的倍速保留给下一条 VOD。
+    if (is_live_stream_ && std::fabs(speed - 1.0) > 1e-6) {
+        static long long last_log_ms = 0;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const long long now_ms =
+            (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (now_ms - last_log_ms >= 30000) {
+            MNP_LOGI_OUT("Pipeline",
+                         "speed.ignored reason=live_stream requested=%.2f",
+                         speed);
+            last_log_ms = now_ms;
+        }
+        showOsd("直播流不支持倍速", 1500, 1);
+        return;
+    }
     if (std::fabs(speed - speed_) < 0.001) {
         return;
     }
@@ -2448,6 +2664,8 @@ void AsyncPipeline::detectLiveStream(const std::string& path, AVFormatContext* f
         path.find("rtmp://") != std::string::npos ||
         path.find("rtmps://") != std::string::npos) {
         is_live_stream_ = true;
+        MNP_LOGI_OUT("Pipeline",
+                     "live.state live=1 boundary=rtsp_rtmp");
         return;
     }
 
@@ -2457,6 +2675,11 @@ void AsyncPipeline::detectLiveStream(const std::string& path, AVFormatContext* f
         AVDictionaryEntry* entry = av_dict_get(fmt_ctx->metadata, "playlist_type", nullptr, 0);
         if (!entry || strcmp(entry->value, "VOD") != 0) {
             is_live_stream_ = true;
+            MNP_LOGI_OUT("Pipeline",
+                         "live.state live=1 boundary=hls_no_endlist");
+        } else {
+            MNP_LOGI_OUT("Pipeline",
+                         "live.state live=0 boundary=hls_vod_endlist");
         }
         return;
     }
@@ -2464,6 +2687,11 @@ void AsyncPipeline::detectLiveStream(const std::string& path, AVFormatContext* f
     double duration = fmt_ctx->duration / AV_TIME_BASE;
     if (duration <= 0 || duration > 3600 * 24) {
         is_live_stream_ = true;
+        MNP_LOGI_OUT("Pipeline",
+                     "live.state live=1 boundary=duration_unknown_or_over_24h");
+    } else {
+        MNP_LOGI_OUT("Pipeline",
+                     "live.state live=0 boundary=duration_known");
     }
 }
 
@@ -2924,6 +3152,11 @@ void AsyncPipeline::demuxLoop() {
     // 帧率节制参数
     const double TARGET_FPS = 30.0;
     const double FRAME_INTERVAL_MS = 1000.0 / TARGET_FPS;
+    // 【音频饥饿解耦】视频队列满时不再就地阻塞 demux（那会连音频包一起
+    // 断供，见 4K 频道 5 包/s 现场）；把待解视频**包**按序暂存，demux 继续
+    // 读包并优先喂音频。上限 64 包（~2.5s，4K 约 6MB），满后才回到阻塞背压。
+    std::deque<AVPacket*> v_pending;
+    constexpr size_t kVPendingCap = 64;
 
     // 【P2.3】解码吞吐窗口计量：帧线程解码的真实成本发生在线程池而非
     // decode() 调用（积压返回占 88% 会稀释按调用计量），窗口法测
@@ -2986,9 +3219,30 @@ void AsyncPipeline::demuxLoop() {
         // 按落点挑真实 PCM 强制起播。它只兜底"等首帧呈现"断链的情况，
         // 正常路径（首帧呈现即释放）不受影响。
         maybeForceAudioGateStart();
-        if (handleSeekRequest(runSeekOnDemuxThread)) continue;
+        if (handleSeekRequest(runSeekOnDemuxThread)) {
+            // 换位置：暂存的旧包属于旧坐标系，必须整批丢弃。
+            for (AVPacket* p : v_pending) {
+                if (p) av_packet_free(&p);
+            }
+            v_pending.clear();
+            continue;
+        }
 
-        const DemuxReadResult rd = pumpPacket(pkt);
+        // 视频队列有空位时优先消费暂存包（严格按码流顺序），否则继续读包。
+        bool have_pkt = false;
+        if (!v_pending.empty() && video_queue_ &&
+            video_queue_->size() < video_queue_->capacity()) {
+            AVPacket* front = v_pending.front();
+            v_pending.pop_front();
+            av_packet_move_ref(pkt, front);
+            av_packet_free(&front);
+            have_pkt = true;
+        }
+        DemuxReadResult rd{};
+        rd.ok = true;
+        if (!have_pkt) {
+            rd = pumpPacket(pkt);
+        }
         if (!rd.ok) {
             handleEofOrFailure(rd.worker_timeout);
             continue;
@@ -3025,6 +3279,58 @@ void AsyncPipeline::demuxLoop() {
 
         // 分发到对应的解码器
         if (pkt->stream_index == video_stream_index_) {
+            // 【切台关键帧门】见 start()：新会话先等第一个关键帧。HLS 直播
+            // 沿可能落在半 GOP，带着缺失的参考帧起解只会刷 RPS 错误且首帧
+            // 本来也解不出来；跳过这些包不损失可见画面。
+            if (video_wait_key_) {
+                const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (video_wait_key_start_ms_ == 0) video_wait_key_start_ms_ = now_ms;
+                const bool is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+                if (!is_key && video_skip_pkts_ < 600 &&
+                    now_ms - video_wait_key_start_ms_ < 10000) {
+                    ++video_skip_pkts_;
+                    av_packet_unref(pkt);
+                    continue;
+                }
+                video_wait_key_ = false;
+                if (is_key) {
+                    if (video_skip_pkts_ > 0) {
+                        MNP_LOGI_OUT("Demuxer", "video.keyframe wait=done skipped=%d "
+                                     "elapsed_ms=%lld", video_skip_pkts_,
+                                     (long long)(now_ms - video_wait_key_start_ms_));
+                    }
+                } else {
+                    MNP_LOGW_ERR("Demuxer", "video.keyframe wait=timeout skipped=%d "
+                                 "elapsed_ms=%lld -> decode from mid-GOP",
+                                 video_skip_pkts_,
+                                 (long long)(now_ms - video_wait_key_start_ms_));
+                }
+                video_skip_pkts_ = 0;
+            }
+            // 【音频饥饿解耦】视频队列已满：不要把 demux 卡在解码/入队上，
+            // 先把该包按序暂存，继续读下一个包（音频包因此不会被视频背压
+            // 掐断）。队列腾出空位后由循环顶按顺序补解码。
+            // 暂存也满（>64 包 ≈2.5s）时**宁可丢该视频包也不阻塞读包**：
+            // 音频是主钟，断音比丢几帧视频严重得多。暂停/无音频时不走这条，
+            // 保持旧的阻塞背压（暂停期间不能把直播流读空）。
+            const bool audio_active =
+                audio_stream_index_ >= 0 && audio_output_.isOpen() &&
+                !pause_.paused_.load(std::memory_order_relaxed);
+            if (video_queue_ && video_queue_->size() >= video_queue_->capacity() &&
+                audio_active) {
+                if (v_pending.size() < kVPendingCap) {
+                    AVPacket* cloned = av_packet_clone(pkt);
+                    if (cloned) {
+                        v_pending.push_back(cloned);
+                        av_packet_unref(pkt);
+                        continue;
+                    }
+                } else {
+                    av_packet_unref(pkt);
+                    continue;
+                }
+            }
             // ---- 视频解码 ----
             // 【seek 追赶跳过非参考帧】K→T 之间解码出的帧本来就不上屏，非参考帧
             // 也不会被后续帧引用 ⇒ 跳过不改变落点帧。mpv 在 hr-seek 期间正是用
@@ -3312,6 +3618,25 @@ void AsyncPipeline::demuxLoop() {
                 } else if (video_queue_->size() > 5) {
                     pace_ms = (int)sleep_ms;
                 }
+                // 【音频预取优先】demux 一拍只读一个包，视频包按实时节拍睡
+                // 33ms；音频包夹在视频包之间被同样节流，生产速率只能贴着
+                // 消费走（实测 PCM 队列在 0~45KB 间反复清零 ⇒ 每 2~4s 一次
+                // 0/2048 欠载，音频钟反复冻结）。这里在"PCM 领先不足 350ms"
+                // 时把视频节拍让给读包：demux 先跑快几十毫秒把音频补到安全
+                // 水位，再恢复原节拍。有界：音频队列 1MiB 封顶，视频队列
+                // 背压照常，不会无限制抢跑。
+                if (audio_stream_index_ >= 0 && audio_queue_ && !pause_.paused_ &&
+                    !is_seeking_) {
+                    const int ar = audio_decoder_.getSampleRate();
+                    const double bps = (double)(ar > 0 ? ar : 48000) * 2.0 * 2.0;
+                    const double pcm_lead_s =
+                        bps > 0.0 ? (double)audio_queue_->logicalSize() / bps : 0.0;
+                    const bool pkt_room =
+                        !audio_packet_queue_ || audio_packet_queue_->size() < 45;
+                    if (pcm_lead_s < 0.45 && pkt_room) {
+                        if (pace_ms > 2) pace_ms = 2;
+                    }
+                }
                 // 【2026-11-05 seek 取证】整块睡（最长 66ms）会把 seek 请求的
                 // 消费拖到睡醒之后——实测 req->consume p50 23ms / p95 42ms，
                 // 几乎全是这段睡眠。切成 ≤5ms 片并在请求出现时立即跳出，
@@ -3376,6 +3701,10 @@ void AsyncPipeline::demuxLoop() {
         av_packet_unref(pkt);
     }
 
+    for (AVPacket* p : v_pending) {
+        if (p) av_packet_free(&p);
+    }
+    v_pending.clear();
     av_packet_free(&pkt);
     MNP_LOGD_OUT("Pipeline", "Demux thread exited");
 }
@@ -3383,7 +3712,6 @@ void AsyncPipeline::demuxLoop() {
 void AsyncPipeline::audioDecodeLoop() {
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) return;
-
     while (running_) {
         // 【缺陷修复】audio_decoder_.flush 请求消费：avcodec_flush_buffers 必须
         // 在本线程执行（与 send/receive 串行），flush() 只置请求标志。
@@ -3433,7 +3761,6 @@ void AsyncPipeline::audioDecodeLoop() {
         if (!audio_packet_queue_ || !audio_packet_queue_->pop(pkt, 100)) {
             continue;
         }
-
         // 【修改340】切换瞬间的在途旧流包：不可交给新解码器（会解出垃圾）
         if (pkt->stream_index != audio_stream_index_.load()) {
             av_packet_unref(pkt);
@@ -3502,7 +3829,7 @@ void AsyncPipeline::audioDecodeLoop() {
                     if (audio_queue_) {
                         audio_output_.start();
                     }
-                    checkAudioAnchor(anchor_pts, getCurrentTime(), "audio-nongate");
+                    checkAudioAnchor(anchor_pts, videoContentClock(), "audio-nongate");
                     // 【修改316】纯音频文件没有视频落点：绝对时间轴锚到首个音频帧
                     if (video_stream_index_ < 0) {
                         adoptSeekLandingClock(audio_pts);
@@ -3548,7 +3875,7 @@ void AsyncPipeline::audioDecodeLoop() {
                 if (audio_queue_) {
                     audio_output_.start();
                 }
-                checkAudioAnchor(anchor_pts, getCurrentTime(), "audio-timeout");
+                checkAudioAnchor(anchor_pts, videoContentClock(), "audio-timeout");
                 std::cout << "[Audio] Audio start gate timed out ("
                           << gate_timeout_ms << "ms), audio started" << "\n";
                 jishi::pipeline::diag::record(jishi::pipeline::diag::kGateRelease, 2, 0,
@@ -4626,7 +4953,27 @@ double AsyncPipeline::audioGateLandingRef() const {
             return l;
         }
     }
+    // 【切台】没有 seek 落点时，参考点就是本会话首帧视频基线。旧实现回落到
+    // seek_target_time_（换台后是 0/上一片的值）：cold start 的陈旧门控判定
+    // 永远拿不到有效参考 ⇒ 4K 频道"首个音频帧比画面早 1s"既不会被识别为
+    // 陈旧，也不会被裁掉，音频内容就这样永久落后画面。只对直播源启用；
+    // VOD/seek 路径仍走实际落点。
+    if (is_live_stream_ && first_video_pts_ != AV_NOPTS_VALUE) {
+        const double tb = av_q2d(time_base_);
+        if (tb > 0.0) {
+            const double baseline = (double)first_video_pts_ * tb;
+            if (baseline > 0.0) return baseline;
+        }
+    }
     return seek_coord_.seek_target_time_.load(std::memory_order_relaxed);
+}
+
+double AsyncPipeline::videoContentClock() const {
+    if (first_video_pts_ != AV_NOPTS_VALUE) {
+        const double tb = av_q2d(time_base_);
+        if (tb > 0.0) return (double)first_video_pts_ * tb;
+    }
+    return getCurrentTime();
 }
 
 // 【G2·2026-11-07】门控放行时把视频相对基线对齐到音频锚点（仅渲染线程调用：
@@ -4876,7 +5223,8 @@ void AsyncPipeline::checkAudioAnchor(double anchor_pts, double video_pts, const 
 //   δ>0：视频基线后移 δ（接下来的 δ 秒视频帧由调度器丢弃），音频不动；
 //   1s<|δ|<5s：超出有界修正范围，不动（避免一次砍掉数秒）；
 //   |δ|≥5s：视为 A/V 纪元不同（IPTV 转封装流常见），保持原相对对齐。
-bool AsyncPipeline::alignLiveAudioStart(double& anchor_pts) {
+bool AsyncPipeline::alignLiveAudioStart(double& anchor_pts, bool* no_kept_pcm) {
+    if (no_kept_pcm) *no_kept_pcm = false;
     if (!is_live_stream_ || anchor_pts == AV_NOPTS_VALUE ||
         first_video_pts_ == AV_NOPTS_VALUE) {
         return false;
@@ -4898,13 +5246,25 @@ bool AsyncPipeline::alignLiveAudioStart(double& anchor_pts) {
     if (decision.action == jishi::pipeline::LiveStartAlignAction::TrimAudio) {
         double kept_pts = AV_NOPTS_VALUE;
         const bool kept = audio_queue_ && audio_queue_->dropBefore(baseline, &kept_pts);
-        if (!kept && audio_queue_) {
-            // 队列里全是基线之前的旧内容（含上一频道残帧）：整队丢弃，等新帧。
-            audio_queue_->clear();
+        if (kept) {
+            anchor_pts = kept_pts;
+            MNP_LOGI_OUT("Sync",
+                         "audio start aligned: trim %.3fs prefix (anchor=%.3fs "
+                         "baseline=%.3fs)", -delta, anchor_pts, baseline);
+            return true;
         }
-        if (kept) anchor_pts = kept_pts;
-        MNP_LOGI_OUT("Sync", "audio start aligned: trim %.3fs prefix (anchor=%.3fs baseline=%.3fs)",
-                     -delta, anchor_pts, baseline);
+        // 【切台 4K·恒定 A/V 偏移】队列里没有任何基线之后的 PCM：这不是
+        // "读前 0.5s"（那种情况 dropBefore 会留下后缀），而是音频内容整体
+        // 比视频晚 ~0.7~1.0s（TS 转封装/编码器延迟）。旧实现整队 clear()
+        // 后仍拿旧锚点起播 ⇒ 时钟差≈0、内容差 1s；若把解码器裁到基线，
+        // 音频会永远追不上（实测 0x2048 一直刷）。正确语义是把**视频基线
+        // 后移到音频内容起点**：画面等音频 1s，之后两侧内容同点。
+        // 不丢音频、不阻塞解码；delta<0，first_video_pts_ 往回调。
+        first_video_pts_ += (int64_t)std::llround(delta / tb);
+        if (no_kept_pcm) *no_kept_pcm = true;
+        MNP_LOGI_OUT("Sync",
+                     "audio start aligned: delay video %.3fs (anchor=%.3fs "
+                     "baseline=%.3fs)", -delta, anchor_pts, baseline);
         return true;
     }
     // δ>0：音频内容更晚 ⇒ 视频基线后移 δ，丢弃这 δ 秒的视频帧追上内容时间。
@@ -5066,11 +5426,16 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch) 
         // 【解冻结·判据第三条】diff>1s 只可能出现在"时钟不走了、画面在往前推"
         // 的欠载自锁里（健康播放的队列前导恒 ≤0.2s，seek 有代数守卫）。
         // 纯视频不走 audio_stream 分支，不受影响。
+        // 【切台 4K】diff 阈值从 1.0 抬到 2.5：4K 频道音频内容可能整体
+        // 落后视频 0.7~2.0s（见 alignLiveAudioStart 的"视频基线后移"），
+        // 起播瞬间 diff 合法地 >1s；若仍按 1.0 判"时钟停走"，画面会跳过
+        // 等待直接上屏，正好把这次对齐又废掉。真正的冻结仍由 clock_step
+        // 与 underrun 两条判据先命中，不受该阈值影响。
         const bool clock_stalled =
             audio_stream && (!audio_output_.audioClockValid() ||
                              audio_output_.audioClockUnderrun() ||
                              clock_step < 0.001 ||
-                             diff > 1.0);
+                             diff > 2.5);
         last_sync_diff_.store(diff, std::memory_order_relaxed);
 
         // HLS 直播 PTS 跳跃处理：重设基线而非 flush 解码器
@@ -5344,14 +5709,38 @@ bool AsyncPipeline::downgradeBrokenInterop(AVFrame*& queued_frame) {
     // 同样走 setTransferMode(0) + transferHwToCpu（FFmpeg d3d11 hwframes
     // 通用回读路径），渲染线程继续出帧（验证三件套第 3 件的运行期回退）
     if ((queued_frame->format == AV_PIX_FMT_CUDA ||
-         queued_frame->format == AV_PIX_FMT_D3D11) &&
+         queued_frame->format == AV_PIX_FMT_D3D11 ||
+         queued_frame->format == AV_PIX_FMT_VAAPI) &&
         renderer_.cudaInteropBroken()) {
-        video_decoder_.setTransferMode(0);
         // 【降级风暴修复】D3D11VA 协商下沉（首帧升级 0→2）在 interop 运行期
         // 失败后若不禁用，下一帧协商又升回 2 → 失败 → 循环（实测注册失败
         // 后 reg/0x0 帧风暴）。禁用后保持 SYNC-CPU 直到下一次 load。
         video_decoder_.setInteropAvailable(false);
-        std::cout << "[Pipeline] GL interop broken at runtime, downgraded to SYNC-CPU transfer" << "\n";
+        // CUDA 同卡登记后首帧注册失败：降到 pinned 异步并说明原因（只降一次，
+        // 之后帧已转 CPU，不会再进这条分支）。跨卡 D3D11/VAAPI 仍按同步回读。
+        int swfmt = AV_PIX_FMT_NONE;
+        if (queued_frame->format == AV_PIX_FMT_CUDA && queued_frame->hw_frames_ctx) {
+            swfmt = ((AVHWFramesContext*)queued_frame->hw_frames_ctx->data)->sw_format;
+        }
+        const char* swfmt_name = av_get_pix_fmt_name((AVPixelFormat)swfmt);
+        if (queued_frame->format == AV_PIX_FMT_CUDA &&
+            jishi::gfx::cuda_gfx_pinned_available()) {
+            video_decoder_.setTransferMode(1);
+            // reason/ret 取真实失败环节与驱动返回码；固定写 register_failed
+            // 会把 map/copy 失败伪装成注册失败（曾出现 ret=0 却报“注册失败”）。
+            if (!interop_downgrade_logged_) {
+                interop_downgrade_logged_ = true;
+                const char* ireason = jishi::gfx::cuda_gfx_last_gl_interop_reason();
+                MNP_LOGW_STREAM_ERR("Pipeline", "cuda.interop state=downgraded"
+                                << " reason=" << (ireason ? ireason : "unknown")
+                                << " ret=" << jishi::gfx::cuda_gfx_last_gl_interop_error()
+                                << " swfmt=" << (swfmt_name ? swfmt_name : "unknown")
+                                << " -> pinned 异步 DtoH");
+            }
+        } else {
+            video_decoder_.setTransferMode(0);
+            std::cout << "[Pipeline] GL interop broken at runtime, downgraded to SYNC-CPU transfer" << "\n";
+        }
         AVFrame* hw_frame = queued_frame;
         AVFrame* cpu_frame = video_decoder_.transferHwToCpu(queued_frame);
         if (cpu_frame) {
@@ -5505,14 +5894,15 @@ bool AsyncPipeline::renderFrameFromQueue() {
         if (presented) {
             diag::note_present(pts_sec, getCurrentTime(),
                                (int)rendered_frames_.load(std::memory_order_relaxed),
-                               audio_queue_ ? (int)audio_queue_->size() : 0,
+                               audio_queue_ ? (int)audio_queue_->logicalSize() : 0,
                                video_queue_ ? (int)video_queue_->size() : 0);
         }
         diag::note_audio(audio_output_.audioClockValid(), audio_output_.isOpen(),
                          audio_output_.deviceLost(),
                          audio_output_.anchorPts() + audio_output_.audioClockSeconds(),
                          audio_output_.anchorPts(),
-                         audio_queue_ ? (double)audio_queue_->queuedBytes() : 0.0);
+                         audio_queue_ ? (double)audio_queue_->queuedBytes() : 0.0,
+                         audio_output_.audioClockUnderrun());
     }
     seg.video = std::chrono::steady_clock::now();
     if (seek_prof_enabled_) {
@@ -6172,8 +6562,6 @@ void AsyncPipeline::releaseAudioGateAfterFirstPresent() {
         }
     }
     audio_gate_delay_since_ms_.store(0, std::memory_order_relaxed);
-    audio_gate_present_pending_ = false;
-    mnpStartupProbeTick("audio_gate_released");   // 【启动分段计时】首帧呈现后放行音频
     if (gated_first_audio_pts_ != AV_NOPTS_VALUE) {
         double anchor_pts = gated_first_audio_pts_;
         // 【G2·2026-11-07】音频锚点比落点基线晚（读前/等待）时把相对基线后移，
@@ -6201,8 +6589,20 @@ void AsyncPipeline::releaseAudioGateAfterFirstPresent() {
                                     << rel_pts << " anchor=" << anchor_pts);
             }
         }
-        const double start_video = getCurrentTime();
-        alignLiveAudioStart(anchor_pts);   // 【修改353】直播起播按视频基线对齐内容
+        const double start_video_rel = getCurrentTime();
+        // 【修改353】直播起播按视频基线对齐内容。队内 PCM 全部早于基线时
+        // （4K 频道恒定 A/V 偏移 ~0.7~1.0s），align 会把视频基线后移、让
+        // 画面等音频，绝不整队裁空（那会让音频永远追不上）。
+        alignLiveAudioStart(anchor_pts);
+        // checkAudioAnchor 比较的是"绝对内容时间"：这里取本会话基线
+        // （门控放行后可能已后移），不能再用 getCurrentTime() 的相对秒。
+        double start_video = start_video_rel;
+        if (first_video_pts_ != AV_NOPTS_VALUE) {
+            const double tb = av_q2d(time_base_);
+            if (tb > 0.0) start_video = (double)first_video_pts_ * tb;
+        }
+        audio_gate_present_pending_ = false;
+        mnpStartupProbeTick("audio_gate_released");   // 【启动分段计时】首帧呈现后放行音频
         synchronizer_.setAudioStartPts(anchor_pts);
         gated_first_audio_pts_ = AV_NOPTS_VALUE;
         // 【修改327】先锚定时钟再启动设备：旧顺序 start→anchor 之间回调会读到
@@ -6216,6 +6616,11 @@ void AsyncPipeline::releaseAudioGateAfterFirstPresent() {
         jishi::pipeline::diag::record(jishi::pipeline::diag::kGateRelease, 0, 0,
                                       anchor_pts, landing, start_video);
         jishi::pipeline::diag::set_gate_armed(false);
+    } else {
+        // 门控里没有首音频帧（已被超时/陈旧路径清掉）：本拍没有可放行内容，
+        // pending 收口，避免每帧空转重试。
+        audio_gate_present_pending_ = false;
+        audio_gate_delay_since_ms_.store(0, std::memory_order_relaxed);
     }
 }
 
@@ -6258,13 +6663,18 @@ void AsyncPipeline::maybeForceAudioGateStart() {
     if (audio_queue_->dropBefore(landing, &kept) && kept != AV_NOPTS_VALUE) {
         // 落点之后确实有已解出的 PCM：锚到保留队首（绝不播落点前的内容）
         anchor = kept;
-    } else if (gated_first_audio_pts_ != AV_NOPTS_VALUE) {
+    } else if (gated_first_audio_pts_ != AV_NOPTS_VALUE &&
+               (landing <= 0.0 || gated_first_audio_pts_ >= landing - 0.05)) {
         anchor = gated_first_audio_pts_;
     } else {
-        // 一帧音频都没解出来：清掉旧前缀，按落点锚定先让设备跑起来
-        //（静音欠载），等 PCM 到达后自然接上。视频侧继续用墙钟回退，不冻画面。
+        // 没有落在基线之后的 PCM：清掉旧前缀并把解码器裁到基线，按基线锚定
+        // 先让设备跑起来（静音欠载），等基线后的 PCM 到达自然接上。
+        // 【切台】旧实现会把落后基线 ~1s 的 gated 锚点直接起播，内容永久
+        // 落后画面；这里宁可短暂静音也不用旧内容。
         audio_queue_->clear();
-        anchor = landing;
+        if (landing > 0.0) audio_decoder_.setTrimUntil(landing);
+        anchor = (landing > 0.0) ? landing
+                                 : gated_first_audio_pts_.load(std::memory_order_relaxed);
     }
     if (anchor == AV_NOPTS_VALUE) {
         // 既无落点也无 PCM（纯视频/未知位置）：恢复门控，下一圈再判
@@ -6286,7 +6696,7 @@ void AsyncPipeline::maybeForceAudioGateStart() {
         fprintf(stderr, "[Audio] gate watchdog start failed, retry in 1500ms\n");
         return;
     }
-    checkAudioAnchor(anchor, getCurrentTime(), "watchdog");
+    checkAudioAnchor(anchor, videoContentClock(), "watchdog");
     std::cout << "[Audio] gate watchdog forced start at " << anchor
               << "s (armed " << (now - arm) << "ms, landing " << landing << "s)"
               << "\n";

@@ -34,7 +34,10 @@ if(WIN32)
     # 【第10章 A/修改239】每帧显示时刻误差：提交 QPC ↔ vblank QPC 配对（Windows）
     list(APPEND PLATFORM_SOURCES ../video/out/present_sync.cpp)
 else()
-    list(APPEND PLATFORM_SOURCES ../platform/window_x11.cpp)
+    list(APPEND PLATFORM_SOURCES ../platform/window_x11.cpp
+        ../platform/window_x11_egl.cpp)   # Linux 默认呈现后端（EGL 入口即 Dlopen，缺库回落 GLX）
+    # 【VAAPI 零拷贝】DRM_PRIME → EGLImage → GL 纹理（Linux 专用，入口点运行期解析）
+    list(APPEND PLATFORM_SOURCES ../video/out/vaapi_egl.c)
 endif()
 
 # 【蓝图 Q 项·第 2 批】Windows 原生音频后端（WASAPI）仅 Windows 编译
