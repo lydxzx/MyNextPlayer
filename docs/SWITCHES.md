@@ -36,8 +36,7 @@
 | `MNP_TONEMAP` | `0` / `1`；HDR 源默认 `1`，SDR 恒关 | `0` 关闭 HDR tone mapping |
 | `MNP_TONEMAP_CURVE` | `bt2390`（默认）/ `reinhard` / `hable` / `mobius`（也接受 `0..3`） | HDR tone mapping 曲线：`bt2390`=PQ 感知域 EETF（Default）；其余三档在归一化 PQ 域按通道映射，峰值→SDR 白。只在 HDR 源生效；无 MaxCLL 时源峰值由 `MNP_PEAK_EST` 估计（否则按 10000nits 归一化，三档会偏暗）。GL 与 D3D11 同一实现、同一默认 |
 | `MNP_HDR_PASSTHROUGH` | `0` / `1`；默认 `0` | **HDR 直通**（仅 D3D11）：PQ 源不做 tone map，直接以 10-bit `R10G10B10A2` + HDR10 色彩空间输出。需要显示输出支持 HDR10（探测 `HDR10=yes`），否则明确拒绝并保持 tone map→SDR；SDR/HLG 源仍走 SDR 路径并切回 sRGB 色彩空间。无 HDR 屏时打开它不会启用（除非用下一条的注入臂） |
-| `MNP_HDR_FORCE_CAPABLE` | `0` / `1`；默认 `0` | **门禁注入**：假装显示支持 HDR10，用来在 SDR 机器上验证直通选路/回退。不是产品开关，正常播放不要设置 |
-| `MNP_PEAK_EST` | `0` / `1`；默认 `1` | HDR **峰值估计**：无 MaxCLL 的 PQ 源每 ~45 帧把视频缩到 64×36 画一次（probe 直出源 PQ 信号），按 99.5 分位估峰值（下限 203nits、快升慢降），喂给 tone mapping；`0`=关（回退到按 10000nits 归一化）。HLG 不估（场景参考无峰值语义）；有 MaxCLL 时以元数据为准。`MNP_PEAK_EST_DUMP=1` 可把 probe 采样图落成 `%TEMP%/mnp_peak_probe_gl.ppm`（GL） |
+| `MNP_PEAK_EST` | `0` / `1`；默认 `1` | HDR **峰值估计**：无 MaxCLL 的 PQ 源每 ~45 帧把视频缩到 64×36 画一次（probe 直出源 PQ 信号），按 99.5 分位估峰值（下限 203nits、快升慢降），喂给 tone mapping；`0`=关（回退到按 10000nits 归一化）。HLG 不估（场景参考无峰值语义）；有 MaxCLL 时以元数据为准 |
 | `MNP_DITHER` | `0` / `1`；默认 `1` | `0` 关闭 8-bit 输出抖动（Bayer 4×4，±0.5 LSB）；开启后两后端像素可能有 ±1 差异 |
 | `MNP_SCALE_MAXH` | 像素；默认 `1080`（`0`=不限） | 输出高度超过它就自动退回 lanczos2（lanczos3 在 4K 上必超 4ms 预算） |
 | `MNP_SCALER` | `2pass`；默认未设置=单遍 | **两遍可分离缩放**（亮度 6 taps + 色度 4 taps 水平遍写 10-bit 中间层，主 pass 只做垂直；仅放大、受 `MNP_SCALE_MAXH` 门控）。画质≈/略优于单遍 lanczos3+CR（色度边缘 +1.9%），成本：GL 1.04ms vs 单遍 3.17ms、D3D11 0.47ms vs 2.36ms（1262×673 输出，含水平遍）；1080p 外推仍高于 §16.9 的 0.6ms 预算 ⇒ **opt-in，默认仍单遍** |
@@ -73,8 +72,6 @@
 | `MNP_AUDIO_CLOCK_PADDING` | `0` / `1`；默认 `0` | `1` 把设备未播出的 padding 从音频时钟里减掉（仅 WASAPI 有该读数） |
 | `MNP_DISPLAY_TEMPO` | `auto` 或 `0.98..1.02`；默认未设置=1.0 | 48Hz 等非整数倍刷新下的音视频重定时（opt-in） |
 | `MNP_LIVE_SKIPNONREF` | `0` / `1`；默认 `1` | 直播 + **软解**时在会话启动前设置 `AVDISCARD_NONREF`（跳过非参考帧解码，降低 4K10/50 软解负载，视频更省但帧率略降；不改直播+硬解与所有点播）。软解帧线程不允许运行期切换，所以只在新会话生效；`0` 关闭。打点：`[Pipeline] live.skip_nonref state=on reason=sw_live` |
-| `MNP_LIVE_DECOUPLE` | `0` / `1`；默认 `1` | 直播读包与视频背压解耦：视频队列满时把视频**编码包**按序暂存（绝不丢弃），让 demux 继续读到音频包；车位空出后按序恢复解码；到上限回落到原阻塞背压。音频主钟与 seek/倍速语义不变；`0` 关闭。打点仅在状态变化时各一行（10s 内重复计入 `suppressed=N`）：`[Demuxer] live.decouple state=begin/end …` |
-| `MNP_LIVE_DECOUPLE_MAX_MS` | `100..8000` 毫秒；默认 `5000` | 上述暂存的上限（PTS 跨度）；同时受 ≤512 包限制。到上限仍无车位就回到阻塞背压 |
 | `MNP_IOWORKER` | `0` / `1`；默认 `1` | `0` 回退为 demux 线程直读（诊断） |
 | `MNP_TIMER_RES` | `0` / `1`；Windows 默认 `1` | `0` 不请求 1ms `timeBeginPeriod` |
 | `MNP_STALL_SEC` | `0`=关 / `>=3` 秒；默认 `15` | 渲染心跳停摆检测窗口 |
@@ -121,7 +118,7 @@
 |---|---|---|---|---|
 | `d3d11`（别名 `direct3d11`） | Windows 默认 | Windows | 硬解同 API 直采、HDR 直通、`MNP_SCALE`/`MNP_CHROMA`/`MNP_SHARP` 等增强、着色器缓存 | 建不起来或首帧超时会一次性回退 `gl`（`src/main.cpp:459-470`） |
 | `gl` | Linux 默认（`probeGl33` 失败则回退 `sw`）；Windows 的回退/显式选项 | Windows / Linux | 硬解互操作（WGL/GLX）、与 D3D11 同一套缩放/色度/锐化实现、着色器缓存 | HDR 直通仅 D3D11 |
-| `vk` | 必须显式 `--backend vk`（或配置 `backend=vk`） | **仅 Windows**（Linux 的 X11/Wayland surface 未接，创建会明确失败） | NV12 / NV21 / YUV420P / P010 / YUV420P10（8/10-bit）、BT.601/709/2020 × limited/full、4 个叠加槽（OSD/字幕/控制栏/频谱）、截图、`set_view_mode` 三档（适应/填充/拉伸）、`MNP_VK_DEVICE` 选卡、**设备丢失会话内重建**（`MNP_VK_RECOVER`）、**HDR 源 tone map→SDR**（`MNP_VK_HDR_DEGRADE`） | 无 HDR10 直通（PQ/HLG 源只能 tone map→SDR，8-bit 输出）；无硬解互操作（任何 GPU 帧都回读 CPU，含 `MNP_HWDEC=vulkan` 的 Vulkan Video 帧）；`MNP_SCALE` / `MNP_CHROMA` / `MNP_SHARP` / `MNP_GAMUT` 无效（设置了会打一次性告警）；未显式 `--hwdec` 时默认软解 |
+| `vk` | 必须显式 `--backend vk`（或配置 `backend=vk`） | **仅 Windows**（Linux 的 X11/Wayland surface 未接，创建会明确失败） | NV12 / NV21 / YUV420P / P010 / YUV420P10（8/10-bit）、BT.601/709/2020 × limited/full、4 个叠加槽（OSD/字幕/控制栏/频谱）、截图、`set_view_mode` 三档（适应/填充/拉伸）、`MNP_VK_DEVICE` 选卡、**设备丢失会话内重建**（`MNP_VK_RECOVER`，故障注入见私有门禁登记表）、**HDR 源 tone map→SDR**（`MNP_VK_HDR_DEGRADE`） | 无 HDR10 直通（PQ/HLG 源只能 tone map→SDR，8-bit 输出）；无硬解互操作（任何 GPU 帧都回读 CPU，含 `MNP_HWDEC=vulkan` 的 Vulkan Video 帧）；`MNP_SCALE` / `MNP_CHROMA` / `MNP_SHARP` / `MNP_GAMUT` 无效（设置了会打一次性告警）；未显式 `--hwdec` 时默认软解 |
 | `sw` | 兜底（GL/D3D11 不可用） | 全平台 | 纯 CPU 呈现 | 无上述增强开关 |
 
 补充：`vk` 下显式 `--hwdec d3d11va|cuda|...` **不会**被忽略，但因为没有
@@ -143,29 +140,23 @@
 - 控制条原本随窗口/绘制区尺寸变化自动重排版；关闭后宿主自绘 UI 需自己跟随尺寸变化重排。`width`/`height` 是**视频源**尺寸（不是窗口尺寸）。
 - OSD 文案的生命周期（如 seek 提示、音频自愈提示）不受本开关影响；内置提示是否要在自绘 UI 场景屏蔽，**需确认**。
 
-## 2. 诊断/测量开关（不改变正常播放结果，除标注的 dump/窗口行为）
+## 2. 诊断/测量开关（不改变正常播放结果）
 
 | 开关 | 取值 / 默认 | 语义 |
 |---|---|---|
-| `MNP_LIVE_PROF` | `0` / `1`；默认 `0` | 直播读侧取证：每 2s 一行 `[Demuxer] live.prof`（读耗时/包率/码率/视频队列阻塞/音频水位/ioworker）。诊断专用，默认关闭；开启后只按固定周期输出、非事件流 |
 | `MNP_ACLK_TRACE` | `0` / `1`；默认 `0` | `1` 每 4 个同步样本打 `[ACLK]` |
 | `MNP_AVDISP` | `0` / `1`；默认 `0` | `1` 打开显示时刻误差 `[AVDISP]`（D3D11） |
 | `MNP_PRESENT_TRACE` | `0` / `1`；默认 `0` | `1` 打开提交↔vblank 取证（D3D11/GL） |
 | `MNP_PACE_PHASE_LOCK` | `0` / `1`；默认 `1` | `1` 把节拍器锚点锁到 vblank 相位；`0` 用任意 now 锚 |
 | `MNP_DWMDBG` | `0` / `1`；默认 `0` | `1` 打印 DWM 合成栅格/呈现时间诊断 |
 | `MNP_GPU_TIMING` | `0` / `1`；D3D11 默认 `1` | `0` 关闭 GPU 时间戳查询（模拟无计时能力） |
-| `MNP_DUMP_FRAME` | 帧序号 N；默认未设置 | 把第 N 个渲染帧写为 PPM（像素门禁） |
-| `MNP_DUMP_PTS` | 相对媒体秒 T；默认未设置 | 把首个 `rel>=T` 的帧写为 PPM（跨后端同帧比色） |
 | `MNP_SUB_DEBUG` | 每 N 个有字幕帧；默认 0=关 | 打字幕碎片/回读诊断 |
 | `MNP_VKPROBE` | `0` / `1`；默认 `0` | `1` 打印 Vulkan Video **解码**探测细节（与 `vk` 渲染后端无关） |
 | `MNP_VK_DEVICE` | 设备名字子串；默认未设置=自动打分（独显优先） | **`vk` 渲染后端**选卡覆盖：取第一个名字包含该子串的物理设备；无匹配则回退打分并打印提示。仅 `vk` 生效 |
-| `MNP_FILL_BURN` | 帧数 N；默认未设置 | 重复遍历到离屏 FBO 制造填充压力（P4.1 门禁） |
-| `MNP_FIXED_WINDOW` | `0` / `1`；默认 `0` | `1` 创建不可缩放窗口（dump 尺寸稳定） |
-| `MNP_EARLY_WINDOW` | `0` / `1`；默认 `0` | `1` 不等首帧，提前显示窗口 |
 | `MNP_STARTUP_PROFILE` | `0` / `1`；默认 `0` | `1` 打印 `[STARTUP]` 分段耗时 |
-| `MNP_CTL_CMD` | 命令文本；默认未设置 | 启动后注入一条控制命令（门禁） |
-| `MNP_CTL_DELAY_MS` | 毫秒；默认 0 | 注入命令前的延迟 |
-| `MNP_IO_PARK_MS` | 毫秒；默认 `2000` | seek 前 IO worker 停车超时（门禁复现 abandon） |
+| `MNP_DIAG_DIR` | 目录路径；默认 Windows `D:\MyNextPlayer\log`、Linux `log` | 停摆看门狗/卡死现场的诊断转储目录（`diag_*.log`、minidump） |
+| `MNP_PEAK_EST_DUMP` | `0` / `1`；默认 `0` | `1` 把 HDR 峰值估计的 probe 采样图落成 `%TEMP%/mnp_peak_probe_gl.ppm`（GL），排查估计值异常用；只写文件，不改播放 |
+| `MNP_PROBE_MIN_INTERVAL_MS` | 毫秒；默认 `500`；负数=0=关闭限流 | 断流重连期间 TCP 预探测的最小间隔（防止每秒 ~90 次探测）；只在启动期读取一次 |
 | `MNP_SEEK_PROF` | `0` / `1`；默认 `0` | **默认关，想用自己开**。seek 分段计时（请求/消费/首帧/flush 等）打印 `[SeekProf]`；只增加日志，**零行为变化、零画质影响**。排查 seek 延迟时开 |
 | `MNP_ANCHOR_DIAG` | `0` / `1`；默认 `0` | **默认关，想用自己开**。每次起播判定多打一行 anchor/landing 偏差 + 连击状态取证；判定与起播语义完全不变，**零画质影响**。只在定位 `anchor vs landing WARN` 时开 |
 | `MNP_OBS` | `0` / `1`；默认 `0` | **默认关，想用自己开**。每 500ms 一行只读验收快照（位置/暂停态/上屏帧 pts/avdiff/overflow/drop）；不参与任何决策，**零画质影响**，仅压测采集证据 |

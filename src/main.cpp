@@ -506,6 +506,11 @@ DropPickerResult runDropPicker(MnpMediaList* list, const char* hint) {
 // FFmpeg 日志原样转发。真正的解码失败仍走 Decoder/ERROR 路径。
 static std::atomic<int> g_rps_gap_suppressed{0};
 static std::atomic<long long> g_rps_gap_last_ms{0};
+// 【切台 POC 重复限流】直播沿/换台随机接入时 HEVC DPB 会报
+// "Duplicate POC in a sequence"（ERROR 级，默认染红）。它只丢当前一帧，
+// 下一个 IRAP 自动恢复；与上面的 RPS 族同源但原因不同，单独计数 30s 摘要。
+static std::atomic<int> g_poc_dup_suppressed{0};
+static std::atomic<long long> g_poc_dup_last_ms{0};
 
 static void mnpAvLogCallback(void* avcl, int level, const char* fmt, va_list vl) {
     if (fmt) {
@@ -528,6 +533,23 @@ static void mnpAvLogCallback(void* avcl, int level, const char* fmt, va_list vl)
             }
             return;
         }
+        const bool poc_dup =
+            std::strstr(fmt, "Duplicate POC in a sequence") != nullptr;
+        if (poc_dup) {
+            const int n = g_poc_dup_suppressed.fetch_add(1) + 1;
+            const long long now =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            const long long last = g_poc_dup_last_ms.load(std::memory_order_relaxed);
+            if (last == 0 || now - last >= 30000) {
+                g_poc_dup_last_ms.store(now, std::memory_order_relaxed);
+                MNP_LOGW_ERR("Decoder",
+                             "decode.poc_dup state=%s total=%d "
+                             "reason=stream_poc_repeat_at_live_join",
+                             n == 1 ? "begin" : "ongoing", n);
+            }
+            return;
+        }
     }
     av_log_default_callback(avcl, level, fmt, vl);
 }
@@ -535,6 +557,8 @@ static void mnpAvLogCallback(void* avcl, int level, const char* fmt, va_list vl)
 static void mnpResetRpsGapCounter() {
     g_rps_gap_suppressed.store(0, std::memory_order_relaxed);
     g_rps_gap_last_ms.store(0, std::memory_order_relaxed);
+    g_poc_dup_suppressed.store(0, std::memory_order_relaxed);
+    g_poc_dup_last_ms.store(0, std::memory_order_relaxed);
 }
 
 int main(int argc, char* argv[]) {
