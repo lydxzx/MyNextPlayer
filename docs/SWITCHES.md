@@ -76,7 +76,6 @@
 | `MNP_LIVE_AUDIO_PRIME` | `0` / `1`；默认 `1` | 直播 + 音频队列低于 `MNP_LIVE_PRIME_AQ_MS`（默认 `500` 毫秒）时，视频队列满不再就地阻塞：把视频**编码包**按序暂存（不丢、≤96 包且 PTS 跨度 ≤`MNP_LIVE_PRIME_MAX_MS`，默认 `2000` 毫秒），让 demux 继续读到音频包；音频垫起后恢复按序解码。到上限仍无音频则回到阻塞背压。`0` 关闭。打点仅在状态变化时各一行（10s 内重复计入 `suppressed=N`）：`[Demuxer] live.audio_prime state=begin/end …` |
 | `MNP_LIVE_PRIME_AQ_MS` | `0..5000` 毫秒；默认 `500` | 直播 priming 的音频低水位：音频队列低于它才暂存视频编码包（配合 `MNP_LIVE_AUDIO_PRIME`） |
 | `MNP_LIVE_PRIME_MAX_MS` | `100..8000` 毫秒；默认 `2000` | 直播 priming 的暂存上限（PTS 跨度）：到上限仍无音频就回到阻塞背压；同时受 ≤96 包限制 |
-| `MNP_LIVE_PROF` | `0` / `1`；默认 `0` | 直播读侧取证：每 2s 一行 `[Demuxer] live.prof`（读耗时/包率/码率/视频队列阻塞/音频水位/ioworker）。诊断专用，默认关闭；开启后只按固定周期输出、非事件流 |
 | `MNP_IOWORKER` | `0` / `1`；默认 `1` | `0` 回退为 demux 线程直读（诊断） |
 | `MNP_TIMER_RES` | `0` / `1`；Windows 默认 `1` | `0` 不请求 1ms `timeBeginPeriod` |
 | `MNP_STALL_SEC` | `0`=关 / `>=3` 秒；默认 `15` | 渲染心跳停摆检测窗口 |
@@ -149,6 +148,7 @@
 
 | 开关 | 取值 / 默认 | 语义 |
 |---|---|---|
+| `MNP_LIVE_PROF` | `0` / `1`；默认 `0` | 直播读侧取证：每 2s 一行 `[Demuxer] live.prof`（读耗时/包率/码率/视频队列阻塞/音频水位/ioworker）。诊断专用，默认关闭；开启后只按固定周期输出、非事件流 |
 | `MNP_ACLK_TRACE` | `0` / `1`；默认 `0` | `1` 每 4 个同步样本打 `[ACLK]` |
 | `MNP_AVDISP` | `0` / `1`；默认 `0` | `1` 打开显示时刻误差 `[AVDISP]`（D3D11） |
 | `MNP_PRESENT_TRACE` | `0` / `1`；默认 `0` | `1` 打开提交↔vblank 取证（D3D11/GL） |
@@ -175,7 +175,6 @@
 
 | 开关 | 取值 | 语义 |
 |---|---|---|
-| `MNP_NO_CONFIG_SAVE` | 非空即启用；默认未设置 | 进程退出时不写用户配置（`~/.jishi_player.conf`）。ctest/回归脚本用它防止 e2e 切的倍速/视图模式落盘、污染下一次真实播放 |
 | `MNP_FAKE_AUDIO_LOST` | 非 0 | 第 30 次音频 write 伪造端点丢失 |
 | `MNP_FAKE_AUDIO_LOST_ONCE` | 非 0 | 端点丢失注入只做一次（WASAPI；配 `MNP_FAKE_AUDIO_LOST=1`，验证"重开后健康"） |
 | `MNP_FAKE_DEFAULT_DEV_CHANGE` | 非 0 | 第 30 个缓冲伪造"默认端点变化"通知（WASAPI，只触发一次） |
