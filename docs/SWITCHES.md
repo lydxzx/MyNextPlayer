@@ -122,7 +122,7 @@
 |---|---|---|---|---|
 | `d3d11`（别名 `direct3d11`） | Windows 默认 | Windows | 硬解同 API 直采、HDR 直通、`MNP_SCALE`/`MNP_CHROMA`/`MNP_SHARP` 等增强、着色器缓存 | 建不起来或首帧超时会一次性回退 `gl`（`src/main.cpp:459-470`） |
 | `gl` | Linux 默认（`probeGl33` 失败则回退 `sw`）；Windows 的回退/显式选项 | Windows / Linux | 硬解互操作（WGL/GLX）、与 D3D11 同一套缩放/色度/锐化实现、着色器缓存 | HDR 直通仅 D3D11 |
-| `vk` | 必须显式 `--backend vk`（或配置 `backend=vk`） | **仅 Windows**（Linux 的 X11/Wayland surface 未接，创建会明确失败） | NV12 / NV21 / YUV420P / P010 / YUV420P10（8/10-bit）、BT.601/709/2020 × limited/full、4 个叠加槽（OSD/字幕/控制栏/频谱）、截图、`set_view_mode` 三档（适应/填充/拉伸）、`MNP_VK_DEVICE` 选卡、**设备丢失会话内重建**（`MNP_VK_RECOVER`+`MNP_FAKE_VK_FAULT`）、**HDR 源 tone map→SDR**（`MNP_VK_HDR_DEGRADE`） | 无 HDR10 直通（PQ/HLG 源只能 tone map→SDR，8-bit 输出）；无硬解互操作（任何 GPU 帧都回读 CPU，含 `MNP_HWDEC=vulkan` 的 Vulkan Video 帧）；`MNP_SCALE` / `MNP_CHROMA` / `MNP_SHARP` / `MNP_GAMUT` 无效（设置了会打一次性告警）；未显式 `--hwdec` 时默认软解 |
+| `vk` | 必须显式 `--backend vk`（或配置 `backend=vk`） | **仅 Windows**（Linux 的 X11/Wayland surface 未接，创建会明确失败） | NV12 / NV21 / YUV420P / P010 / YUV420P10（8/10-bit）、BT.601/709/2020 × limited/full、4 个叠加槽（OSD/字幕/控制栏/频谱）、截图、`set_view_mode` 三档（适应/填充/拉伸）、`MNP_VK_DEVICE` 选卡、**设备丢失会话内重建**（`MNP_VK_RECOVER`）、**HDR 源 tone map→SDR**（`MNP_VK_HDR_DEGRADE`） | 无 HDR10 直通（PQ/HLG 源只能 tone map→SDR，8-bit 输出）；无硬解互操作（任何 GPU 帧都回读 CPU，含 `MNP_HWDEC=vulkan` 的 Vulkan Video 帧）；`MNP_SCALE` / `MNP_CHROMA` / `MNP_SHARP` / `MNP_GAMUT` 无效（设置了会打一次性告警）；未显式 `--hwdec` 时默认软解 |
 | `sw` | 兜底（GL/D3D11 不可用） | 全平台 | 纯 CPU 呈现 | 无上述增强开关 |
 
 补充：`vk` 下显式 `--hwdec d3d11va|cuda|...` **不会**被忽略，但因为没有
@@ -171,29 +171,7 @@
 | `MNP_ANCHOR_DIAG` | `0` / `1`；默认 `0` | **默认关，想用自己开**。每次起播判定多打一行 anchor/landing 偏差 + 连击状态取证；判定与起播语义完全不变，**零画质影响**。只在定位 `anchor vs landing WARN` 时开 |
 | `MNP_OBS` | `0` / `1`；默认 `0` | **默认关，想用自己开**。每 500ms 一行只读验收快照（位置/暂停态/上屏帧 pts/avdiff/overflow/drop）；不参与任何决策，**零画质影响**，仅压测采集证据 |
 
-## 3. 测试注入开关 ⚠️（只给门禁，不要在生产设置）
-
-| 开关 | 取值 | 语义 |
-|---|---|---|
-| `MNP_FAKE_AUDIO_LOST` | 非 0 | 第 30 次音频 write 伪造端点丢失 |
-| `MNP_FAKE_AUDIO_LOST_ONCE` | 非 0 | 端点丢失注入只做一次（WASAPI；配 `MNP_FAKE_AUDIO_LOST=1`，验证"重开后健康"） |
-| `MNP_FAKE_DEFAULT_DEV_CHANGE` | 非 0 | 第 30 个缓冲伪造"默认端点变化"通知（WASAPI，只触发一次） |
-| `MNP_FAKE_RESET_NOT_STOPPED` | 非 0 | 首次 `Reset` 伪造 `0x88890005`，验证 Stop→Reset 兜底（WASAPI） |
-| `MNP_FAKE_GPU_FAULT` | 非 0 | 第 10 次 Present 伪造 `DXGI_ERROR_DEVICE_REMOVED` |
-| `MNP_FAKE_VK_FAULT` | 正整数 N；默认未设置=不注入 | 第 N 次 present 强制一次 `VK_ERROR_DEVICE_LOST`（只触发一次），验证 `MNP_VK_RECOVER` 会话内重建；门禁用，**不是产品开关** |
-| `MNP_FAKE_GL_LOST` | 非 0 | 第 10 次 render 伪造 `GL_CONTEXT_LOST` |
-| `MNP_FAKE_PKT_ALLOC_FAIL` | 非 0 | 模拟 AVPacket 分配失败（OOM 路径） |
-| `MNP_AVDISP_FAKE_MS` | 毫秒 | 给 AVDISP 注入固定偏移 |
-| `MNP_STALL_FAKE_MS` | 毫秒 | 只停一次渲染心跳，触发停摆看门狗 |
-| `MNP_D3D11_SELFTEST` | 非 0 | 执行 D3D11 呈现路径自检 |
-| `MNP_D3D11_FAIL_INIT` | 设置即启用（⚠️含 0） | 强制 D3D11 初始化失败，验证回退 GL |
-| `MNP_D3D11_DIAG_CLEAR` | 设置即启用（⚠️含 0） | 把清屏色改成可辨颜色 |
-| `MNP_INTEROP_FAIL` | 设置即启用（⚠️含 0） | 强制 GL interop 注册失败 |
-| `MNP_RENDER_INTEROP_FAIL` | 设置即启用（⚠️含 0） | 强制嵌入渲染 interop 失败 |
-| `MNP_FF_DIAG_HANG` | 设置即启用（⚠️含 0） | 首帧路径不消费帧，制造停摆 |
-| `MNP_FF_DIAG_STARVED` | 设置即启用（⚠️含 0） | 模拟首帧前无包可读 |
-
-## 4. CLI 参数
+## 3. CLI 参数
 
 完整列表见 `jishi_player --help`；与外部调用相关的：
 
@@ -211,7 +189,7 @@
 | `-v` / `--verbose` | 本次进程打印 debug（等价 `MNP_LOG_LEVEL=debug`） |
 | `--seek-stress <n>` | 门禁用的快速 seek 压测 |
 
-## 5. 外部语言怎么设置
+## 4. 外部语言怎么设置
 
 环境变量是**子进程**属性；在任何语言里用“启动进程时传 env”的方式设置，不要改父进程全局环境：
 
@@ -239,7 +217,7 @@ Windows CMD 读中文先 `chcp 65001`，或直接看 `MNP_LOG_FILE`。
 
 > 说明：`MNP_MEDIA_V1` / `MNP_MEDIA_V2` / `MNP_HISTORY_V1` 是持久化文件格式标记，不是运行时开关。
 
-## 6. 配置文件（不是环境变量）
+## 5. 配置文件（不是环境变量）
 
 `~/.jishi_player.conf`（INI）由 `ConfigManager` 读取；常用键：
 `backend`、`volume`、`loop`、`audio-device`、`scale`、`sharpen`、
