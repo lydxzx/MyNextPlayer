@@ -73,9 +73,8 @@
 | `MNP_AUDIO_CLOCK_PADDING` | `0` / `1`；默认 `0` | `1` 把设备未播出的 padding 从音频时钟里减掉（仅 WASAPI 有该读数） |
 | `MNP_DISPLAY_TEMPO` | `auto` 或 `0.98..1.02`；默认未设置=1.0 | 48Hz 等非整数倍刷新下的音视频重定时（opt-in） |
 | `MNP_LIVE_SKIPNONREF` | `0` / `1`；默认 `1` | 直播 + **软解**时在会话启动前设置 `AVDISCARD_NONREF`（跳过非参考帧解码，降低 4K10/50 软解负载，视频更省但帧率略降；不改直播+硬解与所有点播）。软解帧线程不允许运行期切换，所以只在新会话生效；`0` 关闭。打点：`[Pipeline] live.skip_nonref state=on reason=sw_live` |
-| `MNP_LIVE_AUDIO_PRIME` | `0` / `1`；默认 `1` | 直播 + 音频队列低于 `MNP_LIVE_PRIME_AQ_MS`（默认 `500` 毫秒）时，视频队列满不再就地阻塞：把视频**编码包**按序暂存（不丢、≤96 包且 PTS 跨度 ≤`MNP_LIVE_PRIME_MAX_MS`，默认 `2000` 毫秒），让 demux 继续读到音频包；音频垫起后恢复按序解码。到上限仍无音频则回到阻塞背压。`0` 关闭。打点仅在状态变化时各一行（10s 内重复计入 `suppressed=N`）：`[Demuxer] live.audio_prime state=begin/end …` |
-| `MNP_LIVE_PRIME_AQ_MS` | `0..5000` 毫秒；默认 `500` | 直播 priming 的音频低水位：音频队列低于它才暂存视频编码包（配合 `MNP_LIVE_AUDIO_PRIME`） |
-| `MNP_LIVE_PRIME_MAX_MS` | `100..8000` 毫秒；默认 `2000` | 直播 priming 的暂存上限（PTS 跨度）：到上限仍无音频就回到阻塞背压；同时受 ≤96 包限制 |
+| `MNP_LIVE_DECOUPLE` | `0` / `1`；默认 `1` | 直播读包与视频背压解耦：视频队列满时把视频**编码包**按序暂存（绝不丢弃），让 demux 继续读到音频包；车位空出后按序恢复解码；到上限回落到原阻塞背压。音频主钟与 seek/倍速语义不变；`0` 关闭。打点仅在状态变化时各一行（10s 内重复计入 `suppressed=N`）：`[Demuxer] live.decouple state=begin/end …` |
+| `MNP_LIVE_DECOUPLE_MAX_MS` | `100..8000` 毫秒；默认 `5000` | 上述暂存的上限（PTS 跨度）；同时受 ≤512 包限制。到上限仍无车位就回到阻塞背压 |
 | `MNP_IOWORKER` | `0` / `1`；默认 `1` | `0` 回退为 demux 线程直读（诊断） |
 | `MNP_TIMER_RES` | `0` / `1`；Windows 默认 `1` | `0` 不请求 1ms `timeBeginPeriod` |
 | `MNP_STALL_SEC` | `0`=关 / `>=3` 秒；默认 `15` | 渲染心跳停摆检测窗口 |

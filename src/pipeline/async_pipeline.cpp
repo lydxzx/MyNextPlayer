@@ -3231,28 +3231,23 @@ void AsyncPipeline::demuxLoop() {
     long long lp_last_ms = 0, lp_pkts = 0, lp_bytes = 0, lp_fail = 0;
     double lp_read_ms = 0.0, lp_push_ms = 0.0;
 
-    // 【直播音频 priming】直播 + 音频队列见底时，demux 若就地阻塞在视频队列 push 上，
-    // 会先被视频包堵住、读不到音频包 ⇒ 音频队列恒 0 ⇒ 音频钟推进极慢 ⇒ 渲染端
-    // 按钟放帧很慢 ⇒ 队列一直满（实测硬解 4K 直播 0.08~0.17×，push_block≈99%）。
-    // 这里把视频**编码包**按序暂存（绝不丢弃、限 64 包/1s），让读包继续走到音频，
-    // 把 PCM 垫到阈值后再按序恢复解码；到上限仍没垫起来就回到原阻塞背压。
-    // 只在直播 + 有音频 + 非 seek 时生效；MNP_LIVE_AUDIO_PRIME=0 关闭。
+    // 【直播读包与视频背压解耦】直播时视频队列满会让 demux 原地阻塞，音频包排在
+    // 后面读不到 ⇒ 音频队列恒 0 ⇒ 音频钟推进极慢 ⇒ 渲染端按钟放帧很慢 ⇒ 队列
+    // 一直满（实测硬解 4K 直播 0.08~0.17×，push_block≈99%）。这里把视频**编码包**
+    // 按序暂存（绝不丢弃、≤512 包且 PTS 跨度 ≤5s），让读包继续走到音频；车位空出
+    // 后按序恢复解码；到上限回落原阻塞背压。只在直播 + 有音频 + 非 seek 时生效。
+    // 音频主钟、seek/倍速语义不变；MNP_LIVE_DECOUPLE=0 关闭。
     const bool prime_enabled = [] {
-        const char* v = mnp_env("MNP_LIVE_AUDIO_PRIME");
+        const char* v = mnp_env("MNP_LIVE_DECOUPLE");
         return !(v && v[0] == '0');
     }();
-    const double prime_aq_ms = [] {
-        const char* v = mnp_env("MNP_LIVE_PRIME_AQ_MS");
-        const double d = v ? atof(v) : 500.0;
-        return (d >= 0.0 && d <= 5000.0) ? d : 500.0;
-    }();
     const double prime_cap_ms = [] {
-        const char* v = mnp_env("MNP_LIVE_PRIME_MAX_MS");
-        const double d = v ? atof(v) : 2000.0;
-        return (d >= 100.0 && d <= 8000.0) ? d : 2000.0;
+        const char* v = mnp_env("MNP_LIVE_DECOUPLE_MAX_MS");
+        const double d = v ? atof(v) : 5000.0;
+        return (d >= 100.0 && d <= 8000.0) ? d : 5000.0;
     }();
     std::deque<AVPacket*> v_pending;
-    constexpr size_t kPrimeCapPkts = 96;
+    constexpr size_t kPrimeCapPkts = 512;
     bool prime_active = false;
     bool prime_logged = false;
     int prime_peak = 0;
@@ -3304,12 +3299,14 @@ void AsyncPipeline::demuxLoop() {
             continue;
         }
 
-        // 暂存包优先按序消费：音频已垫起来、到上限或发生 seek 时恢复解码。
+        // 暂存包优先按序消费：视频队列有车位、到上限或发生 seek 时恢复解码。
+        // 不再依赖音频水位——音频见底正是要持续读包的对象，不能等它自己变好。
         bool have_pkt = false;
         if (!v_pending.empty()) {
-            const bool audio_ok = audio_stream_index_ < 0 || audio_queue_ms() >= prime_aq_ms;
+            const bool room = !video_queue_ ||
+                              video_queue_->size() < video_queue_->capacity();
             const bool cap_hit = v_pending.size() >= kPrimeCapPkts;
-            if (audio_ok || cap_hit || is_seeking_.load(std::memory_order_relaxed)) {
+            if (room || cap_hit || is_seeking_.load(std::memory_order_relaxed)) {
                 AVPacket* front = v_pending.front();
                 v_pending.pop_front();
                 av_packet_move_ref(pkt, front);
@@ -3323,7 +3320,7 @@ void AsyncPipeline::demuxLoop() {
                     if (prime_logged) {
                         prime_logged = false;
                         MNP_LOGI_OUT("Demuxer",
-                            "live.audio_prime state=end peak=%d aq_ms=%.0f elapsed_ms=%lld suppressed=%d",
+                            "live.decouple state=end peak=%d aq_ms=%.0f elapsed_ms=%lld suppressed=%d",
                             prime_peak, audio_queue_ms(), (long long)(now_ms - prime_t0_ms),
                             prime_suppressed);
                         prime_suppressed = 0;
@@ -3424,12 +3421,13 @@ void AsyncPipeline::demuxLoop() {
                 video_decoder_.setSkipNonRef(skip_far);
             }
 
-            // 【直播音频 priming】见循环头注释：只暂存编码包，不丢。
+            // 【直播读包与视频背压解耦】视频队列满就按序暂存编码包（不丢），
+            // 让 demux 继续读到音频；车位空出后按序恢复。到上限（5s/512 包）
+            // 回落到原阻塞背压。只暂存，不丢包，不改音频主钟。
             if (prime_enabled && is_live_stream_ && audio_stream_index_ >= 0 &&
-                audio_queue_ && !is_seeking_.load(std::memory_order_relaxed) &&
+                !is_seeking_.load(std::memory_order_relaxed) &&
                 seek_coord_.seek_trim_video_until_.load(std::memory_order_relaxed) < 0.0 &&
-                video_queue_ && video_queue_->size() >= video_queue_->capacity() &&
-                audio_queue_ms() < prime_aq_ms) {
+                video_queue_ && video_queue_->size() >= video_queue_->capacity()) {
                 const double tb_p = av_q2d(time_base_);
                 const bool span_ok =
                     v_pending.empty() ||
@@ -3448,7 +3446,7 @@ void AsyncPipeline::demuxLoop() {
                                 prime_log_last_ms = prime_t0_ms;
                                 prime_logged = true;
                                 MNP_LOGI_OUT("Demuxer",
-                                    "live.audio_prime state=begin aq_ms=%.0f vq=%zu/%zu",
+                                    "live.decouple state=begin aq_ms=%.0f vq=%zu/%zu",
                                     audio_queue_ms(), video_queue_->size(),
                                     video_queue_->capacity());
                             } else {
