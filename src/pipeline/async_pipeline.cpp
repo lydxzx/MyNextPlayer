@@ -3152,12 +3152,6 @@ void AsyncPipeline::demuxLoop() {
     // 帧率节制参数
     const double TARGET_FPS = 30.0;
     const double FRAME_INTERVAL_MS = 1000.0 / TARGET_FPS;
-    // 【音频饥饿解耦】视频队列满时不再就地阻塞 demux（那会连音频包一起
-    // 断供，见 4K 频道 5 包/s 现场）；把待解视频**包**按序暂存，demux 继续
-    // 读包并优先喂音频。上限 64 包（~2.5s，4K 约 6MB），满后才回到阻塞背压。
-    std::deque<AVPacket*> v_pending;
-    constexpr size_t kVPendingCap = 64;
-
     // 【P2.3】解码吞吐窗口计量：帧线程解码的真实成本发生在线程池而非
     // decode() 调用（积压返回占 88% 会稀释按调用计量），窗口法测
     // "解码忙碌时间/产出帧数" = 饱和时每帧成本，对同步/异步解码均鲁棒
@@ -3220,29 +3214,12 @@ void AsyncPipeline::demuxLoop() {
         // 正常路径（首帧呈现即释放）不受影响。
         maybeForceAudioGateStart();
         if (handleSeekRequest(runSeekOnDemuxThread)) {
-            // 换位置：暂存的旧包属于旧坐标系，必须整批丢弃。
-            for (AVPacket* p : v_pending) {
-                if (p) av_packet_free(&p);
-            }
-            v_pending.clear();
             continue;
         }
 
-        // 视频队列有空位时优先消费暂存包（严格按码流顺序），否则继续读包。
-        bool have_pkt = false;
-        if (!v_pending.empty() && video_queue_ &&
-            video_queue_->size() < video_queue_->capacity()) {
-            AVPacket* front = v_pending.front();
-            v_pending.pop_front();
-            av_packet_move_ref(pkt, front);
-            av_packet_free(&front);
-            have_pkt = true;
-        }
         DemuxReadResult rd{};
         rd.ok = true;
-        if (!have_pkt) {
-            rd = pumpPacket(pkt);
-        }
+        rd = pumpPacket(pkt);
         if (!rd.ok) {
             handleEofOrFailure(rd.worker_timeout);
             continue;
@@ -3307,29 +3284,6 @@ void AsyncPipeline::demuxLoop() {
                                  (long long)(now_ms - video_wait_key_start_ms_));
                 }
                 video_skip_pkts_ = 0;
-            }
-            // 【音频饥饿解耦】视频队列已满：不要把 demux 卡在解码/入队上，
-            // 先把该包按序暂存，继续读下一个包（音频包因此不会被视频背压
-            // 掐断）。队列腾出空位后由循环顶按顺序补解码。
-            // 暂存也满（>64 包 ≈2.5s）时**宁可丢该视频包也不阻塞读包**：
-            // 音频是主钟，断音比丢几帧视频严重得多。暂停/无音频时不走这条，
-            // 保持旧的阻塞背压（暂停期间不能把直播流读空）。
-            const bool audio_active =
-                audio_stream_index_ >= 0 && audio_output_.isOpen() &&
-                !pause_.paused_.load(std::memory_order_relaxed);
-            if (video_queue_ && video_queue_->size() >= video_queue_->capacity() &&
-                audio_active) {
-                if (v_pending.size() < kVPendingCap) {
-                    AVPacket* cloned = av_packet_clone(pkt);
-                    if (cloned) {
-                        v_pending.push_back(cloned);
-                        av_packet_unref(pkt);
-                        continue;
-                    }
-                } else {
-                    av_packet_unref(pkt);
-                    continue;
-                }
             }
             // ---- 视频解码 ----
             // 【seek 追赶跳过非参考帧】K→T 之间解码出的帧本来就不上屏，非参考帧
@@ -3701,10 +3655,6 @@ void AsyncPipeline::demuxLoop() {
         av_packet_unref(pkt);
     }
 
-    for (AVPacket* p : v_pending) {
-        if (p) av_packet_free(&p);
-    }
-    v_pending.clear();
     av_packet_free(&pkt);
     MNP_LOGD_OUT("Pipeline", "Demux thread exited");
 }

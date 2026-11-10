@@ -1066,6 +1066,7 @@ static bool currentGlContextIsGlx() {
 // 【VAAPI 零拷贝】load 阶段探测：EGL dma-buf 导入 + GL_OES_EGL_image + VA 导出入口。
 // 探测失败 = 本机/本驱动不支持，解码器保持同步 DtoH；不影响可播性。
 // ─────────────────────────────────────────────────────
+#ifndef _WIN32
 bool Renderer::probeVaapiEglInterop() {
     if (!use_gpu_ || use_vk_ || use_d3d11_) return false;
     if (vaapi_egl_) return true;
@@ -1125,6 +1126,7 @@ bool Renderer::uploadVaapiFrameEgl(AVFrame* frame) {
     }
     return true;
 }
+#endif  // !_WIN32
 
 // 【S2】首帧就绪后揭示窗口（跨平台）。幂等：未延迟或已揭示时直接返回。
 void Renderer::revealWindow() {
