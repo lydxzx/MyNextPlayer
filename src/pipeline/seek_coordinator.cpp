@@ -57,7 +57,7 @@ void SeekCoordinator::resetForLoad() {
     reached_eof_by_seek_.store(false, std::memory_order_relaxed);
     // 代数归零：新会话重新从"未发生 seek"的坐标系开始（F6 冷启动钉帧
     // 判据就是 gen==0；若在这里自增，每换一次台都会把冷启动钉帧永久关掉）。
-    seek_gen_.store(0, std::memory_order_acq_rel);
+    seek_gen_.store(0, std::memory_order_release);
 }
 
 

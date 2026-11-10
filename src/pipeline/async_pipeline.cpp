@@ -3329,10 +3329,15 @@ void AsyncPipeline::demuxLoop() {
             // 暂存也满（>64 包 ≈2.5s）时**宁可丢该视频包也不阻塞读包**：
             // 音频是主钟，断音比丢几帧视频严重得多。暂停/无音频时不走这条，
             // 保持旧的阻塞背压（暂停期间不能把直播流读空）。
+            // 【只给直播】VOD 的 seek 解码（K→T）会把队列顶满，若在这里丢包
+            // 会打断 HEVC 参考链：首帧变慢、POC 冲突、之后整段无视频。VOD
+            // 与任何 seek 期间一律走阻塞背压（暂停态同理）。
             const bool audio_active =
                 audio_stream_index_ >= 0 && audio_output_.isOpen() &&
                 !pause_.paused_.load(std::memory_order_relaxed);
-            if (video_queue_ && video_queue_->size() >= video_queue_->capacity() &&
+            if (is_live_stream_ && video_queue_ &&
+                video_queue_->size() >= video_queue_->capacity() &&
+                !is_seeking_.load(std::memory_order_relaxed) &&
                 audio_active) {
                 if (v_pending.size() < kVPendingCap) {
                     AVPacket* cloned = av_packet_clone(pkt);
