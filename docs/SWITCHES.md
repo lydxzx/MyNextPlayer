@@ -14,6 +14,7 @@
 |---|---|---|
 | `RENDER_BACKEND` | `d3d11` / `gl` / `vk`（别名 `vulkan`）/ `sw`；Windows 默认 `d3d11`，Linux 默认 `gl`，`vk` **必须显式指定**（不参与默认/自动回退） | 选择渲染后端；`--backend` 优先于它。`vk` 的能力与限制见下方[渲染后端矩阵](#渲染后端矩阵) |
 | `MNP_WINDOW` | `native` / `sdl`；默认 `native` | 窗口系统；native 不可用时自动回退 `sdl` |
+| `MNP_X11_GL` | `glx`；默认未设置=EGL 优先 | Linux X11 的 GL 上下文后端：默认先建 EGL（初始化/上下文/表面失败自动回落 GLX）；设 `glx` 强制走 GLX（驱动兼容/对照诊断）。探测与实际建窗共用同一开关，不会出现"探测 EGL、实际建 GLX" |
 | `MNP_RENDER_THREAD` | `0` / `1`；默认 `1`（仅 Windows 原生窗口） | `1`=窗口消息泵留在 owner 线程、渲染循环独立线程（拖动边框时画面/输入不停摆）；`0` 回退单线程（诊断/对照）。X11/SDL 无系统模态 resize 循环，恒走单线程 |
 | `MNP_HWDEC` | `auto` / `none`（别名 `software`/`sw`）/ `d3d11va`（`d3d11`）/ `cuda`（`nvdec`）/ `vaapi` / `vulkan` / `dxva2` / `vdpau`；默认 `auto` | 硬解后端偏好；`--hwdec` 优先。详见 [KERNEL_API.md](KERNEL_API.md) |
 | `MNP_AUDIO_BACKEND` | `sdl`；默认原生后端（Windows WASAPI / Linux PulseAudio） | `sdl` 强制走 SDL 兜底后端，便于设备兼容/门禁对照 |
@@ -72,7 +73,9 @@
 | `MNP_AUDIO_CLOCK_PADDING` | `0` / `1`；默认 `0` | `1` 把设备未播出的 padding 从音频时钟里减掉（仅 WASAPI 有该读数） |
 | `MNP_DISPLAY_TEMPO` | `auto` 或 `0.98..1.02`；默认未设置=1.0 | 48Hz 等非整数倍刷新下的音视频重定时（opt-in） |
 | `MNP_LIVE_SKIPNONREF` | `0` / `1`；默认 `1` | 直播 + **软解**时在会话启动前设置 `AVDISCARD_NONREF`（跳过非参考帧解码，降低 4K10/50 软解负载，视频更省但帧率略降；不改直播+硬解与所有点播）。软解帧线程不允许运行期切换，所以只在新会话生效；`0` 关闭。打点：`[Pipeline] live.skip_nonref state=on reason=sw_live` |
-| `MNP_LIVE_AUDIO_PRIME` | `0` / `1`；默认 `1` | 直播 + 音频队列低于 `MNP_LIVE_PRIME_AQ_MS`（默认 `300` 毫秒）时，视频队列满不再就地阻塞：把视频**编码包**按序暂存（不丢、≤64 包且 PTS 跨度 ≤`MNP_LIVE_PRIME_MAX_MS`，默认 `1000` 毫秒），让 demux 继续读到音频包；音频垫起后恢复按序解码。到上限仍无音频则回到阻塞背压。`0` 关闭。打点仅在状态变化时各一行：`[Demuxer] live.audio_prime state=begin/end …` |
+| `MNP_LIVE_AUDIO_PRIME` | `0` / `1`；默认 `1` | 直播 + 音频队列低于 `MNP_LIVE_PRIME_AQ_MS`（默认 `500` 毫秒）时，视频队列满不再就地阻塞：把视频**编码包**按序暂存（不丢、≤96 包且 PTS 跨度 ≤`MNP_LIVE_PRIME_MAX_MS`，默认 `2000` 毫秒），让 demux 继续读到音频包；音频垫起后恢复按序解码。到上限仍无音频则回到阻塞背压。`0` 关闭。打点仅在状态变化时各一行（10s 内重复计入 `suppressed=N`）：`[Demuxer] live.audio_prime state=begin/end …` |
+| `MNP_LIVE_PRIME_AQ_MS` | `0..5000` 毫秒；默认 `500` | 直播 priming 的音频低水位：音频队列低于它才暂存视频编码包（配合 `MNP_LIVE_AUDIO_PRIME`） |
+| `MNP_LIVE_PRIME_MAX_MS` | `100..8000` 毫秒；默认 `2000` | 直播 priming 的暂存上限（PTS 跨度）：到上限仍无音频就回到阻塞背压；同时受 ≤96 包限制 |
 | `MNP_LIVE_PROF` | `0` / `1`；默认 `0` | 直播读侧取证：每 2s 一行 `[Demuxer] live.prof`（读耗时/包率/码率/视频队列阻塞/音频水位/ioworker）。诊断专用，默认关闭；开启后只按固定周期输出、非事件流 |
 | `MNP_IOWORKER` | `0` / `1`；默认 `1` | `0` 回退为 demux 线程直读（诊断） |
 | `MNP_TIMER_RES` | `0` / `1`；Windows 默认 `1` | `0` 不请求 1ms `timeBeginPeriod` |
@@ -172,6 +175,7 @@
 
 | 开关 | 取值 | 语义 |
 |---|---|---|
+| `MNP_NO_CONFIG_SAVE` | 非空即启用；默认未设置 | 进程退出时不写用户配置（`~/.jishi_player.conf`）。ctest/回归脚本用它防止 e2e 切的倍速/视图模式落盘、污染下一次真实播放 |
 | `MNP_FAKE_AUDIO_LOST` | 非 0 | 第 30 次音频 write 伪造端点丢失 |
 | `MNP_FAKE_AUDIO_LOST_ONCE` | 非 0 | 端点丢失注入只做一次（WASAPI；配 `MNP_FAKE_AUDIO_LOST=1`，验证"重开后健康"） |
 | `MNP_FAKE_DEFAULT_DEV_CHANGE` | 非 0 | 第 30 个缓冲伪造"默认端点变化"通知（WASAPI，只触发一次） |
