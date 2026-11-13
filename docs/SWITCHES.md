@@ -68,8 +68,8 @@
 | `MNP_VSYNC_PACE` | `0` / `1`；默认 `1` | D3D11 的 vsync 节拍器；`0` 回退按音频时钟睡 |
 | `MNP_VSYNC_PACE_LEAD_MS` | 毫秒；默认自动（0.6 格位置时钟 / 1.2 格 delivered） | 节拍器提前量覆盖 |
 | `MNP_VSYNC_WAIT` | `0` / `1`；D3D11 默认 `1` | `0` 关闭 waitable 交换链等待 |
-| `MNP_AUDIO_CLOCK_POS` | `0` / `1`；默认 `1` | `1` 用设备播放位置时钟；`0` 用 delivered 字节时钟 |
-| `MNP_AUDIO_CLOCK_PADDING` | `0` / `1`；默认 `0` | `1` 把设备未播出的 padding 从音频时钟里减掉（仅 WASAPI 有该读数） |
+| `MNP_AUDIO_CLOCK_POS` | `0` / `1`；默认 `1` | `1` 用设备播放位置时钟；`0` 用 delivered 字节时钟。Pulse 无位置读数 ⇒ 实际走 delivered+padding 口径 |
+| `MNP_AUDIO_CLOCK_PADDING` | `0` / `1`；默认 `1` | `1`（A13 起）把设备未播出的 padding 从音频时钟里减掉，时钟口径=**耳朵正在听的位置**（WASAPI 与 Pulse 有平滑读数；SDL 无读数=空操作）。`0` 显式回退 delivered 口径（时钟比可闻内容超前一个设备缓冲，Pulse 上 tlength 100~250ms） |
 | `MNP_DISPLAY_TEMPO` | `auto` 或 `0.98..1.02`；默认未设置=1.0 | 48Hz 等非整数倍刷新下的音视频重定时（opt-in） |
 | `MNP_LIVE_SKIPNONREF` | `0` / `1`；默认 `1` | 直播 + **软解**时在会话启动前设置 `AVDISCARD_NONREF`（跳过非参考帧解码，降低 4K10/50 软解负载，视频更省但帧率略降；不改直播+硬解与所有点播）。软解帧线程不允许运行期切换，所以只在新会话生效；`0` 关闭。打点：`[Pipeline] live.skip_nonref state=on reason=sw_live` |
 | `MNP_IOWORKER` | `0` / `1`；默认 `1` | `0` 回退为 demux 线程直读（诊断） |

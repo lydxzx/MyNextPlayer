@@ -52,6 +52,11 @@ public:
     std::atomic<uint64_t> diag_consumed_seq_{0};
     std::atomic<uint64_t> diag_last_arrivals_{0};
     std::atomic<long long> seek_post_ms_{0};        // 【R4】请求投递时刻（排队时长锚点）
+    // 【A12】最近一次用户 seek 请求（含松手结算）的投递时刻，只写不清：
+    // 门控放行用它判断"连击静默窗"——连击节奏（60~90ms/拍）下两拍之间
+    // pending 会短暂为 false，放行若只看 pending/in_flight 会让音频在
+    // 长按中途反复起停，与视频供数（trim 解码占用 demux）形成渐进分化。
+    std::atomic<long long> last_req_ms_{0};
     std::atomic<double> seek_req_target_{0.0};     // 连击覆盖写
     std::atomic<int> seek_done_flag_{0};           // SEEK 完成事件待渲染线程 dispatch
     std::atomic<double> seek_done_target_{0.0};
@@ -167,6 +172,10 @@ public:
     // 顺序契约：先写裁剪阈值/精确标记，最后 release 清 pending——音频线程
     // acquire 看到 false 时前两者已可见。
     void cancelTrimToKeyframe();
+
+    // 【F1】精确追赶超预算放弃、落点落后目标超过 1.2 帧时置位：松手结算补一次
+    // 精确 seek 到累积目标（与 decideTrimBudget 现场取消同口径）。demux 线程调用。
+    void markNeedSettle() { need_settle_ = true; }
 
     // 精确 seek 布防（原 2220-2225）：trim 区间 + 预算 + 帧间隔 + 精确标记清位。
     void armTrimRegion(double target_pts, bool can_trim, double budget_ms,

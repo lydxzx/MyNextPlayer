@@ -450,6 +450,11 @@ private:
     // 只动相对基线，不动 clock_offset_（上屏/字幕/进度的绝对口径保持落点）。
     void alignVideoBaselineToAudioAnchor(double anchor_pts, const char* where);
     bool discardStaleAudioGate(const char* where);    // 【修改317】陈旧门控检测与重布防
+    // 【A12】连击静默窗：请求待消费 / executeSeek 在途 / 最近 400ms 内有过
+    // seek 请求（含松手结算）任一成立即视为"连击进行中"。门控放行（present）、
+    // 音频线程超时兜底、F2 看门狗三处共用，保证长按期间音频完全静默、
+    // 松手结算落点呈现后一次放行，三处口径不会互相抢跑。
+    bool seekQuietWindowActive() const;
     // 【修改394a】seek_audio_gate_retries_ 已随 seek 状态域迁 SeekCoordinator
     double audioAnchorAtSeekLanding(double first_audio_pts);  // 【修改316】音频锚点/前缀丢弃
     void establishClockBaseline(int64_t frame_pts);  // 首帧 PTS↔音频时钟映射
@@ -527,6 +532,19 @@ private:
     long long pace_n_map_ = 0;      // 退回：媒体↔墙上映射失准（暂停/变速/seek）
     long long pace_n_jump_ = 0;     // 退回：目标在未来 >100ms（时钟跳变）
     void paceStatLine();           // 【#107】把上面几个数打成一行
+    // 【直播欠载协同暂停】视频队列被抽空、音频却还在播时，音频会单独跑远，
+    // 之后只能靠丢帧快进追上（用户可见的"FPS 掉到十几 + 音画不同步"）。
+    // 这里把音频设备一并停住，回填够再按冻结秒数续接时钟，两边关系不变。
+    bool rebuffer_hold_ = false;
+    long long rebuffer_hold_start_ms_ = 0;
+    double rebuffer_hold_clock_ = 0.0;
+    long long rebuffer_last_frame_ms_ = 0;
+    void maybeHoldForRebuffer();
+    void leaveRebufferHold();
+    // 暂存满时视频包被丢弃的计数（此前静默）
+    long long video_drop_pkts_ = 0;
+    long long video_drop_logged_ = 0;
+    long long video_drop_last_ms_ = 0;
     // 本帧该睡到什么时候。true = 节拍器接管了本帧；false = 调用方必须走原来的按时钟睡。
     bool paceSleep(double video_time, double audio_time);
 
@@ -703,6 +721,9 @@ private:
     //（388 原子口径随搬；门控配套的 gated_first_audio_pts_/gate_first_audio_ms_
     // 属音频锚点家族，仍留本类）。
     std::atomic<double> gated_first_audio_pts_{AV_NOPTS_VALUE}; // 门控期间首个音频 PTS
+    // 【A10】last_seek_landing_sec_ 的代数标签（采纳时的 seek_gen_）：
+    // discardStaleAudioGate 只在参考与当前拍同代时才信任它。
+    std::atomic<uint64_t> landing_gen_{0};
     std::atomic<long long> gate_first_audio_ms_{0};             // 首帧时间戳（超时用）
     std::atomic<bool> audio_gate_present_pending_{false};      // 【冷启动对齐】待呈现后释放
     // 【F6·2026-11-06】冷启动基线钉帧：门控放行时把 first_video_pts_ 钉在
@@ -736,6 +757,15 @@ private:
     std::atomic<long long> demux_wall_origin_ms_{0};   // demux 节流墙钟回退原点（首帧基线锚定时刻）
     bool pace_anchor_locked_ = false;        // 【#116】pacer anchor 是否已锁到 vblank 网格
     double present_vt_ = 0.0;                // 【第10章 A】本帧相对视频时刻（presentGpu 配对用）
+    // 【A14】上一帧参与同步判定的原始 PTS（直播 PTS 不连续检测）。渲染线程
+    // 读写，flush/换台由 demux 线程置无效（原子，避免跨线程数据竞争）。
+    std::atomic<int64_t> last_sync_frame_pts_{AV_NOPTS_VALUE};
+    // 【A16】最近一次"已对齐呈现"（|diff|≤0.15s）时的内容配对偏移
+    // = 音频内容PTS(anchor+mediaClock) − 上屏帧PTS。渲染线程维护；
+    // 跳变快进用它把新帧内容映射回音频坐标（解码断档期间音频多走的
+    // 秒数不会污染目标值）。换台随会话失效。
+    std::atomic<double> sync_pair_offset_{0.0};
+    std::atomic<long long> sync_pair_ms_{0};
 
     // ---- 【冷启动对齐】首帧呈现后释放音频门控 ----
     void markStartupFrameReady();       // 揭示窗口/OSD/媒体钟（幂等，不含音频）
@@ -1082,6 +1112,10 @@ private:
     std::atomic<bool> audio_flush_req_{false};      // audio_decoder_.flush 请求化
                                                     // （avcodec_flush_buffers 须在
                                                     //  音频解码线程内执行）
+    // 【F1】精确追赶超预算放弃后，音频需从新落点重解重锚。demux 线程置位，
+    // 音频线程 flush 时消费并重置 gated 锚点；呈现路径放行前若仍待消费则保持
+    // 门控，堵死"落点帧已呈现但 gated 锚点仍停在旧目标 T"的音画分叉竞态。
+    std::atomic<bool> audio_gate_reanchor_req_{false};
 
     // ---- 【缺陷修复】seek 键压测状态（门禁用，渲染循环内注入） ----
     // 【修改402·3b-C2】seek_stress_count_/last_ms_/start_ms_ 已迁入

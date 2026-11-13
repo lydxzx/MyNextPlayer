@@ -56,6 +56,7 @@ public:
     int latencyMs() const override { return latency_ms_; }
     // 【复审修复】Pulse 原先没有 position/padding ⇒ Linux 音频时钟恒按 delivered
     // 计，比耳朵听到的位置早一个设备缓冲。用 pa_stream_get_latency 给 padding。
+    // 【A13】实现内部 EMA 平滑（锯齿不进时钟），见 .cpp。
     double outputPaddingSeconds() const override;
     // 【W-⑨ 前置】pa_stream_connect_playback 传具名 sink 时若不存在会直接连接失败
     // （由 AudioOutput 回落 SDL 后端），所以"open 成功且请求了具名 sink"就是真在用
@@ -103,6 +104,9 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> lost_{false};
     std::atomic<unsigned long> loss_hr_{0};
+    // 【A13】padding EMA（mutable：outputPaddingSeconds 是 const，渲染线程取时钟
+    // 时调用；写侧做 CAS 更新，读侧原子取——锯齿不进时钟）
+    mutable std::atomic<double> pad_ema_{0.0};
     int rate_ = 0;
     int channels_ = 0;
     int latency_ms_ = 0;

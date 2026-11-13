@@ -473,6 +473,11 @@ void PulseAudioBackend::onStreamWrite(pa_stream* s, size_t nbytes) {
                         static_cast<int64_t>(0), PA_SEEK_RELATIVE) < 0) {
         markDeviceLost((unsigned long)pa_context_errno(ctx_), "write");
     }
+    // 【A13】请求 timing 更新：pa_stream_get_latency 需要 timing info，而
+    // libpulse 不主动周期推送（实测恒返回 -PA_ERR_NODATA，padding 校正
+    // 完全失效）。写入回调本来就在 mainloop 线程，顺路请求一次（开销≈
+    // 一次 RTT 的 control 消息，与写频率同量级）。mpv ao_pulse 同款做法。
+    pa_stream_update_timing_info(s, nullptr, nullptr);
 }
 
 // ---- start/stop：cork（暂停设备取数，不断流不重建）----
@@ -544,6 +549,12 @@ void PulseAudioBackend::close() {
 
 // 【复审修复】设备端缓冲时长：delivered - padding = 耳朵正在听的位置。
 // 旧实现没覆写 ⇒ 基类返回 0，Linux 音频时钟恒超前一个 tlength（~40ms）。
+// 【A13·2026-11-12】加 EMA 平滑：pa_stream_get_latency 的读数随每个写入
+// 周期在 0..tlength 之间锯齿（i_audio_system.h 契约要求实现方自己平滑，
+// "锯齿直接进时钟会让调度器拿着一抖一抖的差值做决定"）。α=0.25 下残差
+// 约 ±0.05×tlength（tlength~200ms 时 ±10ms，低于唇音同步感知阈值 45ms），
+// 收敛时间 ~4 个采样点。这也是 paddingAware 时钟能在 Linux 默认开启的
+// 前提（AudioOutput 的 MNP_AUDIO_CLOCK_PADDING）。
 double PulseAudioBackend::outputPaddingSeconds() const {
     if (!stream_ || !mainloop_ || lost_.load(std::memory_order_relaxed)) {
         return 0.0;
@@ -554,9 +565,26 @@ double PulseAudioBackend::outputPaddingSeconds() const {
     const int rc = pa_stream_get_latency(stream_, &usec, &neg);
     pa_threaded_mainloop_unlock(mainloop_);
     if (rc != 0 || neg) {
-        return 0.0;
+        // 【A13 取证】padms 恒 0 的现场：读数失败原因取证（默认关，MNP_SYNCDBG=1）
+        static std::atomic<int> s_pad_diag{0};
+        const char* dbg = mnp_env("MNP_SYNCDBG");
+        if (dbg && dbg[0] == '1' && s_pad_diag.fetch_add(1) < 5) {
+            fprintf(stderr, "[Audio] pad.read rc=%d neg=%d usec=%u ema=%.3f\n",
+                    rc, neg, (unsigned)usec,
+                    pad_ema_.load(std::memory_order_relaxed));
+        }
+        return pad_ema_.load(std::memory_order_relaxed);   // 读数失败沿用平滑值
     }
-    return static_cast<double>(usec) / 1000000.0;
+    const double sample = static_cast<double>(usec) / 1000000.0;
+    // EMA：跨线程读（渲染线程取时钟）与这里写（音频/取数线程）并发 ⇒ 原子。
+    double prev = pad_ema_.load(std::memory_order_relaxed);
+    double next;
+    do {
+        prev = pad_ema_.load(std::memory_order_relaxed);
+        next = prev + (sample - prev) * 0.25;
+    } while (!pad_ema_.compare_exchange_weak(prev, next,
+                                             std::memory_order_relaxed));
+    return next;
 }
 
 }  // namespace audio

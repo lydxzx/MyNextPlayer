@@ -389,8 +389,13 @@ private:
         return on;
     }
     // env 只读一次（与 renderDiag 同规矩：运行期改 env 从来不是契约）
+    // 【A13·2026-11-12】默认改为**开**：delivered 口径比耳朵听到的内容超前
+    // 一个设备缓冲（Pulse tlength 100~250ms，唇音同步感知阈值 45ms ⇒ 用户
+    // 报告"声音与字幕不同步"），且 Pulse 后端已实现平滑的 padding 读数
+    // （锯齿不进时钟）。无读数的后端（SDL）outputPaddingSeconds 返回 0，
+    // 开关形同关；MNP_AUDIO_CLOCK_PADDING=0 显式回退 delivered 口径。
     static bool paddingAwareClock() {
-        static const bool on = [] { const char* v = getenv("MNP_AUDIO_CLOCK_PADDING"); return v && *v && v[0] != '0'; }();
+        static const bool on = [] { const char* v = getenv("MNP_AUDIO_CLOCK_PADDING"); return !(v && v[0] == '0'); }();
         return on;
     }
 

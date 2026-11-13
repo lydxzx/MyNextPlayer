@@ -146,15 +146,17 @@ bool AudioOutput::openDevice() {
            backend_->actualSampleRate(), backend_->actualChannels(), samples,
            backend_->name());
 
-    // 【#98】口径必须自己说清楚：开着时 mediaClock 减掉"设备里还没播出去"的那一段，
-    // 说的是**耳朵正在听第几秒**；关着（默认）说的是**交到设备第几秒**。
-    // 这行是 A/B 的现场证据，而且**不依赖 SYNCDBG**——对照实验因此不必打开诊断，
-    // 免得往被测路径加每 60 帧一次的 stderr 写（#96 的采样器同规矩）。
-    // 边界：目前只有 WASAPI 后端提供这个读数，SDL/Pulse 返回 0 ⇒ 开关在那些后端上是空操作。
+    // 【#98】口径必须自己说清楚：开着（A13 起默认）时 mediaClock 减掉
+    // "设备里还没播出去"的那一段，说的是**耳朵正在听第几秒**；关着说的是
+    // **交到设备第几秒**。这行是 A/B 的现场证据，而且**不依赖 SYNCDBG**——
+    // 对照实验因此不必打开诊断，免得往被测路径加每 60 帧一次的 stderr 写
+    // （#96 的采样器同规矩）。
+    // 边界：WASAPI 与 Pulse 提供平滑的 padding 读数；SDL 返回 0 ⇒ 开关在
+    // 那个后端上是空操作。
     MNP_LOGD_OUT("Audio", "audioClock 口径=%s（env MNP_AUDIO_CLOCK_PADDING）",
            !audioClockValid() ? "pending：设备刚开、等首个音频帧锚定"
            : audioClockIsAudible() ? "audible：已减设备内未播出段"
-                                   : "delivered：设备已接收位置（默认）");
+                                   : "delivered：设备已接收位置（显式回退）");
 
     // 【W-⑨ 前置】"实际在用的设备"由后端说了算：请求名不可用（或后端一期不支持具名
     // 设备，如 WASAPI 只取默认端点）时 effective 为空，deviceName() 就不再冒充。

@@ -37,6 +37,9 @@ public:
         int batch_drop_cap = 90;            // 批量丢弃安全上限（≈3.75s@24fps）
         double pts_jump_s = 3.0;            // 直播 PTS 跳变判定（diff > 3s）
         int pts_jump_frames = 5;            // 持续跳变帧数（防单帧毛刺误判）
+        // 【A14】相邻上屏帧的媒体时间步长异常阈值：正常 0.02~0.04s（25/50fps），
+        // HLS 分段/ts2hls 重封装的 PTS 不连续实测单帧跳 4.5s。
+        double pts_step_jump_s = 1.0;
     };
 
     enum class Action {
@@ -61,6 +64,19 @@ public:
     bool evalJump(double video_time, double clock, bool live);
     void resetJump() { jump_frames_ = 0; }
     int jumpFrames() const { return jump_frames_; }
+
+    // 【A14】直播 PTS 不连续的单帧判据（纯函数，单测固化）：相邻上屏帧的
+    // 媒体时间步长超阈值即时间轴断了。与 evalJump 的分工：本判据在**计算
+    // diff 之前**就地重锚并丢本帧，避免那几帧带着 4.5s 的错位上屏；
+    // evalJump 仍负责"时钟侧渐进发散"的兜底（连续 5 帧）。
+    static bool isPtsStepDiscontinuity(int64_t prev_pts, int64_t cur_pts,
+                                       double time_base, const Config& cfg) {
+        if (prev_pts == kNoPts || cur_pts == kNoPts || !(time_base > 0.0)) {
+            return false;
+        }
+        const double step = static_cast<double>(cur_pts - prev_pts) * time_base;
+        return step > cfg.pts_step_jump_s || step < -cfg.pts_step_jump_s;
+    }
 
     // ── ② 帧分类（无状态纯函数）──────────────────────────────────
     // diff = video_time - clock。判停语义见 batchDropReached。

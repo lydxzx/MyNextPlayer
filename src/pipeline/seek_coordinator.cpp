@@ -26,6 +26,7 @@ static bool seekLogEnabled() {
 void SeekCoordinator::resetForLoad() {
     seek_req_pending_.store(false);
     seek_post_ms_.store(0);   // 【R4】排队锚点一并复位，否则新播放的第一跳会拿到旧时刻
+    last_req_ms_.store(0, std::memory_order_relaxed);   // 【A12】新会话无连击静默窗
     seek_intent_time_.store(-1.0, std::memory_order_relaxed);   // 新片子的 seek_by 不该继承上一片意图
     // 【修改398】上一片的松手结算不带进新片（否则新片首帧后补跳一次旧目标）
     settle_req_pending_.store(false);
@@ -57,7 +58,7 @@ void SeekCoordinator::resetForLoad() {
     reached_eof_by_seek_.store(false, std::memory_order_relaxed);
     // 代数归零：新会话重新从"未发生 seek"的坐标系开始（F6 冷启动钉帧
     // 判据就是 gen==0；若在这里自增，每换一次台都会把冷启动钉帧永久关掉）。
-    seek_gen_.store(0, std::memory_order_release);
+    seek_gen_.store(0, std::memory_order_acq_rel);
 }
 
 
@@ -71,6 +72,8 @@ void SeekCoordinator::postSettleRequest() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     settle_post_ms_.store(ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL);
+    last_req_ms_.store(settle_post_ms_.load(std::memory_order_relaxed),
+                       std::memory_order_relaxed);   // 【A12】结算也是 seek 请求
     settle_post_seq_.store(seek_req_seq_.load(std::memory_order_relaxed));
     settle_req_count_.fetch_add(1, std::memory_order_relaxed);
     settle_req_pending_.store(true);
@@ -121,6 +124,7 @@ void SeekCoordinator::postRequest(double target_pts) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const long long post_ms = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    last_req_ms_.store(post_ms, std::memory_order_relaxed);   // 【A12】连击静默窗锚点
     seek_req_seq_.fetch_add(1, std::memory_order_relaxed);   // 【修改397】攒拍计数（连击判据）
     if (!seek_req_pending_.exchange(true)) {
         seek_post_ms_.store(post_ms);
