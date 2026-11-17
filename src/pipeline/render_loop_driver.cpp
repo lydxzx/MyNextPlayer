@@ -44,6 +44,9 @@ static long long uiNowMs() {
 // 389b 已补绘制），≥33ms 节流与按键重复率同量级。淡入淡出也由这里驱动（队列空转圈时
 // 不冻结）。
 void RenderLoopDriver::tickUiMain() {
+    // 【全屏光标自动隐藏】每圈收敛一次（内部幂等去重，同值零开销）。放在
+    // 控制栏 tick 前：读到的是上一圈的可见性快照，滞后一圈（~16ms）无影响。
+    o_.updateCursorVisibility();
     if (o_.renderer_ready_ && !o_.headless_ && !o_.lowlat_passthrough_) {
         bar_.tickControlBar(o_.pause_.paused_.load(std::memory_order_relaxed),
                           services_.getCurrentTime(), services_.getDuration(), true);
@@ -189,6 +192,12 @@ LoopOutcome RenderLoopDriver::run() {
             }
         }
 
+        // 0-sync. 【音画同步独立指标】MNP_AVSYNC_TRACE=1 时每 100ms 采样一次
+        // av.drift（默认关：函数内首行即返回，零开销）。
+        o_.avSyncTick();
+        // 【S1 拖动静音】拖动/连击窗结束后恢复 PCM 增益（无拖动时首行返回）
+        o_.scrubAudioTick();
+
         // 0-press. 【缺陷修复】seek 键压测注入（门禁用）：模拟用户连续敲击
         // 左右键，走真实 handleInput → controller::seek → 请求化 → demuxLoop
         // 消费路径（跨平台，不依赖 xdotool）
@@ -321,8 +330,20 @@ LoopOutcome RenderLoopDriver::run() {
         // A08 2.5 控制栏统一 tick（每圈必经，自节流；见 tickUiMain 注释）
         tickUiMain();
 
+        // A08b【S1 联合起播】松手结算在途：本圈照常弹帧但不上屏（保留当前
+        // 画面），等最终落点帧到达后由呈现路径"先放行音频、再送显"。
+        // 长按期间伪 KeyUp 的布防会被随后的 KeyDown 作废（见 seekSettle）。
+        o_.jointPresentHoldTick();
+
         // A09 3. Seek 中
         if (o_.is_seeking_) {
+            // 【拖动跟手】连击/拖动期间即使在 executeSeek 中也把落点帧放出去：
+            // 否则两次 seek 之间的可渲染窗口只有几毫秒，整段拖动画面停在旧
+            // 位置（实测 2s 无画）。此分支只会拿到落点帧——非落点帧在
+            // renderFrameFromQueue 的拖动期分支里就被丢弃。
+            if (o_.seekBurstActive()) {
+                o_.renderFrameFromQueue();
+            }
             services_.handleSeekingState();
             continue;
         }

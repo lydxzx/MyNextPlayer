@@ -374,6 +374,12 @@ void AudioOutput::start() {
 
     // 【蓝图 1.5】按需打开：首次播放时才打开音频设备（经后端）
     if (openDevice() && backend_) {
+        // 记录起播时刻：起播瞬态（首次交付前）设备位置常滞后，上层据此
+        // 禁用"停走→墙钟外推"，避免音频钟凭空前移 0.2~0.3s 造成恒定失步。
+        start_wall_ms_.store(
+            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count(),
+            std::memory_order_relaxed);
         backend_->start();
         playing_ = true;  // 【P3.3】供热切换后恢复
     }
@@ -661,6 +667,10 @@ int AudioOutput::fillAudio(uint8_t* stream, int len) {
         memset(stream + (filled > 0 ? filled : 0), 0, len - (filled > 0 ? filled : 0));
     }
 
+    // 【S1 拖动静音】交付增益包络：按住拖动淡出、松手淡入（只乘 PCM，不改正弦
+    // 时钟计数）。放在欠载补零之后：静音段本身已是 0，不受影响。
+    applyScrubGain(stream, filled);
+
     // 【F2-C 音频时钟】只把**真实 PCM** 计入"已播"：欠载补的静音不是媒体内容，
     // 计进去会让音频时钟跑在声音前面（设备播 1s 静音 = 时钟 +1s，而耳朵听到的
     // 还是 1s 前的内容）——用户现场"连续拖动边框后音画不平"就是这条：每次欠载
@@ -790,4 +800,35 @@ int AudioOutput::fillAudio(uint8_t* stream, int len) {
     }
 
     return filled;
+}
+
+// 【S1 拖动静音】按 30ms 线性斜坡把 scrub_gain_ 推向目标（0=静音 / 1=正常），
+// 逐帧步进、单调不过冲；只处理本次真实交付的 filled 字节（S16，三后端一致）。
+void AudioOutput::applyScrubGain(uint8_t* stream, int filled_bytes) {
+    if (!stream || filled_bytes <= 0) return;
+    const float target = scrub_mute_target_.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
+    if (scrub_gain_ >= 1.0f && target >= 1.0f) return;   // 常开快路径
+    const int ch = backend_ && backend_->actualChannels() > 0
+                       ? backend_->actualChannels() : 2;
+    const int rate = sample_rate_ > 0 ? sample_rate_ : 48000;
+    const int frame_bytes = 2 * ch;                      // S16 interleaved
+    const int frames = filled_bytes / frame_bytes;
+    if (frames <= 0) return;
+    const float step = 1.0f / std::max(1.0f, 0.030f * (float)rate);   // 30ms 满幅
+    int16_t* p = reinterpret_cast<int16_t*>(stream);
+    float g = scrub_gain_;
+    for (int i = 0; i < frames; ++i) {
+        if (g < target) {
+            g = std::min(target, g + step);
+        } else if (g > target) {
+            g = std::max(target, g - step);
+        }
+        if (g < 0.9999f) {
+            const float gg = g;
+            for (int c = 0; c < ch; ++c) {
+                p[(size_t)i * ch + c] = (int16_t)((float)p[(size_t)i * ch + c] * gg);
+            }
+        }
+    }
+    scrub_gain_ = g;
 }

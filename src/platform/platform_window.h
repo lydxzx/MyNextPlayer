@@ -114,6 +114,11 @@ public:
     // 默认 false——未覆盖的后端语义为"无全屏能力"，isFullscreen 恒 false。
     virtual bool isFullscreen() const { return false; }
 
+    // 【全屏光标自动隐藏】显示/隐藏窗口光标（X11=空光标挂载；SDL=SDL_ShowCursor；
+    // Win32=ShowCursor 计数、投递到 owner 线程执行并在销毁前恢复）。
+    // 管线层按圈收敛并去重后才下发，实现侧仍做一层幂等；不支持的后端保持默认 no-op。
+    virtual void setCursorVisible(bool visible) { (void)visible; }
+
     // 配合 WindowConfig.deferShow 使用：首帧就绪后把窗口显示出来。
     // 默认 no-op——未实现该能力的后端（或未设 deferShow 时）行为零变化。
     virtual void showWindow() {}

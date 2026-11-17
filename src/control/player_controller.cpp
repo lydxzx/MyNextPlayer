@@ -3,6 +3,7 @@
 #include "core/config/config.h"
 #include "audio/AudioOutput.h"
 #include "audio/audio_device_resolve.h"
+#include "pipeline/seek_coordinator.h"   // 【seek 时序台账】seektrace
 #include "util/log.h"
 #include <iostream>
 #include <sstream>
@@ -182,10 +183,9 @@ bool PlayerController::requestMediaNav(int delta) {
 void PlayerController::play() {
     if (!pipeline_) return;
     
-    // 如果正在 SEEK，忽略播放请求
-    if (pipeline_->isSeeking()) {
-        return;
-    }
+    // 【S4】seek 在途时不丢弃播放请求：resumePlayback 会把它记成 pending，
+    // 由渲染循环在 executeSeek 收口后补执行（原先直接 return 会让"暂停态
+    // 连发 seek 后立刻播放"永远停在暂停）。
 
     // 【片尾重播 2026-10-26】暂停在片尾时按播放 = 从头重播（mpv keep-open /
     // VLC / YouTube Replay 同行为）。否则 resume 没有新帧可播，按钮像没反应。
@@ -601,6 +601,11 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
             (act == KeyAction::SEEK_BACK || act == KeyAction::SEEK_FWD) ||
             (act == KeyAction::NONE &&
              (event.key == MnpKey::Left || event.key == MnpKey::Right));
+        if (seek_key) {
+            // 【seek 时序台账】KeyUp 到达用户态：Win32 WM_KEYUP 不自带硬件
+            // 时间戳（available=0），本行 t_ms 即用户态可见的松手时刻。
+            jishi::pipeline::seektrace::log("keyup", 0, 0, "hw_ts=unavailable");
+        }
         if (seek_key && pipeline_) {
             pipeline_->seekSettle();
         }

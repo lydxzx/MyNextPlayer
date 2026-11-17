@@ -603,6 +603,10 @@ mnp_add_test(test_firstframe_shape logic tests/test_firstframe_shape.cpp
 mnp_add_test(test_presentation_count logic tests/test_presentation_count.cpp)
 mnp_add_test(test_frame_scheduler logic tests/test_frame_scheduler.cpp
     src/pipeline/frame_scheduler.cpp)
+# 【D1/D2/D3】seek 状态机：精确目标清零（视频落点+音频确认）、结算宽限、
+# 连击判据只看请求静默时长。纯状态，不需要片源/解码器/窗口。
+mnp_add_test(test_seek_state logic tests/test_seek_state.cpp
+    src/pipeline/seek_coordinator.cpp)
 # 【修改353】直播起播对齐决策：δ 的容差/方向/纪元差边界（现场 143~395ms）
 mnp_add_test(test_live_start_align logic tests/test_live_start_align.cpp)
 mnp_add_test(test_hw_fallback logic tests/test_hw_fallback.cpp)  # 【修改71】HW 回退决策

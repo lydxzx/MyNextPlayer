@@ -110,6 +110,13 @@ public:
     // 语义必须是"已打开的那个"，不是"请求的那个"。
     virtual bool usedDefaultDevice() const { return true; }
 
+    // 【架构抽取③】后端是否支持"设备侧 padding/位置"查询族
+    //（outputPaddingSeconds / outputPositionSeconds 有真实实现）。
+    // Pulse/WASAPI 真（设备位置 sample 级可查）；SDL 假（回调直取模型，
+    // 两个查询恒 0/-1，音频时钟走 delivered 字节口径）。上层用它决定
+    // 音频钟走设备位置口径还是 delivered 口径，不再按后端名硬编码判断。
+    virtual bool supportsPadding() const { return false; }
+
     // 后端名（日志/诊断：sdl / wasapi / pulse / alsa）
     virtual const char* name() const = 0;
 };

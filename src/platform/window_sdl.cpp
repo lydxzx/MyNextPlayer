@@ -319,6 +319,11 @@ public:
                                 fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
     }
 
+    // 【全屏光标自动隐藏】SDL 兜底路径同语义；SDL 内部自带状态缓存
+    void setCursorVisible(bool visible) override {
+        SDL_ShowCursor(visible ? SDL_ENABLE : SDL_DISABLE);
+    }
+
     int desktopWidth() override {
         SDL_DisplayMode dm;
         if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0) return dm.w;

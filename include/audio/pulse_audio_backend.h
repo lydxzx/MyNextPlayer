@@ -58,6 +58,9 @@ public:
     // 计，比耳朵听到的位置早一个设备缓冲。用 pa_stream_get_latency 给 padding。
     // 【A13】实现内部 EMA 平滑（锯齿不进时钟），见 .cpp。
     double outputPaddingSeconds() const override;
+    // 【架构抽取③】padding 有真实实现（pa_stream_get_latency + EMA）；
+    // 设备位置查询（outputPositionSeconds）无，仍走 delivered 字节口径。
+    bool supportsPadding() const override { return true; }
     // 【W-⑨ 前置】pa_stream_connect_playback 传具名 sink 时若不存在会直接连接失败
     // （由 AudioOutput 回落 SDL 后端），所以"open 成功且请求了具名 sink"就是真在用
     // 那个 sink；只有空串（默认）才算默认设备。

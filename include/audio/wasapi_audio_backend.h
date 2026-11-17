@@ -55,6 +55,8 @@ public:
     double outputPaddingSeconds() const override { return pad_ema_.load(std::memory_order_relaxed); }
     // 【第10章 B/修改240】IAudioClock2 设备播放位置 + QPC 插值；拿不到 -1
     double outputPositionSeconds() const override;
+    // 【架构抽取③】padding/位置查询族有真实实现（IAudioClock2 + EMA padding）
+    bool supportsPadding() const override { return true; }
     // 【W-⑨】按 endpoint id / 友好名选择渲染端点
     std::vector<AudioDeviceInfo> enumerateOutputDevices() override;
     bool usedDefaultDevice() const override { return used_default_; }

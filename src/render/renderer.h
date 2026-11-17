@@ -84,6 +84,9 @@ namespace jishi { namespace render {
         // F 键 toggle 以此为准：WM 拒绝全屏/时机未到时重按可重试，
         // 不依赖管线侧的期望值。
         bool isWindowFullscreen() const;
+        // 【全屏光标自动隐藏】窗口光标显隐（GL=窗口系统；SW=SDL 光标）。
+        // 调用方（管线）已按圈去重，这里直接转发。
+        void setWindowCursorVisible(bool visible);
         const jishi::platform::IWindowSystem* windowSystem() const { return ws_.get(); }
 
         // 【S2 消除首帧前空白窗】配合 WindowConfig.deferShow：窗口建好后先不

@@ -9,6 +9,24 @@ namespace jishi {
 namespace pipeline {
 
 // =====================================================================
+// 【seek 时序台账】MNP_SEEK_TRACE=1（默认关、零行为变化）时输出
+// `[Seek] trace.<event> t_ms=.. tid=.. gen=.. req_seq=.. <k=v>`。
+// 用途：把"松手→送显"拆成可判定的段（release 入口/出口、节流/最终提交、
+// 消费、flush、demux seek、首帧解码、首帧入队、首帧送显、同步等待、present）。
+// 生产构建默认关闭；只增日志，不改任何调度/等待语义。
+// =====================================================================
+namespace seektrace {
+bool enabled();
+long long nowMs();                  // 进程单调毫秒（首次调用为 0 点）
+unsigned long threadId();
+void setRenderTid(unsigned long tid);   // 渲染线程启动时登记，用于判 release 是否跑在渲染线程
+void log(const char* ev, unsigned long long gen, unsigned long long seq,
+         const char* extra);
+// 【Q4】最近 N 条 trace（不变式触发时随诊断一起打印）
+void dumpRecent(const char* why, int n = 10);
+}
+
+// =====================================================================
 // 【修改394a·蓝图 §18.13 阶段 2a】从 AsyncPipeline 拆出的 seek 状态域：
 //   · 请求化通道（连击合并）：seek_req_* / seek_in_flight_ / seek_post_ms_
 //   · intent/target 记账：seek_target_time_ / seek_intent_time_ / just_seeked_
@@ -73,7 +91,10 @@ public:
     std::atomic<bool> just_seeked_{false};
     // 【修改316】seek 落点一致性：首个落点帧到达时把 clock_offset_ 从
     // "请求目标"校正到"实际落点帧"（关键帧模式落后 T-K 秒；精确模式≈T）。
-    std::atomic<bool> seek_anchor_pending_{false};
+    // 令牌带世代：非 0 = "本世代落点锚定待消费"，采纳时 CAS 置 0。
+    // 单槽 bool 会让上一代落点帧在 demuxer_.seek() 的窗口里抢走本拍锚定：
+    // 实测最后一拍永远没有 seek_landing，clock_offset_ 停在请求目标而内容在别处。
+    std::atomic<uint64_t> seek_anchor_gen_{0};
     std::atomic<bool> seek_landing_known_{false};   // 【修改317】本 seek 的落点是否已锚定
     long long seek_request_ms_ = 0;  // 【P2.4】seek 请求时刻（首帧延迟计量）
 
@@ -106,6 +127,10 @@ public:
     // seek_req_target_：连击的最后一拍仍按原请求执行，结算在其落点帧产出后
     // 才补跳（397 的消费节流口径不变）。
     std::atomic<bool> settle_req_pending_{false};
+    // 【MNP_REL_SEEK / MNP_DRAG_PREVIEW】本拍请求是否只要关键帧落点（不裁到 T）。
+    // 随请求一起记账，由 demux 线程在 executeSeek 读取；settle 沿用它（相对 seek
+    // 的松手不应再补一次精确 seek）。
+    std::atomic<bool> seek_req_keyframes_{false};
     // 收到 keyup 结算请求的累计次数（诊断/门禁用；单发点按必须为 0 增量）。
     std::atomic<uint64_t> settle_req_count_{0};
     // demux 线程真正消费（执行）结算的次数：门禁据此等"结算已发生"再读落点。
@@ -118,8 +143,50 @@ public:
     std::atomic<long long> settle_post_ms_{0};
     // demux 线程私有：上一次 executeSeek 是否落在关键帧（需要松手补跳）。
     // 由 armTrimRegion（!can_trim）与 decideTrimBudget（精确取消且真实落后）
-    // 置位，takeSettleRequest 消费后清零。仅 demux 线程触达，裸 bool 即可。
-    bool need_settle_ = false;
+    // 置位，takeSettleRequest 消费后清零。原为裸 bool（仅 demux 触达）；
+    // 【S1·竞速型】invalidatePendingSettle（渲染线程）也要清它 → 原子化。
+    std::atomic<bool> need_settle_{false};
+    // 【回滚保留】retarget_shown 立即消费实验的标志位。2026-11-16 实测重跳
+    // 收益取决于 shown 前关键帧距离（over400 11%→14.7%，净效果为负已回滚
+    // 置位点）。成员与三处清零路径保留，后续"续解 vs 重跳成本比较"可复用。
+    std::atomic<bool> settle_immediate_{false};
+
+    // ---- 【D1】精确目标清零：视频落点已交付 + 音频裁剪已消费（取较晚者）----
+    // 为什么需要两个信号：精确 seek 的裁剪目标是"视频落到 T、音频从 T 起播"的
+    // 共同约束。只看视频落点就清零，音频可能还没解出第一块 ≥T 的 PCM；只看
+    // 音频就清零，视频可能仍在 K→T 追赶。两个都到齐后，这个目标不再被任何
+    // 一方需要（音频解码器自己持有一份 trim_until_pts_ 副本，不读本标记）。
+    // 跨线程：视频侧 demux 线程写、音频侧解码线程写；gen 不匹配的迟到回调
+    // 一律丢弃（硬约束 2）。
+    std::atomic<uint64_t> settle_ready_gen_{0};
+    std::atomic<unsigned> settle_ready_mask_{0};   // bit0=视频落点, bit1=音频裁剪
+    // 当前精确目标是否已被"双方到齐"清零（诊断/单测可读）。
+    bool settleReadyForTest(uint64_t gen) const {
+        return settle_ready_gen_.load(std::memory_order_relaxed) == gen &&
+               settle_ready_mask_.load(std::memory_order_relaxed) == 3u;
+    }
+    // 视频落点帧已入队交付（demux 线程；gen = 产出该帧的 seek 代数）
+    void noteVideoLandingDelivered(uint64_t gen);
+    // 音频解码器已解出第一块 >= 裁剪目标的 PCM（音频解码线程）
+    void noteAudioTrimAcked(uint64_t gen);
+    // 连击判据：只看"最近一次 seek 请求（含松手结算）之后的静默时长"。
+    // 结算在途不再算连击（D3）：它是"已松手"的状态，不是"还在拖"。
+    // 两个节拍分开（Q2 实测）：拖动内部请求间隔 P99=203ms/最大 250ms ⇒ 拖动
+    // 窗口保持 250ms；松手后（最近一次事件就是 settle）按 120ms 静默窗收口，
+    // 不再让"已松手"多等一个拖动窗口。
+    bool burstActive(long long now_ms, long long quiet_ms,
+                     long long release_quiet_ms) const {
+        const long long last = last_req_ms_.load(std::memory_order_relaxed);
+        const long long settle = settle_post_ms_.load(std::memory_order_relaxed);
+        if (settle > 0 && settle >= last) {
+            return now_ms - settle < release_quiet_ms;
+        }
+        return last != 0 && now_ms - last < quiet_ms;
+    }
+    // 结算在途（诊断用；不参与连击/门控判据）
+    bool settleInFlight() const {
+        return settle_req_pending_.load(std::memory_order_relaxed);
+    }
 
     // ---- 【修改402·3b-C3】片尾 seek 策略（原 AsyncPipeline 裸 bool）----
     // just_seeked_to_eof_：本次 seek 落在片尾附近（executeSeek 置位，渲染线程
@@ -147,7 +214,7 @@ public:
     // 预置显示意图（target/intent/just_seeked）、首个请求记 post_ms、
     // 置 in_flight。调用方须先完成 video_queue_->clear()（唤醒 demux），
     // pending 最后置位 ⇒ demux 消费时意图必已可见（原顺序保持）。
-    void postRequest(double target_pts);
+    void postRequest(double target_pts, bool keyframes_only = false);
 
     // demuxLoop 顶部消费：pending 在则取目标并清 pending（原 2844-2846）。
     bool takePendingRequest(double* target);
@@ -175,16 +242,18 @@ public:
 
     // 【F1】精确追赶超预算放弃、落点落后目标超过 1.2 帧时置位：松手结算补一次
     // 精确 seek 到累积目标（与 decideTrimBudget 现场取消同口径）。demux 线程调用。
-    void markNeedSettle() { need_settle_ = true; }
+    void markNeedSettle() { need_settle_.store(true, std::memory_order_relaxed); }
 
     // 精确 seek 布防（原 2220-2225）：trim 区间 + 预算 + 帧间隔 + 精确标记清位。
     void armTrimRegion(double target_pts, bool can_trim, double budget_ms,
-                       double frame_dur);
+                       double frame_dur, bool keyframes_only = false);
 
     // 音频统一决策布防（原 2232-2251）：decide pending、门控重试清零、
     // 落点未知、决策 deadline（+1s）、追赶墙钟 deadline（budget+200ms）、
-    // 落点锚点待定。调用方须先 audio_decoder_.setTrimUntil(-1.0)。
-    void armAudioDecideAndDeadline(bool can_trim, double budget_ms);
+    // 落点锚点待定。gen = 本次 executeSeek 的 seek_gen_；布防即写下世代令牌，
+    // 只有同源世代的帧才能消费它。调用方须先把请求目标令牌写进
+    // seek_landing_target_，再 audio_decoder_.setTrimUntil(-1.0)。
+    void armAudioDecideAndDeadline(bool can_trim, double budget_ms, uint64_t gen);
 
     // executeSeek 成功路径记账（原 2288-2300）：显示意图三连写 + 请求时刻。
     void noteExecuteTarget(double target_pts);
@@ -195,9 +264,10 @@ public:
     // demux 线程：首个解码帧(K)现场决策是否追赶到目标（原 3024-3053 的
     // 状态与决策段；av 帧读取与 audio_decoder_ 副作用留调用方）。
     // 返回 keep=true 表示精确模式继续丢弃到 T；false 已当场取消裁剪。
+    // paused=true（暂停态）不触发 gop_degrade：D5 的 K→T 替换依赖精确裁剪。
     bool takeTrimDecidePending();
     bool decideTrimBudget(double keyframe_sec, double trim_target,
-                          double avg_decode_ms);
+                          double avg_decode_ms, bool paused);
 
     // 音频裁剪落定（原 3060-3067）：精确标记 + release 清 pending + 日志。
     // 调用方须先 audio_decoder_.setTrimUntil(keep ? trim_v : -1.0)。

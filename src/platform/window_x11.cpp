@@ -784,6 +784,12 @@ public:
         }
         hint_fs_tried_ = false;
 #endif
+        // 光标资源绑在 dpy_ 上，必须早于 XCloseDisplay 释放
+        if (hidden_cursor_ != None) {
+            XFreeCursor(dpy_, hidden_cursor_);
+            hidden_cursor_ = None;
+        }
+        cursor_hidden_ = false;
         XCloseDisplay(dpy_);
         dpy_ = nullptr;
     }
@@ -1070,10 +1076,7 @@ public:
         if (!dpy_ || !win_) return;
         // 【复检】幂等判断用**实际状态**而非缓存：EWMH 全屏是"请求"不是
         // "命令"（WM 可拒绝 / 裸 X 无 WM），乐观置位会在请求失败时卡死状态。
-        if (fullscreen == queryFullscreen()) {
-            fullscreen_ = fullscreen;
-            return;
-        }
+        if (fullscreen == queryFullscreen()) return;
         Atom net_state = XInternAtom(dpy_, "_NET_WM_STATE", False);
         Atom net_full = XInternAtom(dpy_, "_NET_WM_STATE_FULLSCREEN", False);
         XEvent xev;
@@ -1091,24 +1094,19 @@ public:
         // 【五项细控制之一】bypass compositor：全屏时绕过合成器（低延迟）
         setBypassCompositor(fullscreen);
         XFlush(dpy_);
-        // 【复检】请求后校验实际状态：XSync 等 server 收完这批请求，WM 处理
-        // _NET_WM_STATE 后回写属性。未确认时只告警一次（可能裸 X/WM 拒绝），
-        // isFullscreen() 保持真值——上层 F 键按实际状态 toggle，重按可重试。
-        XSync(dpy_, False);
-        fullscreen_ = queryFullscreen();
-        if (fullscreen_ != fullscreen && !fs_warned_) {
-            fprintf(stderr,
-                    "[Window] EWMH fullscreen %s not confirmed by WM "
-                    "(no WM / refused?) — F retries against actual state\n",
-                    fullscreen ? "request" : "exit");
-            fs_warned_ = true;
-        }
+        // 【全屏单按生效】EWMH 回写是异步的：WM 收到 ClientMessage 后才改
+        // _NET_WM_STATE，此刻（乃至 XSync 后）查询拿到的都是旧值。绝不能拿
+        // 这次查询的结果当状态缓存——旧实现回写缓存后，下一次 F 读到旧值、
+        // 被幂等检查吞掉，用户要按两次才切换。isFullscreen() 改为每次实时
+        // 查询（按键频率的 round-trip 开销可忽略），本函数不再维护状态缓存。
     }
 
-    bool isFullscreen() const override { return fullscreen_; }
+    // 实时查询 _NET_WM_STATE 里是否含 _NET_WM_STATE_FULLSCREEN（WM 回写的
+    // 实际状态）。F 键 toggle 以此为准：WM 异步回写期间按键能拿到最新值，
+    // 不会拿陈旧缓存把 toggle 算反。
+    bool isFullscreen() const override { return queryFullscreen(); }
 
-    // 查询 _NET_WM_STATE 里是否含 _NET_WM_STATE_FULLSCREEN（WM 回写的实际状态）
-    bool queryFullscreen() {
+    bool queryFullscreen() const {
         if (!dpy_ || !win_) return false;
         Atom net_state = XInternAtom(dpy_, "_NET_WM_STATE", False);
         Atom net_full = XInternAtom(dpy_, "_NET_WM_STATE_FULLSCREEN", False);
@@ -1139,6 +1137,47 @@ public:
         long val = bypass ? 1 : 0;
         XChangeProperty(dpy_, win_, prop, XA_CARDINAL, 32, PropModeReplace,
                         (const unsigned char*)&val, 1);
+    }
+
+    // ---------------- 光标（全屏无操作自动隐藏） ----------------
+    // 挂 1x1 全透明空光标 = "隐藏"；XUndefineCursor 恢复系统光标 = "显示"。
+    // 调用方（管线）按圈收敛并去重，这里再按当前挂载状态幂等一次。
+    void setCursorVisible(bool visible) override {
+        if (!dpy_ || !win_) return;
+        if (visible) {
+            if (!cursor_hidden_) return;
+            cursor_hidden_ = false;
+            XUndefineCursor(dpy_, win_);
+        } else {
+            if (cursor_hidden_) return;
+            if (!ensureHiddenCursor()) return;
+            cursor_hidden_ = true;
+            XDefineCursor(dpy_, win_, hidden_cursor_);
+        }
+        XFlush(dpy_);
+    }
+
+    bool ensureHiddenCursor() {
+        if (hidden_cursor_ != None) return true;
+        // 1x1 全 0 位图做源与蒙版 + 黑色占位色 → 完全透明的空光标
+        // （mpv vo_x11 / XScreenSaver 同款手法；X11 无原生"隐藏光标"API）
+        static const unsigned char kZeroBits[2] = {0};
+        Pixmap mask = XCreateBitmapFromData(dpy_, win_,
+                                            (const char*)kZeroBits, 1, 1);
+        if (!mask) return false;
+        Pixmap src = XCreateBitmapFromData(dpy_, win_,
+                                           (const char*)kZeroBits, 1, 1);
+        XColor black;
+        memset(&black, 0, sizeof(black));
+        bool ok = false;
+        if (src) {
+            hidden_cursor_ = XCreatePixmapCursor(dpy_, src, mask, &black,
+                                                 &black, 0, 0);
+            ok = hidden_cursor_ != None;
+            XFreePixmap(dpy_, src);
+        }
+        XFreePixmap(dpy_, mask);
+        return ok;
     }
 
     int desktopWidth() override {
@@ -1486,8 +1525,9 @@ private:
     XFontSet hint_fs_ = nullptr;         // 覆盖中文的核心字体集（未编 Xft 时用）
     bool hint_fs_tried_ = false;
 #endif
-    bool fullscreen_ = false;
-    bool fs_warned_ = false;  // 【复检】EWMH 全屏未确认告警只打一次
+    // ---- 光标（全屏无操作自动隐藏）----
+    Cursor hidden_cursor_ = None;   // 1x1 透明空光标（懒创建，随 display 释放）
+    bool cursor_hidden_ = false;    // 当前是否已挂空光标（幂等去重）
 
     // ---- XDND 状态机（任务3）----
     Atom a_xdnd_aware_ = 0, a_xdnd_enter_ = 0, a_xdnd_position_ = 0;

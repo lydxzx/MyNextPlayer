@@ -40,6 +40,12 @@ public:
     // 位置/暂停态/音频钟有效性/溢丢包/已呈现帧/上屏 pts/音画偏差。
     // 默认关（环境变量未开时函数立即返回），不参与决策、不改变任何播放语义。
     virtual void acceptanceTick() = 0;
+    // 【音画同步独立指标】MNP_AVSYNC_TRACE=1 时每 100ms 一行 [Sync] av.drift
+    // （上屏帧 PTS − 音频当前播放位置）。默认关，不参与决策。
+    virtual void avSyncTick() = 0;
+    // 【S1 拖动静音】渲染循环每圈调用：拖动结束（连击窗失效）后恢复 PCM 增益；
+    // 只做原子读+一次增益目标写，默认无拖动时零开销。
+    virtual void scrubAudioTick() = 0;
 
     // ---- 动作与查询 ----
     virtual void seek(double timestamp) = 0;

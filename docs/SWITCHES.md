@@ -62,6 +62,10 @@
 | `MNP_SEEK_WAITABLE` | `0` / `1`；默认 `1` | seek 等待用可唤醒等待（事件/条件变量）；`0`=回到 `sleep_for(10ms)` 轮询。`0` 最多多 10ms 响应延迟，**不改画质**；仅 A/B 取证或排查唤醒风暴时关 |
 | `MNP_SEEK_LOG` | `0` / `1`；默认 `0` | **默认关，想用自己开**。seek 路径的诊断行（`[Seek] trim decide …`、`[Seek] audio trim …`）是否打印。这两行在 `demux` 线程的**首个解码帧决策点**，`std::endl` 在 Windows 重定向到文件时偶发同步写盘 **94.8 / 97.5 ms**（12 次 seek 中 2 次），正好落在首帧延迟关键路径上（1080p p95 被抬到 359ms 的主因之一）。关掉后 p50 125→31~47ms、p95 359→265~282ms（同脚本同目标，`MNP_SEEK_PROF` 开/关各一组）。判据行 `[Seek] first frame after seek: e2e latency` **不受影响**，门禁照常解析 |
 | `MNP_PARK_NOTIFY` | `0` / `1`；默认 `1` | IO worker 停车时 `notify_all` 叫醒等待空位的 worker（省掉最多 10ms 空等）；`0`=旧行为（纯轮询）。影响 seek 前后预读延迟，**不改画质** |
+| `MNP_SEEK_TRACE` | `0` / `1`；默认 `0` | **默认关，想用自己开**。打开 `[Seek] trace.<event>` 时序台账（`seektrace::dumpRecent` 的不变式/守卫诊断也依赖它）：`t_ms tid gen req_seq render_tid same_render ...`。D1–D6 与直播守卫取证的唯一数据源；关闭时只判一次环境变量，无运行开销 |
+| `MNP_REL_SEEK` | `keyframes`；缺省/其他值=exact | **相对 seek（方向键 ±5s）落点模式**。默认 exact（步长与 GOP 接近，关键帧会"按了没动"）；`keyframes`=只落关键帧、不裁到 T、松手不补跳，等价 mpv `--hr-seek=default` 的相对语义。取证：`seek.submit ... mode=` / `demux.seek.begin ... mode=` |
+| `MNP_DRAG_PREVIEW` | `keyframes`；缺省/其他值=exact | **进度条拖动过程中**的落点模式。默认 exact；`keyframes`=拖动只给关键帧预览（mkv 长 GOP 上画面最多偏一个 GOP），松手那一拍仍 exact，等价 mpv `--seekbarkeyframes` |
+| `MNP_GOP_DEGRADE` | 非 0 启用；默认 `0`（关） | K 落点退化实验：允许"落点距 K >1.25s 且平均解码耗时 >2ms"时直接落 K。**默认关**——Windows 实测 `dec_ms` 把排队/传输算进去（4.86~15ms），300 随机 P95 235→860ms、max 485→2157ms。详见 `tests/TEST_HOOKS.md` |
 | `MNP_POP_NOTIFY` | `0` / `1`；默认 `1` | 队列腾出空位后立即叫醒 IO worker 续读（trim 期间尤其明显）；`0`=旧行为（最多白等 10ms）。影响预读/首解码延迟，**不改画质**。4 核机上与 slice 解码抢 CPU 时可 A/B |
 | `MNP_VK_RECOVER` | `0` / `1`；默认 `1` | **仅 `vk` 后端**：设备丢失（TDR/驱动重置/`VK_ERROR_DEVICE_LOST`）时做**会话内重建**（销毁并重建 instance/surface/device/交换链/管线，最多 3 次/会话）。`0`=旧行为（只记故障并结束会话）。重建约数十 ms，期间丢 1~2 帧；**不改画质**，成功后继续播放并打印 `[VK] 设备重建完成` |
 | `MNP_VK_HDR_DEGRADE` | `0` / `1`；默认 `1` | **仅 `vk` 后端**：HDR 源（TRC=PQ/HLG）**明确降级**为 tone map→SDR（BT.2390 + BT.2020→709，8-bit 输出，与 GL/D3D11 同公式），并打一行 `[VK] HDR 降级: ...`。`0`=直出 PQ/HLG 码值（颜色偏暗/偏淡，仅对照用）。**不改画质默认值**：SDR 源完全不受影响；本后端无 HDR10 直通 |

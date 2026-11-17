@@ -1079,38 +1079,51 @@ int main(int argc, char* argv[]) {
             // 【#81】"这是回退后的会话"必须由 main 在构造处交给它
             raw->setFirstFrameRetryUsed(ffwd_used);
             raw->setPluginManager(&plugins);  // 【P4.4】注入插件总线（load 前生效）
-            // 【T6-①】拖放与 loadfile 文本命令汇入播放列表：插在"当前之后"，
-            // 因此正在播的这首播完就接到；不重启管线、不打断当前播放。
+            // 【拖放语义】拖入即生效：清单展开/单文件都插在"当前之后"（保留已有
+            // 队列），但立刻选中新内容的第一项并重开会话——用户拖进来的意图就是
+            // 现在看它。旧实现只有"当前是直播 + 拖单文件"才播，且拖清单永远不播，
+            // 于是"拖了新清单却还停在旧视频"。
             raw->setOnDroppedFile([raw, media_list, &nav_req](const std::string& path) {
                 if (path.empty()) return false;
                 const int cur = mnp_media_current(media_list);
                 const int at = cur < 0 ? mnp_media_count(media_list) : cur + 1;
+                int play_at = -1;
+                bool is_playlist = false;
                 if (mnp_media_is_playlist_file(path.c_str())) {
                     const int n =
                         mnp_media_load_playlist_at(media_list, at, path.c_str());
                     if (n > 0) {
+                        play_at = at;   // 展开后的第一项
+                        is_playlist = true;
                         printf("[Playlist] playlist expanded: +%d (size=%d)\n", n,
                                mnp_media_count(media_list));
                         fflush(stdout);
-                        return true;
+                    } else {
+                        fprintf(stderr, "[Playlist] playlist empty/unreadable: %s\n",
+                                path.c_str());
+                        return false;
                     }
-                    fprintf(stderr, "[Playlist] playlist empty/unreadable: %s\n",
-                            path.c_str());
-                    return false;
+                } else {
+                    const int rc = cur < 0 ? mnp_media_add(media_list, path.c_str())
+                                           : mnp_media_insert(media_list, at, path.c_str());
+                    if (rc < 0) return false;
+                    play_at = at;
                 }
-                const int rc = cur < 0 ? mnp_media_add(media_list, path.c_str())
-                                       : mnp_media_insert(media_list, at, path.c_str());
-                if (rc < 0) return false;
-                // 【拖放语义】默认"入列不打断"（蓝图 §17.18：插在当前之后，
-                // 当前曲目播完再接）。但当前是**直播**时没有"播完"这一刻：
-                // 直播中拖入一个本地文件，用户意图就是立刻看它。此时直接
-                // 选中插入项并停当前会话，main 用 req=2 在同一窗口重开；
-                // VOD 仍保持"入列不打断"。
-                if (cur >= 0 && raw->isLiveStream() &&
-                    mnp_media_set_current(media_list, at) == 0) {
-                    nav_req.store(2);
+                // 字幕文件不是可播放媒体：只入列，不打断当前播放。
+                const size_t dot = path.find_last_of('.');
+                std::string ext;
+                if (dot != std::string::npos) {
+                    ext = path.substr(dot + 1);
+                    for (char& c : ext) c = (char)tolower((unsigned char)c);
+                }
+                const bool subtitle = (ext == "srt" || ext == "ass" ||
+                                       ext == "ssa" || ext == "vtt");
+                if (cur >= 0 && play_at >= 0 && !subtitle &&
+                    mnp_media_set_current(media_list, play_at) == 0) {
+                    nav_req.store(2);   // 2=已指定当前项，main 不再自动推进
                     MNP_LOGI_OUT("Playlist",
-                                 "drop.play_now index=%d reason=live_current", at);
+                                 "drop.play_now index=%d kind=%s",
+                                 play_at, is_playlist ? "playlist" : "file");
                     raw->requestStopPlayback();
                 }
                 printf("[Playlist] size=%d after insert\n",

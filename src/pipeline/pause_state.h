@@ -60,7 +60,10 @@ struct PlaybackPauseState {
 
     // ===== ③ pause()/resume() 编排线程私有快照（388 判定：渲染线程私有） =====
     std::chrono::steady_clock::time_point pause_wall_start_{};
-    double paused_media_time_ = 0;
+    // 暂停冻结的绝对媒体位置。getCurrentTime() 在暂停态直接读它（跨线程：
+    // IPC/控制/渲染都会查位置），所以必须是原子——否则暂停中进度条会退回
+    // 墙钟回退口径自己往前走（门禁实测 4s 漂 +3.9s）。
+    std::atomic<double> paused_media_time_{0.0};
     // 【暂停/恢复统一语义】暂停时冻结的"设备已播秒"（audioClockSeconds 口径），
     // 恢复时据此重建音频锚点；clock_epoch_（仍属 AsyncPipeline）在
     // seek/变速/换轨/重开时递增，纪元变化说明暂停期间的时钟基准已作废，

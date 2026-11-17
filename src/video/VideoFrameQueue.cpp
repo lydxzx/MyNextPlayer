@@ -14,8 +14,8 @@ VideoFrameQueue::~VideoFrameQueue() {
     clear();
 }
 
-void VideoFrameQueue::push(AVFrame* frame) {
-    if (!frame) return;
+bool VideoFrameQueue::push(AVFrame* frame, uint64_t landing_gen) {
+    if (!frame) return false;
     // 入队时刻在**函数入口**取：这是解码侧把帧交出来的瞬间，驻留延迟的起点
     const auto t_in = std::chrono::steady_clock::now();
 
@@ -30,30 +30,35 @@ void VideoFrameQueue::push(AVFrame* frame) {
     if (closed_ || epoch_ != epoch0) {
         lock.unlock();
         av_frame_free(&frame);
-        return;
+        return false;
     }
     
     // 从池取外壳并 move_ref（所有权转移，无引用计数操作、无数据拷贝）
     AVFrame* pooled = pool_->acquire();
-    if (pooled) {
-        av_frame_move_ref(pooled, frame);
-        queue_.push_back(pooled);
-        stamp_.push_back(t_in);     // 与 queue_ 一一对应
+    if (!pooled) {
+        av_frame_free(&frame);
+        return false;
     }
+    av_frame_move_ref(pooled, frame);
+    queue_.push_back(pooled);
+    stamp_.push_back(t_in);     // 与 queue_ 一一对应
+    landing_gen_.push_back(landing_gen);
     
     // move 后原 frame 为空壳，释放其结构体
     av_frame_free(&frame);
     
     // 通知等待的消费者
     cv_not_empty_.notify_one();
+    return true;
 }
 
-AVFrame* VideoFrameQueue::pop(uint64_t* epoch) {
+AVFrame* VideoFrameQueue::pop(uint64_t* epoch, uint64_t* landing_gen) {
     AVFrame* frame = nullptr;
     double age_ms = -1.0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (epoch) *epoch = epoch_;   // 本次 pop 的坐标系（pushFront 守卫用；空返回时写出无害）
+        if (landing_gen) *landing_gen = 0;
         if (queue_.empty()) {
             return nullptr;
         }
@@ -66,6 +71,13 @@ AVFrame* VideoFrameQueue::pop(uint64_t* epoch) {
             stamp_.pop_front();
             age_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - t_in).count();
+        }
+        // 出队必须同步弹出落点标记：即使调用方不关心落点（暂停弹出/丢帧），
+        // 也不能把标记留在队列里——否则后续所有帧的落点世代整体错位。
+        if (!landing_gen_.empty()) {
+            const uint64_t g = landing_gen_.front();
+            landing_gen_.pop_front();
+            if (landing_gen) *landing_gen = g;
         }
     }
     if (age_ms >= 0.0) {
@@ -80,7 +92,8 @@ AVFrame* VideoFrameQueue::pop(uint64_t* epoch) {
     return frame;
 }
 
-void VideoFrameQueue::pushFront(AVFrame* frame, uint64_t epoch_at_pop) {
+void VideoFrameQueue::pushFront(AVFrame* frame, uint64_t epoch_at_pop,
+                                uint64_t landing_gen) {
     if (!frame) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -94,6 +107,7 @@ void VideoFrameQueue::pushFront(AVFrame* frame, uint64_t epoch_at_pop) {
         // 原入队时刻已被 pop 计走、无法还原，补"现在"：驻留统计对这帧略
         // 低估（仅在睡眠被打断压回时发生，量级一帧，可接受）
         stamp_.push_front(std::chrono::steady_clock::now());
+        landing_gen_.push_front(landing_gen);
     }
     cv_not_empty_.notify_one();
 }
@@ -131,23 +145,78 @@ size_t VideoFrameQueue::heldBytes() {
     return total;
 }
 
+void VideoFrameQueue::clearLocked(bool keep_latest_landing) {
+    ++epoch_;
+    if (keep_latest_landing) {
+        // 找最后一个落点帧；其余（更老的落点、解码前探帧）全部归还池
+        size_t keep = queue_.size();
+        for (size_t i = landing_gen_.size(); i > 0; --i) {
+            if (landing_gen_[i - 1] != 0) {
+                keep = i - 1;
+                break;
+            }
+        }
+        // 原地压缩，避免逐个 erase 的 O(n^2) 与迭代器失效
+        size_t dst = 0;
+        for (size_t src = 0; src < queue_.size(); ++src) {
+            if (src == keep) {
+                if (dst != src) {
+                    queue_[dst] = queue_[src];
+                    stamp_[dst] = stamp_[src];
+                    landing_gen_[dst] = landing_gen_[src];
+                }
+                ++dst;
+            } else if (queue_[src]) {
+                pool_->release(queue_[src]);
+            }
+        }
+        queue_.resize(dst);
+        stamp_.resize(dst);
+        landing_gen_.resize(dst);
+        return;
+    }
+    for (AVFrame* f : queue_) {
+        if (f) pool_->release(f);
+    }
+    queue_.clear();
+    // 【T4-②】时间戳与队列同步清空：留着旧起点会让 seek 之后的第一帧
+    // 报出"驻留 = 跨越 seek 的时长"这种荒谬数字
+    stamp_.clear();
+    landing_gen_.clear();
+}
+
 void VideoFrameQueue::clear() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        ++epoch_;
-        
-        while (!queue_.empty()) {
-            AVFrame* frame = queue_.front();
-            queue_.pop_front();
-            if (frame) {
-                pool_->release(frame);
+        clearLocked(false);
+    }
+    cv_not_empty_.notify_all();
+    cv_not_full_.notify_all();
+}
+
+void VideoFrameQueue::clearUnlessLanding() {
+    bool cleared = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (uint64_t v : landing_gen_) {
+            if (v != 0) {
+                return;   // 有未消费的落点帧：整段拖动期间一帧都不能丢
             }
         }
-        // 【T4-②】时间戳与队列同步清空：留着旧起点会让 seek 之后的第一帧
-        // 报出"驻留 = 跨越 seek 的时长"这种荒谬数字
-        stamp_.clear();
+        clearLocked(false);
+        cleared = true;
     }
-    
+    if (cleared) {
+        cv_not_empty_.notify_all();
+        cv_not_full_.notify_all();
+    }
+}
+
+void VideoFrameQueue::clearKeepingLatestLanding() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        clearLocked(true);
+    }
     cv_not_empty_.notify_all();
     cv_not_full_.notify_all();
 }
@@ -204,6 +273,9 @@ void VideoFrameQueue::setCapacity(size_t cap) {
             //（HW 表面池收紧队列[修改350]必经此路径，错位会持续到下次 clear）
             if (!stamp_.empty()) {
                 stamp_.pop_front();
+            }
+            if (!landing_gen_.empty()) {
+                landing_gen_.pop_front();
             }
         }
     }

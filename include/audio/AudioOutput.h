@@ -207,6 +207,8 @@ private:
     std::atomic<int>       underrun_suppressed_{0};
     std::atomic<long long> diag_last_ms_{0};   // 回调侧 diag 上报节流（250ms）
     std::atomic<bool>      aclock_valid_{false};
+    // 最近一次 start() 的 steady 毫秒时刻（0 = 尚未启动）；msSinceStart 用
+    std::atomic<long long> start_wall_ms_{0};
     std::atomic<long long> aclock_anchor_bytes_{0};
     std::atomic<double>    aclock_pts_{0.0};
     // 【修改320】位置时钟起播跳变守卫：锚点时的墙钟（steady ms）。
@@ -295,6 +297,17 @@ public:
     // 【F2-C】最近一轮供数是否欠载（设备拿到的是补零静音）。true 时音频时钟
     // 停在最后一段真实 PCM；上层不得用"停走外推"把视频单独推出去。
     bool audioClockUnderrun() const { return aclock_underrun_.load(std::memory_order_relaxed); }
+    // 距最近一次 start() 的毫秒数；-1 = 本会话尚未 start。
+    // 起播瞬态（WASAPI 首次交付前的启动延迟）期间设备位置常滞后，
+    // 上层据此禁用"停走→墙钟外推"，否则音频钟会凭空前移 0.2~0.3s。
+    long long msSinceStart() const {
+        const long long t0 = start_wall_ms_.load(std::memory_order_relaxed);
+        if (t0 <= 0) return -1;
+        const long long now = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        return now - t0;
+    }
     // 【修改270】端点失效与 HRESULT（供管线打日志/OSD）；重新选择设备后恢复。
     bool deviceLost() const { return backend_ && backend_->deviceLost(); }
     unsigned long deviceLossHr() const {
@@ -309,6 +322,12 @@ public:
     // 默认端点变化才构成迁移理由；用户具名选中的端点不受默认变化影响。
     bool usedDefaultDevice() const { return backend_ && backend_->usedDefaultDevice(); }
     double anchorPts() const { return aclock_pts_.load(); }
+    // 【S1 拖动静音】按住拖动期间把 PCM 交付增益淡出到 0，松手后淡入；只改交付
+    // 增益（30ms 线性斜坡），不动全局音量/静音状态、不动音频钟计数。
+    void setScrubMute(bool on) { scrub_mute_target_.store(on, std::memory_order_relaxed); }
+    bool scrubMuteActive() const {
+        return scrub_mute_target_.load(std::memory_order_relaxed) || scrub_gain_ < 1.0f;
+    }
     // 锚点以来设备已播秒数（按实际打开的设备格式换算）
     double audioClockSeconds() const {
         if (!backend_ || !backend_->isOpen() || backend_->deviceLost()) return 0.0;
@@ -405,6 +424,10 @@ private:
     // 【Q 项】供数实现：由音频后端（SDL / WASAPI / PulseAudio）在设备需要
     // 数据时回调。含队列取数 + DSP 链 + 音频时钟计数，与后端类型无关。
     int fillAudio(uint8_t* stream, int len);
+    // 【S1 拖动静音】把本回调交付的 S16 PCM 乘增益包络（30ms 线性斜坡到目标）。
+    void applyScrubGain(uint8_t* stream, int filled_bytes);
+    std::atomic<bool> scrub_mute_target_{false};
+    float scrub_gain_ = 1.0f;      // 仅音频回调线程读写
 };
 
 #endif

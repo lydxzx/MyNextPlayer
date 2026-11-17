@@ -69,21 +69,10 @@ static bool g_timer_res_armed = false;
 
 // 【#143】厂商判据：解码卡与 GL 卡不同厂商时，WGL_NV_DX_interop2 可能
 // "成功映射但内容错"（#46 实测），零拷贝必须按厂商拒绝。解码/渲染共用。
+// → 实现收口到解码侧（core/decoder/hw_decoder_factory.cpp 的 gpuVendorTag），
+//   本文件各调用点改用导出函数（含上面的传输模式协商）。
 static std::string gpuVendorOf(const std::string& s) {
-    std::string s2;
-    for (char c : s) {
-        s2 += static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    }
-    if (s2.find("nvidia") != std::string::npos ||
-        s2.find("geforce") != std::string::npos) {
-        return "nvidia";
-    }
-    if (s2.find("intel") != std::string::npos) return "intel";
-    if (s2.find("amd") != std::string::npos ||
-        s2.find("radeon") != std::string::npos) {
-        return "amd";
-    }
-    return "";
+    return jishi::core::gpuVendorTag(s);
 }
 
 static std::string formatTime(double seconds) {
@@ -112,6 +101,16 @@ static long long mnpUiNowMs() {
 // 【seek 追赶】距精确目标多近时恢复全解码（秒）。落点帧的 PTS 必 >= 目标，
 // 本余量只需吸收时间戳取整/重排误差；0.25s 在 24~30fps 下约 6~8 帧。
 static constexpr double kTrimSkipMarginSec = 0.25;
+
+// 【S1 联合起播】松手后等待最终 settle 落点帧的上限（毫秒）。到点即恢复呈现，
+// 绝不把"等音频"变成无限冻屏；实测 Linux 4K K→T 落点 P95≈0.68s，取 700ms
+// 覆盖绝大多数样本，超出的走"先呈现、音频随后"的旧路径。
+static constexpr int kJointPresentBudgetMs = 700;
+
+// 【全屏光标自动隐藏】全屏下无键鼠操作多久后隐藏光标。取 3000ms 与控制栏
+// hold（ControlBar::show 默认续 3s）同窗：光标与控制栏一起淡出，不会出现
+// "控制栏还在、光标已消失"的割裂感。非全屏恒显示。
+static constexpr long long kCursorIdleHideMs = 3000;
 
 
 // ===================================================================
@@ -181,6 +180,12 @@ AsyncPipeline::AsyncPipeline(jishi::subtitle::OsdManager* osd_manager,
     {
         const char* a2 = mnp_env("MNP_A2_LEAD_FIX");
         a2_lead_fix_ = !(a2 && strcmp(a2, "0") == 0);
+    }
+
+    // 【S1 联合起播·测试开关】MNP_JOINT_PRESENT=0 关闭松手联合保持（A/B 对照用）
+    {
+        const char* jp = mnp_env("MNP_JOINT_PRESENT");
+        joint_present_enabled_ = !(jp && strcmp(jp, "0") == 0);
     }
 
     // 【G·2026-11-07】门控参考落点/基线对齐修复：默认开，MNP_G_FIX=0 回退旧口径
@@ -293,6 +298,15 @@ AsyncPipeline::~AsyncPipeline() {
             last_video_frame_ = nullptr;
         }
     }
+    // 【S1 联合起播】会话结束仍暂存着落点帧（异常收尾）：归还池/释放。
+    if (joint_held_frame_) {
+        if (video_queue_) {
+            video_queue_->releaseFrame(joint_held_frame_);
+        } else {
+            av_frame_free(&joint_held_frame_);
+        }
+        joint_held_frame_ = nullptr;
+    }
 }
 
 // ===================================================================
@@ -325,6 +339,13 @@ bool AsyncPipeline::load(const std::string& path) {
     // 【修改399】暂停态 seek 的"已上屏"计数与新片的 demux 基准一并复位
     paused_seek_shown_.store(0, std::memory_order_relaxed);
     paused_shown_at_exec_ = 0;
+    // 【D5】暂停态两段显示状态不带进新片
+    pause_k_deliver_.store(false, std::memory_order_relaxed);
+    pause_k_stage_.store(false, std::memory_order_relaxed);
+    pause_k_shown_.store(false, std::memory_order_relaxed);
+    pause_k_gen_.store(0, std::memory_order_relaxed);
+    pause_k_pts_.store(-1.0, std::memory_order_relaxed);
+    pause_k_req_ms_.store(0, std::memory_order_relaxed);
     control_host_.resetSeekNotify();   // 【修改389/393c】上一片的控制栏通知不带进新片
     decode_path_logged_ = false;   // 【解码路径可观测】换片子要重新给一行结论
     hw_pool_cap_applied_ = -1;     // 【修改350】新片重新按池容量约束队列
@@ -673,184 +694,51 @@ bool AsyncPipeline::load(const std::string& path) {
         }
     }
 
-    // ── 【方案1】CUDA HW 帧传输模式协商：interop 零拷贝 → pinned 异步 → 同步 CPU ──
+    // ── 【方案1】HW 帧传输模式协商：收口到 HwDecoderFactory（解码侧唯一归属）──
+    // CUDA interop → pinned 异步 → 同步 CPU；D3D11VA interop/直采；VAAPI EGLImage。
+    // 协商体（含三分支诊断日志与 MNP_FORCE_INTEROP/MNP_NO_INTEROP 处理）在
+    // src/core/decoder/hw_decoder_factory.cpp，逐字搬移、只改位置不改逻辑。
+    // 探测入口以惰性回调传入：probeCudaInterop 必须在工厂内 cuda_gfx_set_context
+    // 之后调用，且各探测有成本（CUDA 会话不得跑 VAAPI 探测等）——与原顺序一致。
     {
-        // 【渲染 API】头less 模式：无 GL 上下文——interop（tmode=2，需 GL probe）
-        // 不可用，但 pinned 异步（tmode=1，纯 CUDA D2H）照常允许——SYNC-CPU
-        // 每帧同步拷贝会让 4K headless 恒定滞后 ~0.55s（实测）
-        // 【第9章 R 项/P2b】判据交给 Renderer::gpuPathActive()：它认 gl 也认 d3d11
-        //（含 direct3d11 拼法）。管线里不要再留第二份后端名清单——上次就是这么漏的。
-        bool use_gpu = !headless_ && renderer_.gpuPathActive();
-        int tmode = 0;
-        bool is_d3d11_backend = false;
-        bool is_vaapi_backend = false;
-        // 【解码路径可观测】D3D11 的 sw_format 要首帧才读得到，此时若 interop 能力
-        // 在，mode 0 只是**暂定**——标记出来，日志就别写 SYNC-CPU 冒充终态
-        bool d3d11_negotiation_pending = false;
-        bool vaapi_negotiation_pending = false;
-        bool cuda_negotiation_pending = false;
-        if (video_decoder_.isHardwareDecoding() &&
-            video_decoder_.getActiveHwBackend() == jishi::core::HwBackend::CUDA) {
-            if (!headless_ && use_gpu) {
-                // 提取 FFmpeg 的 CUDA 上下文/流，GL 当前线程上探测 interop
-                jishi::gfx::cuda_gfx_set_context(video_decoder_.getHwDeviceCtx());
-                const char* fi = mnp_env("MNP_FORCE_INTEROP");
-                const bool force_interop = (fi && strcmp(fi, "1") == 0);
-                // MNP_NO_INTEROP=1 是 A/B 开关：协商期直接关掉零拷贝（落 pinned）。
-                const char* ni = mnp_env("MNP_NO_INTEROP");
-                const bool no_interop = (ni && strcmp(ni, "1") == 0);
-                // load 阶段 hw_frames_ctx 尚未挂载（FFmpeg 首帧才协商格式），
-                // sf 在这里通常是 NONE。探测只注册一张 4x4 纹理，代价可忽略。
-                const int sf = video_decoder_.getHwSwFormat();
-                const bool swfmt_ok = (sf == AV_PIX_FMT_NV12 ||
-                                       sf == AV_PIX_FMT_P010LE || sf == AV_PIX_FMT_P010BE);
-                const bool probe_ok = no_interop ? false : renderer_.probeCudaInterop();
-                const bool pinned_ok = jishi::gfx::cuda_gfx_pinned_available();
-                if (force_interop) {
-                    // 诊断开关：即使探测失败也强制 interop（首帧注册失败会降级）
-                    tmode = 2;
-                } else if (probe_ok) {
-                    // 同卡即乐观开启零拷贝：探测成功说明 GL 纹理能被 CUDA 注册。
-                    // 真实 sw_format 与首帧注册结果由 postProcessHwFrame 确认一次：
-                    // 支持 NV12/P010 且注册成功保持 2，否则降 1（pinned）。
-                    video_decoder_.setInteropAvailable(true);
-                    video_decoder_.setPassthroughTarget(2);
-                    if (swfmt_ok) {
-                        tmode = 2;
-                    } else {
-                        tmode = 0;   // 待首帧确认，别谎报 SYNC-CPU
-                        cuda_negotiation_pending = true;
-                    }
-                } else if (pinned_ok) {
-                    tmode = 1;
-                }
-                if (!probe_ok) {
-                    // 协商失败诊断：CUDA 驱动返回码 + GL 侧与 CUDA 侧设备名/厂商，
-                    // cross_adapter=1 表示解码卡与渲染卡不同厂商（跨卡必然注册失败）。
-                    const std::string cuda_dev = video_decoder_.hwAdapterName();
-                    const std::string gl_dev = renderer_.gpuRendererName();
-                    const std::string v_cuda = gpuVendorOf(cuda_dev),
-                                      v_gl = gpuVendorOf(gl_dev);
-                    const bool cross_adapter =
-                        (!v_cuda.empty() && !v_gl.empty() && v_cuda != v_gl);
-                    MNP_LOGW_STREAM_ERR("GL", "cuda.interop state="
-                        << (no_interop ? "disabled" : "unavailable")
-                        << " reason=" << (no_interop ? "no_interop_env" : "probe_failed")
-                        << " ret=" << jishi::gfx::cuda_gfx_last_gl_interop_error()
-                        << " ctx_ready=" << (jishi::gfx::cuda_gfx_context_ready() ? 1 : 0)
-                        << " swfmt=" << sf
-                        << " cuda_dev=\"" << cuda_dev << "\""
-                        << " cuda_vendor=" << (v_cuda.empty() ? "unknown" : v_cuda.c_str())
-                        << " gl_dev=\"" << gl_dev << "\""
-                        << " gl_vendor=" << (v_gl.empty() ? "unknown" : v_gl.c_str())
-                        << " cross_adapter=" << (cross_adapter ? 1 : 0)
-                        << " -> 零拷贝不可用，落 "
-                        << (tmode == 1 ? "pinned 异步 DtoH" : "同步 DtoH"));
-                } else if (cuda_negotiation_pending) {
-                    MNP_LOGD_STREAM_OUT("GL", "cuda.interop state=pending ret=0"
-                                    << " cross_adapter=0 -> 首帧确认 sw_format 与注册结果");
-                }
-            } else if (headless_) {
-                // 【修改324】headless 也必须先绑定 CUDA 上下文：pinned_available()
-                // 只说明驱动层可用，而 cuda_gfx_pinned_transfer() 还要求 g_ctx_ready。
-                // 旧代码没这一步 ⇒ 嵌入式 Qt 每场第一条日志都是"pinned unavailable
-                // -> sync"，把本来可用的异步路径白白降级。
-                jishi::gfx::cuda_gfx_set_context(video_decoder_.getHwDeviceCtx());
-                if (jishi::gfx::cuda_gfx_pinned_available()) {
-                    tmode = 1;  // pinned 异步 D2H（无 GL 依赖）
-                }
-            }
-        }
-        // ── 【蓝图 P 项】D3D11VA transfer mode 协商：interop 零拷贝 ──
-        // （WGL_NV_DX_interop2 探测由窗口系统建上下文时完成并存成员，
-        //   经 renderer_.d3d11InteropAvailable() 导出；MNP_NO_INTEROP=1
-        //   强制关——验证三件套的回退路径开关；D3D11VA 无 pinned 等价物，
-        //   协商失败直接落 SYNC-CPU）
-        else if (video_decoder_.isHardwareDecoding() &&
-                 video_decoder_.getActiveHwBackend() == jishi::core::HwBackend::D3D11VA) {
+        const jishi::core::RenderInteropCaps caps = [&] {
+            jishi::core::RenderInteropCaps c;
+            c.gpu_path = !headless_ && renderer_.gpuPathActive();
+            c.using_d3d11 = renderer_.usingD3D11();
+            c.renderer_name = renderer_.gpuRendererName();
+            c.probe_cuda = [this] { return renderer_.probeCudaInterop(); };
 #ifdef _WIN32
-            if (!headless_ && use_gpu) {
-                const char* ni = mnp_env("MNP_NO_INTEROP");
-                // 【R-P2b】MNP_NO_INTEROP 关的是"跨 API 共享"；D3D11 后端根本不跨
-                // API，所以这个开关对它没有意义（别让它把同 API 直采也一起关掉）
-                const bool d3d_backend = renderer_.usingD3D11();
-                bool no_interop = !d3d_backend && (ni && strcmp(ni, "1") == 0);
-                int sf = video_decoder_.getHwSwFormat();
-                bool swfmt_ok = (sf == AV_PIX_FMT_NV12 ||
-                                 sf == AV_PIX_FMT_P010LE || sf == AV_PIX_FMT_P010BE);
-                // 跨 API 要 WGL_NV_DX_interop2；同 API 直采没有这个前提（能力恒真），
-                // 但它要求解码确实是 D3D11VA —— 外层 if 已经保证了
-                bool avail = d3d_backend ? true : renderer_.d3d11InteropAvailable();
-                // 【#46 能力门控】跨适配器不许零拷贝：WGL_NV_DX_interop2 能把
-                // NVIDIA 的 D3D11 纹理开进 Intel 的 GL 上下文而不报错，但映射出来的
-                // 内容是错的——实测同一媒体帧（pts=1.966667）与正确路径差 63% 字节
-                //（bench/verify_t7_adapter.sh 判据②），而日志照样报"零拷贝"。
-                // 判据用厂商词：解码侧 DXGI 卡名 vs 渲染侧 GL_RENDERER；两边都认得
-                // 且不同 ⇒ 关掉 interop 落 SYNC-CPU（实测该路径逐位正确）。
-                std::string dec_name = video_decoder_.hwAdapterName();
-                // 【R-P1】原来这里摸 gr_probe->api->priv 调 gl_get_renderer_name()
-                const std::string gl_name = renderer_.gpuRendererName();
-                const std::string vdec = gpuVendorOf(dec_name),
-                                  vgl = gpuVendorOf(gl_name);
-                const bool cross_adapter = (!vdec.empty() && !vgl.empty() && vdec != vgl);
-                if (cross_adapter) {
-                    MNP_LOGD_STREAM_OUT("GL", "跨适配器（解码=" << vdec << " " << dec_name
-                                    << " / 渲染=" << vgl << " " << gl_name
-                                    << "）-> 禁用零拷贝 interop，落 SYNC-CPU");
-                }
-                // 【interop 定界诊断】协商四条件逐项落日志（定位后移除）
-                MNP_LOGD_STREAM_OUT("GL", "no_interop=" << no_interop
-                                  << " swfmt_ok=" << swfmt_ok << " (sf=" << sf << ")"
-                                  << " available=" << avail
-                                  << " cross_adapter=" << (cross_adapter ? 1 : 0)
-                                  << " hwdec=" << video_decoder_.isHardwareDecoding());
-                // 【interop 协商下沉】load 阶段 getHwSwFormat 读不到 sw_format
-                // （hw_frames_ctx 首帧协商才挂载）——把"能力可用"传给 decoder，
-                // postProcessHwFrame 首帧时补完成 0→2 升级
-                if (!no_interop && avail && !cross_adapter) {
-                    video_decoder_.setInteropAvailable(true);
-                    // 【R-P2b】首帧升档的去向：GL 后端升 2（interop），D3D11 后端升 3（直采）
-                    video_decoder_.setPassthroughTarget(d3d_backend ? 3 : 2);
-                    d3d11_negotiation_pending = true;   // 首帧才会定档，现在别谎报
-                }
-                if (!no_interop && swfmt_ok && avail && !cross_adapter) {
-                    tmode = d3d_backend ? 3 : 2;
-                }
-            }
+            c.d3d11_interop = [this] { return renderer_.d3d11InteropAvailable(); };
+#else
+            // d3d11InteropAvailable() 仅 Windows 编译（renderer.h 平台守卫）；
+            // Linux 的 D3D11VA 协商分支原本也不进（tmode 恒 0），语义一致。
+            c.d3d11_interop = nullptr;
 #endif
-            is_d3d11_backend = true;
-        }
-        // ── 【VAAPI 零拷贝】Linux：DRM_PRIME → EGLImage → GL 纹理 ──
-        // 与 D3D11 同形：load 阶段 sw_format 可能还读不到（hw_frames_ctx 首帧
-        // 才挂载），这里先只宣告"能力可用"，由 postProcessHwFrame 首帧补 0→2。
-        // 探测失败（缺 EGL dma-buf / GL_OES_EGL_image / VA 导出入口）⇒ 保持 SYNC-CPU。
-        else if (video_decoder_.isHardwareDecoding() &&
-                 video_decoder_.getActiveHwBackend() == jishi::core::HwBackend::VAAPI) {
-#ifndef _WIN32
-            if (!headless_ && use_gpu && !renderer_.usingD3D11()) {
-                const char* ni = mnp_env("MNP_NO_INTEROP");
-                const bool no_interop = (ni && strcmp(ni, "1") == 0);
-                const int sf = video_decoder_.getHwSwFormat();
-                const bool swfmt_ok = (sf == AV_PIX_FMT_NV12 ||
-                                       sf == AV_PIX_FMT_P010LE || sf == AV_PIX_FMT_P010BE);
-                const bool avail = !no_interop && renderer_.probeVaapiEglInterop();
-                MNP_LOGD_STREAM_OUT("GL", "vaapi.interop no_interop=" << no_interop
-                                  << " avail=" << avail << " swfmt=" << sf
-                                  << " swfmt_ok=" << swfmt_ok);
-                if (avail) {
-                    video_decoder_.setInteropAvailable(true);
-                    video_decoder_.setPassthroughTarget(2);
-                    vaapi_negotiation_pending = true;
-                }
-                if (avail && swfmt_ok) tmode = 2;
-            }
+#ifdef _WIN32
+            // probeVaapiEglInterop() 仅 Linux 编译（renderer.h 平台守卫）：
+            // Windows 的 VAAPI 协商分支本就不进（无 VAAPI 后端），语义一致。
+            c.vaapi_egl = nullptr;
+#else
+            c.vaapi_egl = [this] { return renderer_.probeVaapiEglInterop(); };
 #endif
-            is_vaapi_backend = true;
+            return c;
+        }();
+        const jishi::core::HwTransferDecision d =
+            jishi::core::HwDecoderFactory::negotiateTransferMode(
+                video_decoder_.getActiveHwBackend(), video_decoder_.isHardwareDecoding(),
+                video_decoder_.hwAdapterName(), video_decoder_.getHwSwFormat(),
+                video_decoder_.getHwDeviceCtx(), caps, headless_);
+        if (d.interop_available) {
+            video_decoder_.setInteropAvailable(true);
         }
-        video_decoder_.setTransferMode(tmode);
+        if (d.passthrough_target > 0) {
+            video_decoder_.setPassthroughTarget(d.passthrough_target);
+        }
+        video_decoder_.setTransferMode(d.mode);
         const char* mode_names[] = {"SYNC-CPU", "PINNED-ASYNC", "GL-INTEROP(zero-copy)",
                                     "HW-DIRECT(same-API)"};
-        if (is_d3d11_backend) {
+        const int tmode = d.mode;
+        if (d.is_d3d11_backend) {
             // 【解码路径可观测】D3D11 的 mode 0 有两种完全不同的含义，措辞必须分开：
             //   ① 真回退（interop 不可用 / MNP_NO_INTEROP=1 关掉）⇒ 定档 SYNC-CPU；
             //   ② 只是 load 阶段读不到 sw_format（hw_frames_ctx 首帧才挂载），
@@ -860,14 +748,14 @@ bool AsyncPipeline::load(const std::string& path) {
             const char* dname = (tmode == 2) ? "D3D11-GL-INTEROP(zero-copy)"
                                 : (tmode == 3) ? "D3D11-HW-DIRECT(same-API)"
                                                : mode_names[tmode];
-            if (tmode == 0 && d3d11_negotiation_pending) dname = "待首帧协商(pending)";
+            if (tmode == 0 && d.pending) dname = "待首帧协商(pending)";
             MNP_LOGD_STREAM_OUT("Pipeline", "D3D11 transfer mode: " << tmode
                             << " (" << dname << ")");
-        } else if (is_vaapi_backend) {
+        } else if (d.is_vaapi_backend) {
             // VAAPI 的 mode 0 同样可能是"待首帧定档"，别写成 SYNC-CPU 冒充终态
             const char* vname = (tmode == 2) ? "VAAPI-GL-INTEROP(zero-copy)"
                                              : mode_names[tmode];
-            if (tmode == 0 && vaapi_negotiation_pending) vname = "待首帧协商(pending)";
+            if (tmode == 0 && d.pending) vname = "待首帧协商(pending)";
             MNP_LOGD_STREAM_OUT("Pipeline", "VAAPI transfer mode: " << tmode
                             << " (" << vname << ")");
         } else if (video_decoder_.isHardwareDecoding()) {
@@ -876,7 +764,7 @@ bool AsyncPipeline::load(const std::string& path) {
             // 看起来像在用什么 CUDA——正是这类误导让人把日志读反。
             // CUDA 的 mode 0 也可能是"同卡已登记 interop、待首帧确认"，别冒充 SYNC-CPU。
             const char* cname = (tmode == 2) ? "GL-INTEROP(zero-copy)" : mode_names[tmode];
-            if (tmode == 0 && cuda_negotiation_pending) cname = "待首帧协商(pending)";
+            if (tmode == 0 && d.pending) cname = "待首帧协商(pending)";
             MNP_LOGD_STREAM_OUT("Pipeline", "CUDA transfer mode: " << tmode
                             << " (" << cname << ")");
         }
@@ -985,6 +873,10 @@ void AsyncPipeline::start() {
     last_seek_landing_sec_.store(-1.0, std::memory_order_relaxed);
     seek_landing_pending_frame_ = false;
     seek_landing_out_ = true;
+    // 世代化状态随新会话复位：旧落点代次/兜底首帧标记不能带进新片。
+    seek_landing_gen_ = 0;
+    seek_first_frame_gen_.store(0, std::memory_order_relaxed);
+    landing_gen_.store(0, std::memory_order_relaxed);
     audio_decoder_.setTrimUntil(-1.0);
     // 【直播软解降载】软解帧线程不允许运行期切 skip_frame，因此在会话线程启动前
     // 按会话决定：直播 + 软解 → AVDISCARD_NONREF（跳过非参考帧解码，参考链完整、
@@ -1239,6 +1131,12 @@ void AsyncPipeline::start() {
     // 单线程旧路径（X11/SDL/no-split 宿主）上下文本来就在本线程，等价 no-op。
     renderer_.takeGlCurrent();
 
+    // 【seek 时序台账】登记渲染线程 ID：release（KeyUp）是否跑在本线程、
+    // 是否被本线程的同步等待拖延，直接由 same_render 判定。
+    seektrace::setRenderTid(seektrace::threadId());
+    seektrace::log("loop.start", seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                   0, "");
+
     // 【修改401·§18.13 阶段 3a】渲染主循环（A01–A17 十七支 + 圈尾 1ms）已整体
     // 搬至 RenderLoopDriver::run()：本函数只保留循环前后的会话准备与收尾，
     // 不再持有任何循环分支（“两个循环主人”消失）。语义冻结（逐支原顺序/原条件），
@@ -1246,6 +1144,8 @@ void AsyncPipeline::start() {
     // 【修改405·3c-3】退出原因收敛为返回值：循环只报告"为什么结束"，
     // 既有公开标志在这里按值落地（getter 语义与读取时机一字不变）。
     const LoopOutcome outcome = loop_driver_->run();
+    seektrace::log("loop.exit", seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                   0, "");
     switch (outcome) {
         case LoopOutcome::UserQuit:
             user_quit_.store(true, std::memory_order_relaxed);   // 【P3.5】ESC/关窗 ⇒ 不推进下一曲
@@ -1463,6 +1363,9 @@ void AsyncPipeline::stop() {
 void AsyncPipeline::pausePlayback() {
     if (is_seeking_) return;
 
+    // 冻结位置必须在置 paused_ 之前取：getCurrentTime() 在暂停态读的是上一次
+    // 冻结下来的值，先置位会读到旧位置。
+    const double pause_pos = getCurrentTime();
     pause_.paused_ = true;
     pause_.paused_rendered_once_ = false;   // 【#47】进入暂停：第一帧必须真画一次
 
@@ -1471,7 +1374,7 @@ void AsyncPipeline::pausePlayback() {
     // 墙钟（自锚点起算的相对秒），与 EOF 分支的 getDuration()、PLAY 分支的
     // getCurrentTime() 三种口径混用 ⇒ 宿主/OSD 收到 PAUSE 时位置从 1975.9s
     // 跳回 17.0s（用户现场日志可证），且暂停态 seek 后位置错得更多。
-    pause_.paused_media_time_ = getCurrentTime();
+    pause_.paused_media_time_ = pause_pos;
     // 【修改313】暂停态冻住设备时钟是正确行为，停走守卫必须让位，否则外推会
     // 让进度条在暂停中自己往前走。
     aclk_guard_off_.store(true, std::memory_order_relaxed);
@@ -1501,7 +1404,21 @@ void AsyncPipeline::pausePlayback() {
 }
 
 void AsyncPipeline::resumePlayback() {
-    if (is_seeking_) return;
+    // 【ISSUE-002】恢复语义必须幂等：播放态重复调用不得重锚音频钟。
+    // 播放态下 `paused_audio_elapsed_valid_` 恒为假，起播补偿会退化成 frozen=0，
+    // `resumeAudioClockAfterPause(0)` 把设备已播秒归零 ⇒ 媒体钟回退（实测
+    // 2.767s→−0.015s，随后 gate_cap_drop 连丢、PCM 环抽干、demux 背压，8s 无 PCM/无上屏）。
+    // 产品调用点（PlayerController::play）本来就以 state_==PAUSED 为门；这里补上
+    // 管线侧前置条件，保证宿主/测试的重复调用是空操作（EOF 重播走 headless 的
+    // paused_=true 路径，不受影响）。
+    if (!pause_.paused_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (is_seeking_) {
+        // 【S4】seek 未收口：不丢弃恢复请求，记下来等本圈收口后补执行
+        resume_pending_.store(true, std::memory_order_relaxed);
+        return;
+    }
 
     auto now = std::chrono::steady_clock::now();
     auto pause_duration_chrono = std::chrono::duration_cast<std::chrono::seconds>(now - pause_.pause_wall_start_);
@@ -1553,8 +1470,17 @@ void AsyncPipeline::resumePlayback() {
             const bool same_epoch = pause_.paused_audio_elapsed_valid_ &&
                                     clock_epoch_.load(std::memory_order_acquire) ==
                                         pause_.paused_clock_epoch_;
-            audio_output_.resumeAudioClockAfterPause(
-                same_epoch ? pause_.paused_audio_elapsed_ : 0.0);
+            // 【起播补偿】纪元已变（暂停中 seek/变速）时不能把设备钟 elapsed
+            // 落成 0：媒体钟读 clock_offset_+elapsed，而 clock_offset_ 已锚到
+            // 落点，锚点与落点之差必须补进 elapsed 基，否则 pos 回退一个 GOP。
+            // 差值超出一个 GOP 视为旧纪元残留锚点，保持 0 由门控重新起播。
+            double frozen = same_epoch ? pause_.paused_audio_elapsed_ : 0.0;
+            if (!same_epoch && audio_output_.audioClockValid()) {
+                const double elapsed = audio_output_.anchorPts() -
+                    clock_offset_.load(std::memory_order_relaxed);
+                if (elapsed > 0.0 && elapsed <= 5.0) frozen = elapsed;
+            }
+            audio_output_.resumeAudioClockAfterPause(frozen);
         }
     }
     // 【F4·2026-11-06】音频钟无效（门控挂起/设备未起）时，视频同步回退墙钟。
@@ -1566,6 +1492,8 @@ void AsyncPipeline::resumePlayback() {
     if (!audio_output_.audioClockValid()) {
         demux_wall_origin_ms_.store(0, std::memory_order_relaxed);
     }
+    // 【S1 拖动静音】继续播放：恢复 PCM 增益（若连击窗仍在，交给 scrubAudioTick）
+    endScrubMute("resume");
     pause_.paused_audio_elapsed_valid_ = false;
     // 【修改313】恢复瞬间重新开始采样：暂停期间设备位置是冻的，若不在这里
     // 重置，`now - last_ms` 会含整段暂停时长 ⇒ 抢跑外推、画面/进度条前跳。
@@ -1671,6 +1599,12 @@ double AsyncPipeline::getCurrentTime() const {
     if (seek_coord_.just_seeked_.load(std::memory_order_relaxed)) {
         return seek_coord_.seek_target_time_.load(std::memory_order_relaxed);
     }
+    // 【暂停冻结】暂停态没有"媒体在走"这回事：音频设备已 stop，mediaClock 会
+    // 回退到墙钟口径（原点在首帧/上次 seek），进度条因此自己往前跑（门禁实测
+    // 暂停 4s 漂 +3.9s）。暂停位置由 pausePlayback/落点弹出冻结在这里。
+    if (pause_.paused_.load(std::memory_order_relaxed)) {
+        return pause_.paused_media_time_.load(std::memory_order_relaxed);
+    }
     // 【P3.1】媒体时间 = 参考时钟 × 倍速
     // 【修复】seek 后 flush 重锚 first_video_pts_ 且时钟归零 → 时钟只计
     // "seek 后经过时间"；加回 clock_offset_（= seek 目标）得绝对媒体位置。
@@ -1748,6 +1682,23 @@ double AsyncPipeline::mediaClock() const {
             return rel;
         }
         const double prev = aclk_last_rel_.load(std::memory_order_relaxed);
+        // 【起播瞬态≠中途停走】设备刚 start、还没稳定交付样本时位置停在 ~0
+        // 或小值。若走下面的外推，音频钟会凭空前移设备启动耗时（实测
+        // 266ms ⇒ avdiff 恒 -0.2s ⇒ 渲染端为追钟每帧丢一帧，画面 15fps
+        // 且永不收敛）。两种判据都拦：值域（尚未出声）+ 时间域（起播 1.2s 内）。
+        const long long since_start = audio_output_.msSinceStart();
+        if (since_start >= 0 && since_start < 1200) {
+            aclk_last_rel_.store(rel, std::memory_order_relaxed);
+            aclk_last_ms_.store(now_ms, std::memory_order_relaxed);
+            aclk_stalled_.store(false, std::memory_order_relaxed);
+            return rel;
+        }
+        if (prev < 0.05 && rel < 0.05) {
+            aclk_last_rel_.store(rel, std::memory_order_relaxed);
+            aclk_last_ms_.store(now_ms, std::memory_order_relaxed);
+            aclk_stalled_.store(false, std::memory_order_relaxed);
+            return rel;
+        }
         if (prev < 0.0 || rel > prev + 1e-6 || rel < prev - 0.05) {
             aclk_last_rel_.store(rel, std::memory_order_relaxed);
             aclk_last_ms_.store(now_ms, std::memory_order_relaxed);
@@ -1895,7 +1846,11 @@ void AsyncPipeline::setSpeed(double speed) {
     // 音频解码线程循环顶部消费（与 flush() 同一消费点）。
     // 备注：这里的 setSpeed 改动只换执行线程，不清 decoder 语义不变。
     audio_flush_req_.store(true, std::memory_order_relaxed);
-    first_audio_pts_ = AV_NOPTS_VALUE;
+    // 变速时把 first_audio_pts_ 钉在 abs_before，而不是置 NOPTS：时钟已在上面
+    // 显式重锚；若置空，音频解码循环的"首个音频帧"分支会把解码器已读到的
+    // 下一帧（2x 下领先可听位置约 2.8s 的内容）当成新锚点重新 start，导致
+    // aclock 秒数归零、进度条回退约 1s（门禁 clock_back 实测）。
+    first_audio_pts_ = abs_before;
     first_video_pts_ = AV_NOPTS_VALUE;
     last_sync_frame_pts_.store(AV_NOPTS_VALUE, std::memory_order_relaxed);  // 【A14】新会话首帧不判跳变
     sync_pair_offset_.store(0.0, std::memory_order_relaxed);   // 【A16】配对偏移随会话失效
@@ -1927,8 +1882,10 @@ void AsyncPipeline::setSpeed(double speed) {
     audio_output_.anchorAudioClock(abs_before);
     synchronizer_.resetAudioClock();
     last_sync_audio_clock_ = -1.0;   // 【解冻结·时钟停滞】重锚后上一拍读数作废
-    // 门控重新激活：音频随下一帧视频重启（与起播同样无启动偏斜）
-    pause_.audio_start_gate_ = (audio_stream_index_ >= 0 && audio_queue_ != nullptr);
+    // 变速不重开音频启动门控：变速不是起播，PCM 队列与设备时钟都连续。
+    // 重开门控会等"变速后第一帧视频"，而该帧的呈现又要等音频钟；门控挡住
+    // PCM ⇒ 设备欠载 ⇒ 时钟冻结 ⇒ 自锁（实测 0.5x 切档后 src_starved 持续、
+    // 再无 anchor ok、clock 回退约 1s）。只清门控锚点，保持音频在跑。
     gated_first_audio_pts_ = AV_NOPTS_VALUE;
     gate_first_audio_ms_ = 0;
     gate_arm_seq_.store(display_seq_.load(std::memory_order_relaxed),
@@ -1952,6 +1909,21 @@ void AsyncPipeline::toggleFullscreen() {
     // 【蓝图 K 项】全屏切换走窗口系统（X11 EWMH / Win32 WS_POPUP / SDL 兜底）
     renderer_.setWindowFullscreen(fullscreen_);
     showOsd(fullscreen_ ? "全屏" : "窗口", 1000, 1);
+}
+
+// 【全屏光标自动隐藏】全屏下无键鼠操作 kCursorIdleHideMs（与控制栏 hold 同窗）
+// 且控制栏不可见 ⇒ 隐藏光标；任意输入或控制栏可见（暂停/菜单/拖动/最近 seek）
+// ⇒ 立即显示。每圈由 tickUiMain 调用：want_visible 与已应用值相同则零开销，
+// 变化时才落到窗口层（后端再幂等一次）。headless 无窗口无光标，直接跳过。
+void AsyncPipeline::updateCursorVisibility() {
+    if (headless_) return;
+    const long long now = mnpUiNowMs();
+    const bool want_visible =
+        !fullscreen_ || control_host_.visible() ||
+        (now - ui_last_input_ms_) < kCursorIdleHideMs;
+    if (want_visible == cursor_visible_applied_) return;
+    cursor_visible_applied_ = want_visible;
+    renderer_.setWindowCursorVisible(want_visible);
 }
 
 void AsyncPipeline::cycleViewMode() {
@@ -2116,9 +2088,25 @@ void AsyncPipeline::seek(double target_pts) {
     if (duration <= 0) {
         return;
     }
-
+    // 落点模式随本拍请求一次性消费（seekBy/拖动预览在调用前写入）。
+    const bool req_keyframes = seek_mode_keyframes_.exchange(false, std::memory_order_relaxed);
     constexpr double EPSILON = 0.1;
     target_pts = clamp(target_pts, 0.0, duration - EPSILON);
+
+    // 【S1 联合起播】本函数不碰任何 joint 状态：长按（X11 自动重复成对发
+    // KeyRelease/KeyPress）时 KeyPress 会走到这里，若在此清 drop/布防，会把
+    // "松手保持"打开一个漏帧窗口（旧落点帧抢在结算落点前上屏，实测 −969ms）。
+    // 撤销统一由 jointPresentHoldTick 按"结算是否仍是最新事件"判定执行。
+
+    // 【S1 拖动静音】拖动/seek 请求一发出就把 PCM 交付增益淡出（30ms 斜坡），
+    // 松手连击窗结束或音频门控起播时由 endScrubMute 恢复；只改增益，不动音量。
+    audio_output_.setScrubMute(true);
+    if (!scrub_mute_on_.exchange(true, std::memory_order_relaxed) &&
+        seektrace::enabled()) {
+        seektrace::log("audio.scrub_begin",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.seek_req_seq_.load(std::memory_order_relaxed), "");
+    }
 
     // 【暂停态 seek 显示 2026-10-27】两个动作，缺一不可：
     // ① 唤醒：暂停时渲染线程不消费视频帧，队列一旦填满，demux 线程会阻塞在
@@ -2146,10 +2134,15 @@ void AsyncPipeline::seek(double target_pts) {
     const bool landing_awaiting_show =
         pause_.paused_.load(std::memory_order_relaxed) &&
         pause_.paused_seek_frame_pending_.load(std::memory_order_relaxed);
+    // 【播放态连击】刚落点入队、渲染线程还没弹走的帧不能在这里清掉：鼠标/按键
+    // 连发时每拍都会走到本函数，清掉它等于整段拖动没有落点上屏（只剩旧帧）。
+    // 判定与清空必须在队列内部同一把锁里做：两段式 hasLanding()+clear() 会被
+    // "判定后、清空前"入队的落点帧撞上（实测播放态长按整段 vq/vland 恒 0）。
+    // 真正属于旧坐标系的帧仍由 executeSeek 的 clear 负责丢弃。
     if (video_queue_ && !landing_awaiting_show) {
-        video_queue_->clear();
+        video_queue_->clearUnlessLanding();
     }
-    seek_coord_.postRequest(target_pts);
+    seek_coord_.postRequest(target_pts, req_keyframes);
     if (seek_prof_enabled_) {
         // 【2026-11-06 控制面取证】请求到达瞬间 demux 线程在做什么（归因用）
         seek_prof_.post_phase.store(demux_phase_.load(std::memory_order_relaxed));
@@ -2170,6 +2163,15 @@ void AsyncPipeline::seek(double target_pts) {
 // 为什么不能只用显示位置：关键帧模式的落点 K 可能比请求目标早一个 GOP（4K 实测
 // 一个 GOP 可达数秒），从 K 再加 N 会反复落回同一个 K ⇒ 连按方向键原地踏步。
 // 请求目标才是"用户以为自己在哪儿"，显示位置只用于"已经播过目标"之后。
+// 【MNP_REL_SEEK / MNP_DRAG_PREVIEW】用户显式选择"关键帧落点"（默认 exact）。
+// mpv 语义对照：--hr-seek=default（绝对 exact、相对关键帧）/ seekbarkeyframes。
+static bool seekEnvEquals(const char* name, const char* value) {
+    const char* v = mnp_env(name);
+    return v && strcmp(v, value) == 0;
+}
+static bool relSeekKeyframes() { return seekEnvEquals("MNP_REL_SEEK", "keyframes"); }
+static bool dragPreviewKeyframes() { return seekEnvEquals("MNP_DRAG_PREVIEW", "keyframes"); }
+
 double AsyncPipeline::seekBy(double delta) {
     const double duration = getDuration();
     if (duration <= 0.0) {
@@ -2184,12 +2186,34 @@ double AsyncPipeline::seekBy(double delta) {
     }
     constexpr double EPSILON = 0.1;
     const double t = std::min(std::max(base + delta, 0.0), duration - EPSILON);
+    // 相对 seek 的落点模式：默认 exact（步长 5s 与 GOP 接近，关键帧会"按了没动"）；
+    // MNP_REL_SEEK=keyframes 时退化为 mpv 的 --hr-seek=default 相对语义。
+    seek_mode_keyframes_.store(relSeekKeyframes(), std::memory_order_relaxed);
     seek(t);
     return t;   // 【修改389c】请求目标（供调用方显示 OSD；不随落点回写）
 }
 
 // demuxLoop 线程内执行（原 seek() 主体原样迁移）
 void AsyncPipeline::executeSeek(double target_pts, bool settle) {
+    // 【供数修复·冗余跳消除】所见即所得结算（settle.retarget_shown）把结算目标
+    // 改写为当前上屏位置后，settle 消费要等"改写后的裁剪段解到该目标"（decide_
+    // pending 宽限）——SW 4K 裁剪段 29 帧解码 631ms。裁剪完成、落点入队的同一
+    // 拍 settle 被消费，若仍走完整 executeSeek，flush 会把刚解完的落点扔掉、
+    // 从关键帧把同一段再裁一遍（demux7 实测 keyup 后 settle.wait 775ms + 二次
+    // 裁剪整段白跑）。目标与刚入队的落点重合（<0.25s）时直接收口：不换坐标系、
+    // 不 bumpGen，in_flight 照尾部语义复位。暂停态豁免（D5 的 K→T 替换依赖
+    // 精确裁剪）。
+    if (settle && !pause_.paused_.load()) {
+        const double landing =
+            last_seek_landing_sec_.load(std::memory_order_relaxed);
+        if (landing > 0.0 && std::fabs(target_pts - landing) < 0.25) {
+            if (!seek_coord_.seek_req_pending_.load()) {
+                seek_coord_.seek_in_flight_.store(false);
+            }
+            seek_coord_.noteSeekDone(target_pts);
+            return;
+        }
+    }
     // 【修改52】seek 代数递增：渲染线程的"视频超前等待循环"若恰逢本执行，
     // 其 video_time（旧坐标系）对新归零的音频时钟的等待会退化为
     // "等新时钟爬回旧播放位置"（卡顿时长=旧位置秒数，实测 4.1/8.3s），
@@ -2200,6 +2224,11 @@ void AsyncPipeline::executeSeek(double target_pts, bool settle) {
     bool was_paused = pause_.paused_.load();
     pause_.paused_ = true;
     pause_.paused_rendered_once_ = false;   // 【#47】seek 期间的暂停同样要重画一帧
+    // 布防前快照"上一拍落点是否已交付"：下面 can_trim 的 landing_unsettled 必须
+    // 用快照。若读本拍刚置位的值，暂停态每次 seek 都会自判"未收口"⇒ can_trim
+    // 恒为 0，D5 的 K/T 两段显示永远不触发（ISSUE-007 实测 24/24 例 can_trim=0）。
+    const bool prev_landing_pending =
+        pause_.paused_seek_frame_pending_.load(std::memory_order_relaxed);
     // 【修改307】暂停态 seek：落点帧待解码入队（demux 门控放行一轮）
     if (was_paused) {
         pause_.paused_seek_frame_pending_.store(true);
@@ -2211,8 +2240,11 @@ void AsyncPipeline::executeSeek(double target_pts, bool settle) {
 
     is_seeking_ = true;
 
-    // 清空视频队列（同时唤醒可能阻塞的操作）
-    video_queue_->clear();
+    // 清空视频队列（只保留未上屏的最新落点：连击时给渲染端留一帧可画，
+    // 否则"落点入队→下一拍 executeSeek"短于一次渲染轮询就会被整段清掉）。
+    // 保留的落点可能属于上一拍：显示它无害（就是上一拍的位置），它的时钟
+    // 影响由渲染侧世代守卫拦掉——不消费锚定令牌、不建基线、不改绝对锚。
+    video_queue_->clearKeepingLatestLanding();
     // 【P3.4】缓冲终点失效（旧位置数据对 seek 后无意义，等待新帧重新填充）
     demux_buffered_pts_.store(AV_NOPTS_VALUE);
 
@@ -2250,15 +2282,78 @@ void AsyncPipeline::executeSeek(double target_pts, bool settle) {
         budget_ms = 60.0 * 1000.0;
     }
     const bool in_burst = !settle && (seek_coord_.last_consume_arrivals_ >= 2);
-    const bool can_trim = (video_stream_index_ >= 0) && !in_burst;
-    seek_coord_.armTrimRegion(target_pts, can_trim, budget_ms, frame_dur);
+    // 【ISSUE-006】暂停态上一拍落点尚未交付（K 已显示、T 还在解码）时，本拍
+    // 不再追精确 T，直接按关键帧落点走：K 会作为正常落点帧入队并立即
+    // adoptSeekLandingClock，媒体钟/音频门控参考都锚在屏幕上真实显示的 K；
+    // 否则会出现"画面 K、音频按请求目标起播"的整 GOP 错位（实测 1.5s+ 偏移）。
+    // 连击/快速连按本来就用关键帧模式（can_trim=false），这里把"上一拍未收口"
+    // 也并入同一判据，语义与既有 burst 一致。
+    const bool landing_unsettled =
+        was_paused && (prev_landing_pending ||
+                       seek_coord_.seek_exact_target_.load(std::memory_order_relaxed) >= 0.0);
+    // 【MNP_REL_SEEK / MNP_DRAG_PREVIEW】本拍用户显式选择关键帧落点：不裁到 T，
+    // 也不补跳（need_settle_ 在 armTrimRegion 里同步抑制）。
+    const bool req_keyframes =
+        seek_coord_.seek_req_keyframes_.load(std::memory_order_relaxed);
+    const bool can_trim = (video_stream_index_ >= 0) && !in_burst && !landing_unsettled &&
+                          !req_keyframes;
+    // 布防之前先发布本拍令牌：demuxer_.seek() 要跑几十毫秒，期间若有上一代
+    // 落点帧到达，它必须拿到"本拍目标 + 本拍世代"才能参与判定。旧实现把
+    // seek_landing_target_ 的写入放在 seek 之后、布防放在 seek 之前，上一代帧
+    // 就在这段窗口里用旧目标消费掉本拍的一次性锚点（实测同毫秒出现两条
+    // target=上一拍 的 seek_landing，最后一拍再无落点锚定）。
+    seek_landing_target_.store(target_pts, std::memory_order_relaxed);
+    seek_landing_pts_.store(-1.0, std::memory_order_relaxed);   // 上一拍 PTS 不得再直显
+    seek_landing_gen_ = seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+    seek_coord_.armTrimRegion(target_pts, can_trim, budget_ms, frame_dur, req_keyframes);
     audio_decoder_.setTrimUntil(-1.0);
-    seek_coord_.armAudioDecideAndDeadline(can_trim, budget_ms);
+    seek_coord_.armAudioDecideAndDeadline(
+        can_trim, budget_ms, seek_coord_.seek_gen_.load(std::memory_order_relaxed));
+    // 【D5】暂停态精确 seek：允许把首个解码帧 K 先送显（不等 K→T 解码），
+    // T 到达后再替换。只在"暂停 + 精确裁剪"下启用；播放态/关键帧模式保持原路径。
+    {
+        const bool k_two_stage = was_paused && can_trim;
+        pause_k_deliver_.store(k_two_stage, std::memory_order_relaxed);
+        pause_k_stage_.store(false, std::memory_order_relaxed);
+        pause_k_shown_.store(false, std::memory_order_relaxed);
+        pause_k_gen_.store(seek_landing_gen_, std::memory_order_relaxed);
+        pause_k_pts_.store(-1.0, std::memory_order_relaxed);
+        pause_k_req_ms_.store(seek_coord_.last_req_ms_.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+        // 两段显示下上一拍的 K/T 已无意义（新 K 约 30ms 产出）：整队清掉，
+        // 避免上一拍的落点帧排在队头、被上屏路径当"旧世代 T"丢弃后白等一拍。
+        if (k_two_stage && video_queue_) {
+            video_queue_->clear();
+        }
+    }
+    // 【直播守卫】D1/D4/D6 的标记在直播路径布防即检查（只观测）。
+    checkLiveSeekPollution("executeSeek.arm");
 
     if (seek_prof_enabled_) {
         seek_prof_.aseek0_us.store(seekProfNowUs());   // av_seek_frame 进入
     }
+    // 【seek 时序台账】demux 线程真正落到容器层的 seek（含 settle 标志）
+    {
+        char extra[192];
+        snprintf(extra, sizeof(extra), "kind=%s target=%.3f can_trim=%d budget_ms=%.0f mode=%s",
+                 settle ? "release" : "throttle", target_pts, can_trim ? 1 : 0, budget_ms,
+                 req_keyframes ? "keyframes" : "exact");
+        seektrace::log("demux.seek.begin",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                       extra);
+    }
+    const long long trace_seek_t0 = seektrace::nowMs();
     bool seek_success = demuxer_.seek(target_pts);
+    {
+        char extra[160];
+        snprintf(extra, sizeof(extra), "ok=%d elapsed_ms=%lld",
+                 seek_success ? 1 : 0, seektrace::nowMs() - trace_seek_t0);
+        seektrace::log("demux.seek.end",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                       extra);
+    }
     if (seek_prof_enabled_ && seek_success) {
         seek_prof_.aseek_ms.store(seekProfNowUs());   // av_seek_frame 返回
     }
@@ -2301,6 +2396,9 @@ void AsyncPipeline::executeSeek(double target_pts, bool settle) {
     // 不做门控（由下一音频帧直接启动）。
     pause_.audio_start_gate_ = (video_stream_index_ >= 0 && audio_stream_index_ >= 0 &&
                          audio_queue_ != nullptr);
+    // 【D4】记录门控武装时刻：钉帧上限/诊断用它判断"门控已持续多久"。
+    gate_armed_since_ms_.store(pause_.audio_start_gate_ ? mnpUiNowMs() : 0,
+                               std::memory_order_relaxed);
     gated_first_audio_pts_ = AV_NOPTS_VALUE;
     gate_first_audio_ms_ = 0;
     audio_gate_delay_since_ms_.store(0, std::memory_order_relaxed);
@@ -2336,12 +2434,9 @@ void AsyncPipeline::executeSeek(double target_pts, bool settle) {
     }
 
     seek_coord_.noteExecuteTarget(target_pts);   // 【修改394a】原 2288-2300（意图三连写 + 请求时刻）收进
-    // 【修复】绝对媒体位置锚 = seek 目标（时钟从落点重新计时）
+    // 【修复】绝对媒体位置锚 = seek 目标（时钟从落点重新计时）；真正的落点
+    // 由本世代落点帧经 adoptSeekLandingClock 校正，或由首个上屏帧兜底校正。
     clock_offset_.store(target_pts, std::memory_order_relaxed);
-    // 【F5】发布本次 seek 的请求目标令牌（落在门控布防之前）：
-    // adoptSeekLandingClock 只认这一个值算 delta，避免连击 seek 时拿新目标
-    // 去校正旧落点，也避免回写 seek_target_time_ 污染"请求目标"语义。
-    seek_landing_target_.store(target_pts, std::memory_order_relaxed);
     clock_epoch_.fetch_add(1, std::memory_order_acq_rel);   // seek ⇒ 旧冻结秒作废（暂停中 seek 后恢复不得回拽）
 
     synchronizer_.resetAudioClock();
@@ -2357,7 +2452,13 @@ void AsyncPipeline::executeSeek(double target_pts, bool settle) {
     demux_wall_origin_ms_.store(0, std::memory_order_relaxed);   // 【修改389d】原子化
 
     is_seeking_ = false;
+    checkSeekInvariants("executeSeek_end");
     seek_landing_pending_frame_ = true;   // 下一个入队的帧就是本拍落点
+    // 兜底：本拍若一个落点帧都没产出（超时/裁剪放弃），首个可上屏帧也要
+    // 把 clock_offset_ 锚到真实内容 PTS，不能让它停在请求目标。
+    seek_first_frame_gen_.store(
+        seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
     if (seek_prof_enabled_) {
         seek_prof_armed_ = true;   // 自此之后的解码帧都属于本拍 seek
         // trim 内部拆分从这一刻起累计（读包/解码），landing 入队时停
@@ -3041,12 +3142,22 @@ bool AsyncPipeline::handleSeekRequest(
             now_settle - seek_exec_ms_ < 500) {
             ready = paused_seek_shown_.load(std::memory_order_relaxed) >
                     paused_shown_at_exec_;
+            // 【D5】暂停态两段显示：K 已上屏不等于落点已到位。结算会再执行一次
+            // executeSeek（清队列重解），若在 T 到达前发生，用户会看到 K 之后
+            // 又重新走一遍 K→T。等 T 替换完成（pause_k_stage_ 清零）或精确目标
+            // 已被取消/清零（裁剪放弃）后，才允许结算。
+            if (ready && pause_k_stage_.load(std::memory_order_relaxed) &&
+                seek_coord_.seek_exact_target_.load(std::memory_order_relaxed) >= 0.0) {
+                ready = false;
+            }
         }
         if (ready) {
             double t_settle = 0.0;
             if (seek_coord_.takeSettleRequest(&t_settle, now_settle)) {
                 std::cout << "[Seek] settle -> " << std::fixed
                           << std::setprecision(3) << t_settle << "\n";
+                // 【直播守卫】D2 的结算消费点（只观测）。
+                checkLiveSeekPollution("settle.consume");
                 runSeekOnDemuxThread(t_settle, /*settle=*/true);
                 return true;
             }
@@ -3072,9 +3183,7 @@ AsyncPipeline::DemuxReadResult AsyncPipeline::pumpPacket(AVPacket* pkt) {
     auto read_start = std::chrono::steady_clock::now();
     bool read_ok;
     bool worker_timeout = false;   // 【修改313】worker 队列空 50ms ≠ 读失败
-    if (seek_prof_enabled_) {
-        demux_phase_.store(kDemuxPhasePop, std::memory_order_relaxed);
-    }
+    demux_phase_.store(kDemuxPhasePop, std::memory_order_relaxed);
     if (io_worker_active_) {
         int wret = 0;
         read_ok = io_worker_->pop(pkt, 50, &wret);
@@ -3404,9 +3513,7 @@ void AsyncPipeline::demuxLoop() {
                 video_decoder_.setSkipNonRef(skip_far);
             }
 
-            if (seek_prof_enabled_) {
-                demux_phase_.store(kDemuxPhaseDecode, std::memory_order_relaxed);
-            }
+            demux_phase_.store(kDemuxPhaseDecode, std::memory_order_relaxed);
             auto decode_start = std::chrono::steady_clock::now();
 
             AVFrame* frame = video_decoder_.decode(pkt);
@@ -3432,6 +3539,22 @@ void AsyncPipeline::demuxLoop() {
                 continue;
             }
             if (frame) {
+                if (seektrace::enabled()) {
+                    const uint64_t tg = seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+                    if (tg != trace_decode_gen_) {
+                        trace_decode_gen_ = tg;
+                        char extra[192];
+                        snprintf(extra, sizeof(extra),
+                                 "pts=%.3f dec_ms=%.2f trim=%.3f",
+                                 frame->pts == AV_NOPTS_VALUE ? -1.0
+                                                              : frame->pts * av_q2d(time_base_),
+                                 dec_ms,
+                                 seek_coord_.seek_trim_video_until_.load(std::memory_order_relaxed));
+                        seektrace::log("decode.first_frame", tg,
+                                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                       extra);
+                    }
+                }
                 decode_frames++;
                 if (seek_prof_enabled_ && seek_prof_armed_) {
                     seek_prof_.trim_frames.fetch_add(1, std::memory_order_relaxed);
@@ -3443,6 +3566,10 @@ void AsyncPipeline::demuxLoop() {
                 // 【修改316】精确 seek：解码但丢弃目标前的帧（不出画、不占队列）。
                 // `continue` 前必须 unref 包；丢弃不清 pause_.paused_seek_decode_one_，
                 // 暂停态 seek 会一直读到落点帧为止（门控在 push 才收口）。
+                // 【D5】暂停态首个解码帧 K 例外：不丢弃，落到下面正常入队先上屏，
+                // 后续帧继续按 trim 丢弃直到 T。
+                bool pause_k_frame = false;
+                double pause_k_sec = -1.0;
                 {
                     const double trim_v =
                         seek_coord_.seek_trim_video_until_.load(std::memory_order_relaxed);
@@ -3457,7 +3584,8 @@ void AsyncPipeline::demuxLoop() {
                                                    ? decode_predictor_->getAvgDecodeTime()
                                                    : 0.0;
                             const bool keep =
-                                seek_coord_.decideTrimBudget(fsec, trim_v, avg);
+                                seek_coord_.decideTrimBudget(fsec, trim_v, avg,
+                                        pause_.paused_.load(std::memory_order_relaxed));
                             // 音视频同一次决策：只有精确模式才裁音频到 T。
                             // 顺序：先写裁剪阈值/精确标记，再 release 清 pending，
                             // 音频线程 acquire 看到 false 时这些写已可见。
@@ -3512,7 +3640,32 @@ void AsyncPipeline::demuxLoop() {
                                               << fsec << "s (target " << trim_v
                                               << "s), audio re-align from landing" << "\n";
                                     // 不 continue：当前帧作为落点帧继续入队/呈现。
+                                } else if (pause_.paused_.load(std::memory_order_relaxed) &&
+                                           pause_k_deliver_.exchange(false, std::memory_order_relaxed)) {
+                                    // 【D5】暂停态首帧 K：先送显（不等 K→T 解码）。
+                                    // 不消费落点记账（seek_landing_pending_frame_ 留给 T），
+                                    // 也不清 paused_seek_decode_one_（下面 push 分支会判）。
+                                    pause_k_frame = true;
+                                    pause_k_sec = fsec;
                                 } else {
+                                    // 【供数取证】裁剪段进度采样：每 250ms 一条，
+                                    // 直接量化 K→T 追赶速率（behind 收敛速度），
+                                    // 定位裁剪段解码是否达到预期（skip/硬解）。
+                                    if (seektrace::enabled()) {
+                                        static long long trim_prog_last_ms = 0;
+                                        const long long np = seektrace::nowMs();
+                                        if (np - trim_prog_last_ms > 250) {
+                                            trim_prog_last_ms = np;
+                                            char tp_extra[160];
+                                            snprintf(tp_extra, sizeof(tp_extra),
+                                                     "pts=%.3f target=%.3f behind=%.3f",
+                                                     fsec, trim_v, trim_v - fsec);
+                                            seektrace::log("trim.progress",
+                                                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                                           tp_extra);
+                                        }
+                                    }
                                     av_frame_free(&frame);
                                     av_packet_unref(pkt);
                                     continue;
@@ -3543,9 +3696,27 @@ void AsyncPipeline::demuxLoop() {
                 auto throttleClock = [this]() -> double {
                     return mediaClock();
                 };
+                // 【供数修复】武装段节流基准：executeSeek 复位音频钟后
+                // isAudioStarted()=false，而墙钟原点在基线重建前保持 0——旧
+                // 判据两条件皆假 ⇒ 武装段整段跳过节流，demux 全速供帧超前门控
+                // 锚点数秒（demux4 实测 gap0=1.708）；300ms 超时放行后渲染端
+                // 对超前帧逐帧 Wait 到期（武装段放行前后零 present），空洞拖到
+                // 下一拍按键（keyup→present 1054ms）。门控锚就绪时它就是参考
+                // 位置（下方 refContentClock 已覆盖），节流条件随之放行。
+                const bool gate_anchor_ready =
+                    audioGateHolding() && gated_first_audio_pts_ != AV_NOPTS_VALUE;
                 if (!is_live_stream_ && pushed_pts != AV_NOPTS_VALUE &&
                     first_video_pts_ != AV_NOPTS_VALUE &&
-                    (audio_ref || demux_wall_origin_ms_.load(std::memory_order_relaxed) != 0)) {
+                    (audio_ref || demux_wall_origin_ms_.load(std::memory_order_relaxed) != 0 ||
+                     gate_anchor_ready) &&
+                    // 【供数修复】落点帧豁免节流：节流判据两端参照系
+                    //（first_video_pts_ 基线 vs 音频钟锚点）在门控重武装/
+                    // 重锚期间会错开 δ（demux1 实测 ahead−clock 恒差 2.0s），
+                    // 落点帧被压进等待 ⇒ 队列排空 ⇒ 渲染端无帧可判、
+                    // evalJump 自愈没有输入 ⇒ 死等（p50 356ms，靠渲染线程
+                    // 补发请求打断逃生）。落点帧是用户请求的目标帧，立即
+                    // 入队；渲染端拿到帧后由 evalJump 重锚基线，全链自愈。
+                    !seek_landing_pending_frame_) {
                     // 【P4】低延迟模式预取 lead 收窄到 0.3s（默认 0.8s）
                     double DEMUX_LEAD = lowlat_ ? 0.3 : 0.8;
 
@@ -3592,13 +3763,44 @@ void AsyncPipeline::demuxLoop() {
                     // 音频包同样被卡住 ⇒ PCM 永远补不上 ⇒ 欠载不解除 ⇒ 自锁成 2fps
                     // 冻结（画面几乎不动、无声）。欠载态直接放行：先让供数接上，放行量
                     // 仍由 video_queue 容量与 push 背压约束。
+                    // 【供数修复】clock_frozen 的"直接放行"只适用于正常播分支
+                    //（欠载时冻结钟当前导会让节流自锁）。武装段参考位置是固定
+                    // 门控锚（不依赖设备钟），invalidate/underrun 期间判据照样
+                    // 有效——否则首拍即放行，武装段供帧约束形同虚设。
+                    const bool gate_holding_pre = audioGateHolding();
                     const bool clock_frozen =
-                        audio_stream_index_ >= 0 && audio_queue_ &&
+                        !gate_holding_pre && audio_stream_index_ >= 0 && audio_queue_ &&
                         (audio_output_.audioClockUnderrun() || !audio_output_.audioClockValid());
                     double last_audio = throttleClock();
                     int stall_ticks = 0;
+                    // 【供数修复·统一参考位置】节流判据换绝对内容秒。旧判据
+                    // (pts−first_video_pts_)*tb − mediaClock() 隐含"视频基线
+                    // ==时钟锚点"，两者在任何重锚/重武装不同步的瞬间错开 δ；
+                    // 且时钟 invalid 回退期间 rel 与内容脱钩（demux2 实测
+                    // armed 段 ahead−clock 恒 2.0s 不收敛，等待 p50=356ms，
+                    // 只能靠渲染线程补发请求打断逃生）。参考位置改为：
+                    //   武装段 → 门控锚（画面钉在此处、超前帧全被渲染端丢弃，
+                    //     供到锚+lead 即停，v_pending 不再向队列灌超前内容）；
+                    //   正常播 → clock_offset_+mediaClock()（绝对媒体钟，与
+                    //     渲染端 diff 的正确口径同源，基线漂移不再影响判据）。
+                    auto refContentClock = [this]() -> double {
+                        if (audioGateHolding() &&
+                            gated_first_audio_pts_ != AV_NOPTS_VALUE) {
+                            return gated_first_audio_pts_;
+                        }
+                        return clock_offset_.load(std::memory_order_relaxed) +
+                               mediaClock();
+                    };
+                    // 【供数取证】节流长等待单点落账：进入基准 + 退出原因在退出后
+                    // 记一条（>50ms 才记，稳态零输出；demux 线程单写无锁）。
+                    const long long thr_t0 = seektrace::nowMs();
+                    const double thr_ref0 = refContentClock();
+                    const double thr_gap0 = pushed_pts * tb - thr_ref0;
+                    const char* thr_reason = "cond";
+                    double thr_ref1 = thr_ref0;
+                    bool thr_gate = false;
                     while (running_ && !pause_.paused_ && !is_seeking_) {
-                        if (clock_frozen) break;
+                        if (clock_frozen) { thr_reason = "frozen0"; break; }
                         // 【2026-11-06 seek 时延】可立即消费的请求投递后放手：本循环
                         // 按音频时钟把 demux 压回实时（每 tick 10ms），请求若落在这段
                         // 等待里，要等音频时钟推进到 lead 以内才被看见——4K 随机拖动
@@ -3610,20 +3812,42 @@ void AsyncPipeline::demuxLoop() {
                         if (seek_landing_out_ &&
                             (seek_coord_.seek_req_pending_.load(std::memory_order_relaxed) ||
                              seek_coord_.settle_req_pending_.load(std::memory_order_relaxed))) {
+                            thr_reason = "req";
                             break;
                         }
                         double audio_clock = throttleClock();
-                        if ((pushed_pts - first_video_pts_) * tb - audio_clock <= DEMUX_LEAD) break;
-                        if (audio_clock == last_audio) {
+                        const double ref_clock = refContentClock();
+                        thr_ref1 = ref_clock;
+                        thr_gate = audioGateHolding();
+                        if (pushed_pts * tb - ref_clock <= DEMUX_LEAD) {
+                            thr_reason = "lead";
+                            break;
+                        }
+                        // stall 逃逸只适用于"钟本应推进"的正常播分支：武装段
+                        // 参考位置是固定锚，不动是常态，交给下面的硬上限放行。
+                        if (!thr_gate && audio_clock == last_audio) {
                             // 音频时钟 ~0.5s 无推进（underrun/EOF）：放弃节流，交给渲染端处理
-                            if (++stall_ticks > 50) break;
-                        } else {
+                            if (++stall_ticks > 50) { thr_reason = "stall"; break; }
+                        } else if (!thr_gate) {
                             stall_ticks = 0;
                             last_audio = audio_clock;
                         }
-                        if (seek_prof_enabled_) {
-                            demux_phase_.store(kDemuxPhaseThrottleSleep,
-                                               std::memory_order_relaxed);
+                        // 【供数修复·水位豁免】队列快空时压回让位于供数：等待的
+                        // 目的是把供帧提前量压回 lead，但渲染端靠队列里的帧播出；
+                        // 队列只剩 ≤2 帧（~80ms）时继续等只会把画面拖成 5fps。
+                        // 立即放行手上帧补库存，下一帧重新判（gap 大时再次进入
+                        // 等待），供帧速率自动跟随渲染端播速。
+                        if (video_queue_ && video_queue_->size() <= 2) {
+                            thr_reason = "hungry";
+                            break;
+                        }
+                        // 【供数修复·兜底】等待墙钟硬上限：参考位置不推进的时段
+                        //（武装段钉锚 / 时钟外推缓慢）也不能无限等，200ms 上限
+                        // 保证单帧供数延迟有界（稳态压回等待几十 ms 不受影响；
+                        // 超限放行一帧后下一帧重新判，供帧链不断）。
+                        if (seektrace::nowMs() - thr_t0 > 200) {
+                            thr_reason = "cap";
+                            break;
                         }
                         // 【2026-11-06 控制面】等拍睡眠可被请求投递打断：稳态
                         // 仍是 10ms 一拍（耗时不变），但请求不再等半拍（实测
@@ -3632,6 +3856,27 @@ void AsyncPipeline::demuxLoop() {
                             seek_coord_.sleepUnlessPending(10);
                         } else {
                             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                    }
+                    if (seektrace::enabled()) {
+                        const long long thr_waited = seektrace::nowMs() - thr_t0;
+                        if (thr_waited > 50) {
+                            char thr_extra[256];
+                            const double thr_gap1 = pushed_pts * tb - thr_ref1;
+                            snprintf(thr_extra, sizeof(thr_extra),
+                                     "waited_ms=%lld why=%s gap0=%.3f gap1=%.3f "
+                                     "ref0=%.3f ref1=%.3f gate=%d lead=%.3f "
+                                     "frozen=%d ticks=%d aq=%d underrun=%d valid=%d",
+                                     thr_waited, thr_reason, thr_gap0, thr_gap1,
+                                     thr_ref0, thr_ref1, thr_gate ? 1 : 0,
+                                     DEMUX_LEAD, clock_frozen ? 1 : 0, stall_ticks,
+                                     audio_packet_queue_ ? (int)audio_packet_queue_->size() : -1,
+                                     audio_output_.audioClockUnderrun() ? 1 : 0,
+                                     audio_output_.audioClockValid() ? 1 : 0);
+                            seektrace::log("demux.throttle",
+                                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                           thr_extra);
                         }
                     }
                 }
@@ -3648,16 +3893,78 @@ void AsyncPipeline::demuxLoop() {
                     // push 会 av_frame_move_ref 后释放原壳：push 之后读 frame->pts
                     // 是 use-after-free（实测拿到 NOPTS，落点标记恒不生效）。
                     // pushed_pts 是 push 前取的副本，落点/计时一律用它。
-                    if (seek_prof_enabled_) {
-                        demux_phase_.store(kDemuxPhaseVideoPush, std::memory_order_relaxed);
+                    demux_phase_.store(kDemuxPhaseVideoPush, std::memory_order_relaxed);
+                    // 落点标记随帧入队：渲染线程据此直通上屏（全局"最新落点
+                    // PTS"单槽在连击时会被下一拍覆盖，手里那帧就认不出来）。
+                    const bool landing_now = seek_landing_pending_frame_ && !pause_k_frame;
+                    const bool pushed =
+                        video_queue_->push(frame, landing_now ? seek_landing_gen_ : 0);
+                    // 【D5】暂停态 K 先上屏：本帧是普通帧（不占落点世代），
+                    // 记下世代/PTS 并通知暂停路径立刻弹出；T 到达时再入队一次。
+                    if (pause_k_frame && pushed) {
+                        const double k_sec =
+                            pause_k_sec >= 0.0 ? pause_k_sec
+                                               : (pushed_pts == AV_NOPTS_VALUE
+                                                      ? -1.0 : pushed_pts * av_q2d(time_base_));
+                        pause_k_gen_.store(seek_landing_gen_, std::memory_order_relaxed);
+                        pause_k_pts_.store(k_sec, std::memory_order_relaxed);
+                        pause_k_shown_.store(false, std::memory_order_relaxed);
+                        pause_k_stage_.store(true, std::memory_order_relaxed);
+                        pause_.paused_seek_frame_pending_.store(true, std::memory_order_relaxed);
+                        if (seektrace::enabled()) {
+                            char extra[160];
+                            snprintf(extra, sizeof(extra),
+                                     "kind=pause_k pts=%.3f gen=%llu target=%.3f",
+                                     k_sec, (unsigned long long)seek_landing_gen_,
+                                     seek_landing_target_.load(std::memory_order_relaxed));
+                            seektrace::log("pause.k_enqueue", seek_landing_gen_,
+                                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                           extra);
+                        }
                     }
-                    video_queue_->push(frame);
-                    if (seek_landing_pending_frame_) {
+                    // 只有真正入队的帧才能消费"落点待入队"标记：push 被 clear/
+                    // 池耗尽丢弃时标记必须留着，否则这一拍永远没有落点帧上屏
+                    //（实测连击 2s 无画，日志里只有 anchor 不见 present）。
+                    if (landing_now && pushed) {
                         seek_landing_pending_frame_ = false;
                         if (pushed_pts != AV_NOPTS_VALUE) {
+                            const double landing_sec = pushed_pts * av_q2d(time_base_);
+                            if (seektrace::enabled()) {
+                                char extra[192];
+                                snprintf(extra, sizeof(extra),
+                                         "landing=1 pts=%.3f decode_gen=%llu",
+                                         landing_sec,
+                                         (unsigned long long)seek_landing_gen_);
+                                seektrace::log("frame.enqueue",
+                                               seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                               seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                               extra);
+                            }
                             // 渲染线程按 PTS 识别"落点帧"：跳过音频时钟等待
-                            seek_landing_pts_.store(pushed_pts * av_q2d(time_base_),
+                            seek_landing_pts_.store(landing_sec,
                                                     std::memory_order_relaxed);
+                            // 落点帧入队即锚定时钟：播放态若等"首个呈现帧"再锚，
+                            // 音频起播稍晚就会把落点前后若干帧判迟到丢掉，落点被
+                            // 记录成 target+0.3s（门禁实测 60.333 vs 60.000）。
+                            // 入队时锚定的是 trim 真正产出的那一帧，与暂停态口径
+                            // 一致；后续 establishClockBaseline 因锚点已消费而空转。
+                            // 传产出本帧的世代：上一代帧推上来时令牌不匹配，
+                            // 不会抢走本拍锚定。
+                            adoptSeekLandingClock(landing_sec, seek_landing_gen_);
+                            // 【D1】视频落点已交付；与音频裁剪确认一起决定清零
+                            // exact target（两者到齐后不再有任何一方需要它）。
+                            if (seek_coord_.seek_exact_target_.load(
+                                    std::memory_order_relaxed) >= 0.0) {
+                                seek_coord_.noteVideoLandingDelivered(seek_landing_gen_);
+                            }
+                            checkSeekInvariants("landing_enqueue");
+                            // 【D5】T 已入队：若暂停路径上已经显示了同世代的 K，
+                            // 再通知弹一次，让 T 替换 K（世代不符时不替换，见上屏路径）。
+                            if (pause_.paused_.load(std::memory_order_relaxed) &&
+                                pause_k_stage_.load(std::memory_order_relaxed) &&
+                                pause_k_gen_.load(std::memory_order_relaxed) == seek_landing_gen_) {
+                                pause_.paused_seek_frame_pending_.store(true, std::memory_order_relaxed);
+                            }
                         }
                     }
                     if (seek_prof_enabled_ && seek_prof_armed_ &&
@@ -3670,11 +3977,15 @@ void AsyncPipeline::demuxLoop() {
                             seek_prof_.landing_pts.store(pushed_pts * av_q2d(time_base_));
                         }
                     }
-                    seek_landing_out_ = true;   // 【修改397】落点帧已产出：放行下一拍消费（节流解除）
-                    // 【修改307】暂停态 seek 的落点帧已入队：收口本轮放行，
-                    // 恢复暂停等待（此后由暂停路径弹帧显示）
-                    if (pause_.paused_.load() && pause_.paused_seek_decode_one_.load()) {
-                        pause_.paused_seek_decode_one_.store(false);
+                    // 【D5】K 不是落点帧：不能解除落点节流、也不能收口暂停解码门控
+                    //（否则 demux 停在 K，永远解不到 T）。
+                    if (!pause_k_frame) {
+                        seek_landing_out_ = true;   // 【修改397】落点帧已产出：放行下一拍消费（节流解除）
+                        // 【修改307】暂停态 seek 的落点帧已入队：收口本轮放行，
+                        // 恢复暂停等待（此后由暂停路径弹帧显示）
+                        if (pause_.paused_.load() && pause_.paused_seek_decode_one_.load()) {
+                            pause_.paused_seek_decode_one_.store(false);
+                        }
                     }
                 }
             }
@@ -3731,9 +4042,7 @@ void AsyncPipeline::demuxLoop() {
                         seek_coord_.settle_req_pending_.load(std::memory_order_relaxed)) {
                         break;
                     }
-                    if (seek_prof_enabled_) {
-                        demux_phase_.store(kDemuxPhasePaceSleep, std::memory_order_relaxed);
-                    }
+                    demux_phase_.store(kDemuxPhasePaceSleep, std::memory_order_relaxed);
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(std::min(5, pace_ms - slept)));
                 }
@@ -3741,15 +4050,42 @@ void AsyncPipeline::demuxLoop() {
         } else if (pkt->stream_index == audio_stream_index_) {
             // ---- 音频包放入队列 ----
             if (audio_packet_queue_) {
+                // 【门控挂起期音频包让位】门控未放行期间设备不消费，PCM 环
+                // （~5s）被解码线程填满后 pushBlocking 背压（pushWaiting）→
+                // 音频解码线程停摆 → 音频包队列（50 深）填满 → demux 每包阻塞
+                // 2s（安全阀丢最旧），夹在音频包之间的视频包被拖着走 ⇒
+                // video_no_data ~2s、起播后画面等音频钟数秒。
+                // 让位覆盖两段：武装段（audio_start_gate_）与"已放行、设备尚未
+                // start"的 pending 段（audio_gate_present_pending_，被 burst
+                // 250ms/A2 1s 推迟）。pending 段以前不在让位窗口内，正是这条
+                // 互锁残留的入口。
+                // 此时 PCM 环里是"落点之后连续 ~5s"的内容，丢的是其后的音频包：
+                // 放行后音频从锚点连续起播，缺口落在 settle 重定位之后（键盘
+                // keyup / 鼠标抬起 / 压测收尾都补一次精确 seek），不可闻。
+                // 渲染侧配套见 applySyncPolicy 的"门控期画面钉锚点"：只让位而
+                // 不钉画面，会让"时钟停走→立即上屏"把画面抢跑到锚点前方数十秒。
+                // 用 pushWaiting() 而不是水位判断：块大小不定，水位未到阈值
+                // 也可能因下一块放不下而背压。单击 seek 的短暂门控（~100ms）
+                // 里环刚被 flush 清空、解码线程未进入背压，仍走正常入队。
+                // 包队列接近满（45/50）同样让位：PCM 背压信号与解码线程实际
+                // 停摆之间有几毫秒空档，水位兜底避免又踩进 2s 背压。
+                if (audioGateHolding() && audio_queue_ &&
+                    (audio_queue_->pushWaiting() ||
+                     audio_packet_queue_->size() >= 45)) {
+                    demux_phase_.store(kDemuxPhaseAudioPush, std::memory_order_relaxed);
+                    av_packet_unref(pkt);   // 与本循环损坏包分支同一模式
+                    continue;
+                }
                 // 【复审修复】满时背压等待，不再静默丢最旧包；停止/seek/flush 立即放弃
                 // 【修改399】等统一裁剪决策期间同样立即放弃：播放态 settle 的
                 // 60s 预算下，音频线程在 awaitAudioSeekDecision 里等视频首帧
                 // 决策，而 demux 这边正把 K→T 的音频包按 50 深队列背压（每包
                 // 等 2s）⇒ 修剪解码被拖成 60s（实测 e2e 60172ms）。这些包在
                 // 决策后本来就要按 trimUntil 丢弃，直接放弃不影响恢复起播。
-                if (seek_prof_enabled_) {
-                    demux_phase_.store(kDemuxPhaseAudioPush, std::memory_order_relaxed);
-                }
+                demux_phase_.store(kDemuxPhaseAudioPush, std::memory_order_relaxed);
+                // 【供数取证】包队列背压等待时长（>100ms 才记）：demux 卡在这里
+                // 时视频帧夹在音频包之间被拖着走，是供数停滞候选层之一。
+                const long long ap_t0 = seektrace::nowMs();
                 audio_packet_queue_->pushBlocking(pkt, [this] {
                     return !running_.load() || is_seeking_.load() ||
                            // 【2026-11-05 seek 取证】请求已投递但尚未被本线程消费时，
@@ -3766,6 +4102,28 @@ void AsyncPipeline::demuxLoop() {
                            // 拖后（实测 4K 60s 级）。
                            pause_.paused_.load(std::memory_order_relaxed);
                 });
+                if (seektrace::enabled()) {
+                    const long long ap_waited = seektrace::nowMs() - ap_t0;
+                    if (ap_waited > 100) {
+                        char ap_extra[192];
+                        const int ar_ap = audio_decoder_.getSampleRate();
+                        const double bps_ap =
+                            (double)(ar_ap > 0 ? ar_ap : 48000) * 2.0 * 2.0;
+                        snprintf(ap_extra, sizeof(ap_extra),
+                                 "waited_ms=%lld q=%d pcm_ms=%d underrun=%d valid=%d",
+                                 ap_waited,
+                                 audio_packet_queue_ ? (int)audio_packet_queue_->size() : -1,
+                                 (bps_ap > 0.0 && audio_queue_)
+                                     ? (int)(audio_queue_->logicalSize() / bps_ap * 1000.0)
+                                     : -1,
+                                 audio_output_.audioClockUnderrun() ? 1 : 0,
+                                 audio_output_.audioClockValid() ? 1 : 0);
+                        seektrace::log("demux.apkt",
+                                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                       ap_extra);
+                    }
+                }
             }
         }
 
@@ -3893,6 +4251,21 @@ void AsyncPipeline::audioDecodeLoop() {
                 av_packet_unref(pkt);
                 continue;
             }
+            // 【D1】音频裁剪确认：精确模式下第一块 >= 目标的 PCM 已产出。
+            // 这是"音频不再需要 exact target"的证据：解码器自身的丢帧判据用的是
+            // trim_until_pts_ 副本，与 seek_exact_target_ 无关；到点后仅剩
+            // "通知状态机可以清零"的语义。
+            {
+                const double exact =
+                    seek_coord_.seek_exact_target_.load(std::memory_order_relaxed);
+                const uint64_t ag = seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+                if (exact >= 0.0 && audio_pts >= exact - 1e-3 && audio_ack_gen_ != ag) {
+                    audio_ack_gen_ = ag;
+                    seek_coord_.noteAudioTrimAcked(ag);
+                    MNP_LOGD_OUT("Audio", "trim.acked gen=%llu pts=%.3f target=%.3f",
+                                 (unsigned long long)ag, audio_pts, exact);
+                }
+            }
             if (first_audio_pts_ == AV_NOPTS_VALUE) {
                 first_audio_pts_ = audio_pts;
                 if (pause_.audio_start_gate_) {
@@ -3936,10 +4309,14 @@ void AsyncPipeline::audioDecodeLoop() {
                     if (audio_queue_) {
                         audio_output_.start();
                     }
+                    compensateAudioStartClock(anchor_pts);
                     checkAudioAnchor(anchor_pts, videoContentClock(), "audio-nongate");
-                    // 【修改316】纯音频文件没有视频落点：绝对时间轴锚到首个音频帧
+                    // 【修改316】纯音频文件没有视频落点：首个音频帧就是本拍落点，
+                    // 单独放行（传本世代，令牌仍由 executeSeek 布防）。
                     if (video_stream_index_ < 0) {
-                        adoptSeekLandingClock(audio_pts);
+                        adoptSeekLandingClock(
+                            audio_pts,
+                            seek_coord_.seek_gen_.load(std::memory_order_relaxed));
                     }
                     // 【音画同步修复】若视频时间轴在音频锚点建立前已锚定（视频先行），
                     // 音频锚点建立后需重新对齐到媒体时间，否则引入固定音画偏移
@@ -4001,6 +4378,7 @@ void AsyncPipeline::audioDecodeLoop() {
                 if (audio_queue_) {
                     audio_output_.start();
                 }
+                compensateAudioStartClock(anchor_pts);
                 checkAudioAnchor(anchor_pts, videoContentClock(), "audio-timeout");
                 std::cout << "[Audio] Audio start gate timed out ("
                           << gate_timeout_ms << "ms), audio started" << "\n";
@@ -4108,6 +4486,20 @@ bool AsyncPipeline::handleEvents() {
             window_logical_w_ = event.window_w;
             window_logical_h_ = event.window_h;
         }
+        // 【全屏光标自动隐藏】任意键鼠输入 = 用户活动：刷新空闲计时。
+        // 触摸板移动走同一 MotionNotify 通道，无需单独处理。
+        switch (event.type) {
+            case jishi::platform::MnpEventType::KeyDown:
+            case jishi::platform::MnpEventType::KeyUp:
+            case jishi::platform::MnpEventType::MouseMove:
+            case jishi::platform::MnpEventType::MouseButtonDown:
+            case jishi::platform::MnpEventType::MouseButtonUp:
+            case jishi::platform::MnpEventType::MouseWheel:
+                ui_last_input_ms_ = mnpUiNowMs();
+                break;
+            default:
+                break;
+        }
         // 【修改338】控制条先做命中测试：点在条上就消费，避免同时触发底层行为
         {
             jishi::ui::ControlBarAction act;
@@ -4139,6 +4531,11 @@ bool AsyncPipeline::handleEvents() {
                         }
                         break;
                     case jishi::ui::ControlBarAction::Seek:
+                        // 【MNP_DRAG_PREVIEW=keyframes】拖动中只给关键帧预览（mpv 的
+                        // --seekbarkeyframes）；松手/点击仍 exact（默认行为不变）。
+                        seek_mode_keyframes_.store(
+                            control_host_.bar().dragging() && dragPreviewKeyframes(),
+                            std::memory_order_relaxed);
                         controller_->seek(act.value);
                         if (control_host_.bar().dragging()) {
                             control_host_.preview().request(act.value);   // 目标变 ⇒ 预览跟上
@@ -4556,14 +4953,67 @@ bool AsyncPipeline::playlistSource(std::vector<std::string>* titles, int* cur) {
 }
 
 void AsyncPipeline::handlePausedState() {
+    // 【S4】暂停态收到过恢复请求（seek 在途时被推迟）：在暂停分支入口补执行，
+    // 不能只依赖循环顶部 tick——暂停态渲染循环可能长时间停在本分支。
+    if (resume_pending_.load(std::memory_order_relaxed) && !is_seeking_) {
+        resume_pending_.store(false, std::memory_order_relaxed);
+        resumePlayback();
+        return;
+    }
     // 【修改307】暂停态 seek 落点：把 seek 后的第一帧弹入显示（等价自动
     // 帧步进一次）——此前 headless 直接休眠、原生只重画旧帧，暂停后 seek
     // 只有状态更新、画面不动（双平台同一缺陷）。
     bool seek_landed = false;
     if (pause_.paused_seek_frame_pending_.load()) {
         if (video_queue_ && video_queue_->size() > 0) {
-            AVFrame* landed = video_queue_->pop();
+            uint64_t landed_gen = 0;
+            AVFrame* landed = video_queue_->pop(nullptr, &landed_gen);
             if (landed) {
+                const double landed_sec =
+                    landed->pts == AV_NOPTS_VALUE ? -1.0 : landed->pts * av_q2d(time_base_);
+                const bool k_stage = pause_k_stage_.load(std::memory_order_relaxed);
+                const bool k_first = k_stage && !pause_k_shown_.load(std::memory_order_relaxed);
+                const uint64_t k_gen = pause_k_gen_.load(std::memory_order_relaxed);
+                const double k_pts = pause_k_pts_.load(std::memory_order_relaxed);
+                // 【D5】两段显示的三种弹出：
+                //   · K（关键帧首帧，普通帧 landed_gen==0）：只换底图，不动时钟/进度；
+                //   · T（替换）：世代一致才允许，替换后走原有落点收口；
+                //   · 旧世代的 T：丢弃并保留 K（旧 seek 的 T 不得替换新 seek 的 K）。
+                constexpr double kPauseKGopLimitSec = 10.0;   // 1 GOP 合理上限（本片 3.07s）
+                bool take_as_k = false;
+                bool keep_frame = true;
+                const char* drop_reason = nullptr;
+                if (k_first && landed_gen == 0) {
+                    take_as_k = true;
+                } else if (k_stage) {
+                    const uint64_t cur_gen =
+                        seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+                    if (landed_gen == 0 || landed_gen != k_gen || k_gen != cur_gen) {
+                        keep_frame = false;
+                        drop_reason = "gen_mismatch";
+                    } else if (k_pts >= 0.0 && landed_sec - k_pts > kPauseKGopLimitSec) {
+                        keep_frame = false;
+                        drop_reason = "gop_exceeded";
+                    }
+                }
+                if (!keep_frame) {
+                    video_queue_->releaseFrame(landed);
+                    // 丢弃的若是上一拍的落点帧，队列里可能还有本拍的 K：
+                    // 保持待弹状态，下一拍立刻弹 K（否则 K 要等 T 入队才上屏）。
+                    pause_.paused_seek_frame_pending_.store(
+                        video_queue_->size() > 0, std::memory_order_relaxed);
+                    if (seektrace::enabled()) {
+                        char extra[192];
+                        snprintf(extra, sizeof(extra),
+                                 "reason=%s gen=%llu land_gen=%llu pts=%.3f k_pts=%.3f",
+                                 drop_reason, (unsigned long long)k_gen,
+                                 (unsigned long long)landed_gen, landed_sec, k_pts);
+                        seektrace::log("pause.t_replace_drop",
+                                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                       extra);
+                    }
+                } else {
                 {
                     std::lock_guard<std::mutex> lk(last_frame_mu_);
                     if (last_video_frame_) {
@@ -4572,6 +5022,65 @@ void AsyncPipeline::handlePausedState() {
                     last_video_frame_ = landed;   // 所有权移交
                 }
                 pause_.paused_seek_frame_pending_.store(false);
+                if (take_as_k) {
+                    // 【D5】K 先上屏：只换底图。时钟/进度/just_seeked 一律不动
+                    //（UI 跟 T；K 只负责"按下去马上有画面"）。
+                    pause_k_shown_.store(true, std::memory_order_relaxed);
+                    paused_seek_shown_.fetch_add(1, std::memory_order_relaxed);
+                    seek_landed = true;
+                    if (seektrace::enabled()) {
+                        struct timespec ts_k;
+                        clock_gettime(CLOCK_MONOTONIC, &ts_k);
+                        const long long now_ms =
+                            ts_k.tv_sec * 1000LL + ts_k.tv_nsec / 1000000LL;
+                        const long long req_ms =
+                            pause_k_req_ms_.load(std::memory_order_relaxed);
+                        const long long wait_ms =
+                            req_ms > 0 ? (now_ms - req_ms) : -1;
+                        char extra[192];
+                        snprintf(extra, sizeof(extra),
+                                 "kind=pause_k pts=%.3f gen=%llu req_seq=%llu wait_ms=%lld target=%.3f",
+                                 landed_sec, (unsigned long long)k_gen,
+                                 (unsigned long long)seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                 wait_ms,
+                                 seek_landing_target_.load(std::memory_order_relaxed));
+                        seektrace::log("pause.k_present", k_gen,
+                                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                       extra);
+                    }
+                } else {
+                    if (k_stage) {
+                        // 【D5】T 替换 K：记录差异度量与替换方式。
+                        // 淡入受渲染后端无帧级 alpha 限制未实现 ⇒ frames=0。
+                        if (seektrace::enabled()) {
+                            char extra[192];
+                            snprintf(extra, sizeof(extra),
+                                     "mode=hard k_pts=%.3f t_pts=%.3f delta_ms=%.1f hist=na",
+                                     k_pts, landed_sec,
+                                     (k_pts >= 0.0 ? (landed_sec - k_pts) * 1000.0 : -1.0));
+                            seektrace::log("pause.t_replace", k_gen,
+                                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                           extra);
+                            seektrace::log("pause.t_replace_fade", k_gen,
+                                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                           "frames=0 duration_ms=0 reason=no_alpha_backend");
+                        }
+                        pause_k_stage_.store(false, std::memory_order_relaxed);
+                        pause_k_shown_.store(false, std::memory_order_relaxed);
+                        pause_k_pts_.store(-1.0, std::memory_order_relaxed);
+                    }
+                // 【seek 时序台账】暂停态落点帧已弹入显示底图（=新画面已换）
+                if (seektrace::enabled()) {
+                    char extra[160];
+                    snprintf(extra, sizeof(extra), "kind=paused_show pts=%.3f landing_gen=%llu",
+                             landed->pts == AV_NOPTS_VALUE ? -1.0
+                                                           : landed->pts * av_q2d(time_base_),
+                             (unsigned long long)landed_gen);
+                    seektrace::log("pause.show",
+                                   seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                   seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                   extra);
+                }
                 // 【修改399】本拍落点已弹出（所有权已移交 last_video_frame_，
                 // 后续 clear 不会再丢）⇒ 放行 demux 消费下一拍。计数放在
                 // 移交之后：入队≠上屏，暂停态唯一的推进证据就是这次弹出。
@@ -4588,8 +5097,29 @@ void AsyncPipeline::handlePausedState() {
                 // 【修改316】暂停态落点帧：绝对时间轴校正到它的 PTS
                 // （关键帧模式下画面在 T-K 处，字幕/进度不能再按 T 走）
                 if (landed->pts != AV_NOPTS_VALUE) {
-                    adoptSeekLandingClock(landed->pts * av_q2d(time_base_));
-                    pause_.paused_media_time_ = getCurrentTime();
+                    const double landed_sec = landed->pts * av_q2d(time_base_);
+                    // 暂停态没有渲染循环，兜底锚定与落点锚定都在这里收口；
+                    // 两者都只认本世代帧（跨世代落点=上一拍位置，不得改时钟）。
+                    const uint64_t paused_cur_gen =
+                        seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+                    if (landed_gen == 0 || landed_gen == paused_cur_gen) {
+                        forceSeekAnchorOnFirstPresented(landed->pts);
+                    }
+                    adoptSeekLandingClock(landed_sec, landed_gen);
+                    // 单发 seek 的落点已真正上屏：清掉"刚 seek"的显示意图，
+                    // 让 pos/进度条回到落点 K（门禁判据）。连击拖动中（已有
+                    // 下一拍请求）必须保留意图，否则进度条会随每个关键帧
+                    // 回退、与手指脱节。
+                    if (!seek_coord_.seek_req_pending_.load(std::memory_order_relaxed)) {
+                        seek_coord_.just_seeked_.store(false, std::memory_order_relaxed);
+                        noteSeekFirstFrame();
+                    }
+                    // 暂停位置直接取落点帧 PTS：getCurrentTime() 在暂停态读的是
+                    // 这里刚写下的冻结值，不能反查（会拿到上一拍）。
+                    pause_.paused_media_time_.store(landed_sec,
+                                                    std::memory_order_relaxed);
+                }
+                }
                 }
             }
         }
@@ -5007,16 +5537,20 @@ void AsyncPipeline::finishSeekProfile(const char* src) {
 // 关键帧开始、标注从目标开始，字幕永久超前 (T-K)（实测最长一个 GOP）。
 // 落点帧的绝对 PTS 与请求目标同处流时间轴，差值可信；纪元异常（直播/TS）
 // 时 |delta| 会很大，直接放弃校正，保持旧行为。
-void AsyncPipeline::adoptSeekLandingClock(double landing_sec) {
-    if (!seek_coord_.seek_anchor_pending_.exchange(false, std::memory_order_relaxed)) {
-        return;
+// gen 是产出该落点的 seek 世代：只有与布防令牌同代才允许 CAS 消费并锚定。
+// 一次性 bool 会被上一代帧在 demuxer_.seek() 窗口里抢走，本拍落点永远不锚定。
+void AsyncPipeline::adoptSeekLandingClock(double landing_sec, uint64_t gen) {
+    uint64_t expected = gen;
+    if (gen == 0 || !seek_coord_.seek_anchor_gen_.compare_exchange_strong(
+            expected, 0, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+        return;   // 陈旧世代落点 / 本世代锚定已消费
     }
     // 【修改398】记录本次 seek 的落点帧时间（每次 seek 一次；门禁判落点误差）
     last_seek_landing_sec_.store(landing_sec, std::memory_order_relaxed);
     // 【A10】落点参考的代数标签：陈旧门控判定只信"与当前 seek 同拍"的
     // 落点（见 discardStaleAudioGate）。
-    landing_gen_.store(seek_coord_.seek_gen_.load(std::memory_order_relaxed),
-                       std::memory_order_relaxed);
+    landing_gen_.store(gen, std::memory_order_relaxed);
     // 【F5】用"本次 executeSeek 的目标令牌"而不是活的 seek_target_time_：
     // 连击 seek 时 seek_target_time_ 已被下一拍改写，拿它对旧落点算 delta
     // 会把两个 seek 混在一起（诊断里 5~35s 的 delta 即由此而来）。
@@ -5047,6 +5581,53 @@ void AsyncPipeline::adoptSeekLandingClock(double landing_sec) {
     // 【常开自诊断】真实落点（与请求目标的差）——门控陈旧判定的参考基准
     jishi::pipeline::diag::record(jishi::pipeline::diag::kSeekLanding, 0, 0,
                                   target, landing_sec, delta);
+}
+
+// 兜底：本世代首个可上屏帧已经拿到，锚定令牌却仍未被消费，说明本拍落点
+// 锚定被跳过（裁剪放弃/落点帧没产出/门控抢跑）。此时必须用这一帧的真实
+// PTS 锚定，否则 clock_offset_ 停在请求目标而内容在别处，视频被判超前、
+// 队列积压、音频饿死，且永不自愈。|delta|>60s 属纪元错位，保持旧锚不动。
+void AsyncPipeline::forceSeekAnchorOnFirstPresented(int64_t frame_pts) {
+    const uint64_t cur_gen =
+        seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+    if (cur_gen == 0 ||
+        seek_first_frame_gen_.exchange(0, std::memory_order_acq_rel) != cur_gen ||
+        frame_pts == AV_NOPTS_VALUE) {
+        return;
+    }
+    const double sec = frame_pts * av_q2d(time_base_);
+    const double target = seek_landing_target_.load(std::memory_order_relaxed);
+    if (target >= 0.0 && std::fabs(sec - target) > 60.0) {
+        return;
+    }
+    adoptSeekLandingClock(sec, cur_gen);
+}
+
+// 音频起播统一补偿：getCurrentTime() = clock_offset_ + 设备钟 elapsed，而
+// anchorAudioClock() 每次都把设备钟 elapsed 归零。若 clock_offset_ 与本次
+// 锚点 PTS 不一致，起播瞬间媒体钟会回退到 clock_offset_，并在此后每次
+// 欠载重启时重复（真实鼠标后退拖动实测回退约 4.3s）。把绝对锚钉到锚点，
+// 等价于给设备钟 elapsed 基补 anchor−clock_offset_；呈现/看门狗/超时/
+// 非门控四条起播路径共用，绝不允许落成 0。只在 seek 纪元内、且锚点与
+// 当前内容/绝对锚相差不超过一个 GOP 时生效，冷启动与直播纪元差不受影响。
+void AsyncPipeline::compensateAudioStartClock(double anchor_pts) {
+    if (anchor_pts == AV_NOPTS_VALUE || anchor_pts <= 0.0) {
+        return;
+    }
+    if (seek_coord_.seek_gen_.load(std::memory_order_relaxed) == 0 ||
+        is_seeking_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const double offset = clock_offset_.load(std::memory_order_relaxed);
+    const double delta = anchor_pts - offset;
+    if (std::fabs(delta) <= 0.001 || std::fabs(delta) > 5.0) {
+        return;
+    }
+    const double content = videoContentClock();
+    if (content > 0.0 && std::fabs(anchor_pts - content) > 5.0) {
+        return;   // 陈旧音频锚点：不能拿它改写绝对时间轴
+    }
+    clock_offset_.store(anchor_pts, std::memory_order_relaxed);
 }
 
 // 【修改317】等"音视频统一裁剪决策"落地。返回 true=可以继续解码（决策已落地
@@ -5102,6 +5683,15 @@ double AsyncPipeline::audioGateLandingRef() const {
         }
     }
     return seek_coord_.seek_target_time_.load(std::memory_order_relaxed);
+}
+
+bool AsyncPipeline::audioGateHolding() const {
+    return pause_.audio_start_gate_.load(std::memory_order_relaxed) ||
+           audio_gate_present_pending_.load(std::memory_order_relaxed);
+}
+
+long long AsyncPipeline::audioGatePendingSinceMs() const {
+    return audio_gate_pending_since_ms_.load(std::memory_order_relaxed);
 }
 
 double AsyncPipeline::videoContentClock() const {
@@ -5507,7 +6097,19 @@ void AsyncPipeline::alignLiveAudioToBaseline(double baseline_sec) {
 }
 
 // 【R1】首帧建立 PTS ↔ 音频时钟映射；音频门控推迟到首帧真正呈现后再放
-void AsyncPipeline::establishClockBaseline(int64_t frame_pts) {
+void AsyncPipeline::establishClockBaseline(int64_t frame_pts,
+                                           uint64_t landing_gen) {
+    // 【世代守卫】跨世代落点帧（新落点尚未解码出来时，队列里留着的上一拍
+    // 画面）只用于让渲染端有帧可画、让音频门控照常放行（不放行会挂到
+    // 1500ms 看门狗，音频队列被拖空实测 underrun 219 次），但**不得用它
+    // 的 PTS 建时钟基线**：它是上一拍的位置，拿它建基线会让后续帧的
+    // video_time 整体平移一个拖动步长，且音频按本拍落点起播时两侧相对钟
+    // 原点差开（实测单发 seek 353→3384 音频锚点与基线差 3031s，stress
+    // 判 av-desync）。此时基线直接取音频锚点——音频解码按本拍落点裁剪，
+    // 锚点就是本拍内容的权威位置。
+    const uint64_t cur_gen =
+        seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+    const bool cross_gen = (landing_gen != 0 && landing_gen != cur_gen);
     // 【音画同步】音频随首帧启动：首帧视频渲染时释放门控——
     // 但释放动作推迟到首帧真正呈现（swap）之后（audio_gate_present_pending_）：
     // 4K 冷启动首帧呈现含 interop/纹理/OSD 初始化（实测 ~1.4s），若此刻起跑，
@@ -5521,7 +6123,24 @@ void AsyncPipeline::establishClockBaseline(int64_t frame_pts) {
         if (!headless_) {
             pause_.audio_start_gate_ = false;
             audio_gate_present_pending_ = true;
+            // pending 段起点：设备真正 start 之前音频钟冻结，渲染侧据此钉锚点
+            // 并有上限等待（见 applySyncPolicy 的门控期画面钉锚点）。
+            audio_gate_pending_since_ms_.store(mnpUiNowMs(), std::memory_order_relaxed);
         }
+        if (cross_gen && first_video_pts_ == AV_NOPTS_VALUE) {
+            const double tb = av_q2d(time_base_);
+            if (tb > 0.0 && gated_first_audio_pts_ > 0.0) {
+                first_video_pts_ = (int64_t)std::llround(
+                    gated_first_audio_pts_ / tb);
+                video_wait_audio_frames_ = 0;
+                MNP_LOGD_STREAM_OUT("Sync",
+                                    "baseline pinned to audio anchor on cross-gen frame: "
+                                    << first_video_pts_);
+            }
+        }
+    }
+    if (cross_gen) {
+        return;   // 不建基线、不消费锚定令牌（见上方注释）
     }
 
     // 第一帧视频：建立 PTS ↔ 音频时钟映射
@@ -5575,15 +6194,17 @@ void AsyncPipeline::establishClockBaseline(int64_t frame_pts) {
     }
 
     // 【修改316】首个呈现帧就是本次 seek 的落点：把绝对时间轴校正到它。
-    // 每次 seek 只生效一次（seek_anchor_pending_ 原子交换）；启动/普通播放无操作。
+    // 只有带本世代落点标记的帧能消费锚定令牌；普通帧（landing_gen=0）与
+    // 上一代落点帧都不得改写本拍时钟，启动/普通播放无操作。
     if (first_video_pts_ != AV_NOPTS_VALUE && frame_pts != AV_NOPTS_VALUE) {
-        adoptSeekLandingClock(frame_pts * av_q2d(time_base_));
+        adoptSeekLandingClock(frame_pts * av_q2d(time_base_), landing_gen);
     }
 }
 
 // 【R1】音画同步判定：等待 / 精确延迟 / 丢帧追赶 / 直播 PTS 重锚。
 // 返回 false = 本帧不画（帧已在函数内释放、丢弃或压回队首），调用方直接结束这一圈。
-bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch) {
+bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
+                                    uint64_t landing_gen) {
     render_sleep_interrupted_ = false;   // 【复检·输入延迟】本帧的事件打断位（渲染线程私有）
     const int64_t frame_pts = queued_frame->pts;
 
@@ -5593,15 +6214,36 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch) 
     // 判 Wait/Delay 只会白等一个音频 buffer（实测 30~90ms）甚至等成自锁。
     // 只跳过这一帧：呈现后 establishClockBaseline 会把新坐标系钉在落点上，
     // 后续帧照常按音频时钟节拍（不改显示口径，也不改长按/松手语义）。
+    // 落点直显（绕过音画同步判定）用于任意世代带落点标记的帧：连拍时上一拍
+    // 落点是渲染端唯一的可画帧，走同步判定会被整帧判迟到丢掉（长按冻屏）。
+    // 它的时钟影响在别处拦掉：establishClockBaseline/adoptSeekLandingClock
+    // 只认本世代，所以上一代落点既不能消费锚定令牌、也不能建基线。
+    // PTS 兜底要求 seek_landing_pts_ 尚未被消费（executeSeek 已置 -1）且差
+    // <0.5ms，上一拍的落点 PTS 不可能再命中。
     const double seek_landing_at = seek_landing_pts_.load(std::memory_order_relaxed);
     const bool is_seek_landing =
-        seek_landing_at >= 0.0 && frame_pts != AV_NOPTS_VALUE &&
-        std::fabs(frame_pts * av_q2d(time_base_) - seek_landing_at) < 0.0005;
+        landing_gen != 0 ||
+        (seek_landing_at >= 0.0 && frame_pts != AV_NOPTS_VALUE &&
+         std::fabs(frame_pts * av_q2d(time_base_) - seek_landing_at) < 0.0005);
     if (is_seek_landing) {
         if (first_video_pts_ != AV_NOPTS_VALUE) {
             present_vt_ = (frame_pts - first_video_pts_) * av_q2d(time_base_);
         }
         seek_landing_pts_.store(-1.0, std::memory_order_relaxed);   // 只直显一帧
+        if (seektrace::enabled()) {
+            char extra[192];
+            snprintf(extra, sizeof(extra),
+                     "kind=landing pts=%.3f landing_gen=%llu cur_gen=%llu audio_valid=%d",
+                     frame_pts == AV_NOPTS_VALUE ? -1.0 : frame_pts * av_q2d(time_base_),
+                     (unsigned long long)landing_gen,
+                     (unsigned long long)seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                     audio_output_.audioClockValid() ? 1 : 0);
+            seektrace::log("render.landing",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                           extra);
+            trace_sync_left_ = 90;   // 落点后 ~3s 的同步判决逐帧入账
+        }
     }
     if (!is_seek_landing && frame_pts != AV_NOPTS_VALUE && first_video_pts_ != AV_NOPTS_VALUE) {
         // 【A14/A16·2026-11-13】直播视频输出断档（解码器 missing_reference_at_gop_entry
@@ -5690,10 +6332,78 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch) 
         // 注意：判据全部基于**音频时钟自身**，绝不用墙钟外推（2026-10-27 的
         // "暂停变速跳 +8.8s"就是墙钟回退造成的）。
         const bool audio_stream = (audio_stream_index_ >= 0 && audio_queue_ != nullptr);
+        // 【D6】音频钟"无效→有效"的过渡窗口：恢复瞬间若按墙钟差值判"视频落后"，
+        // 会连丢数帧追一个根本不存在的内容差（实测 BatchDrop -2.0s 丢 5 帧）。
+        // 刚恢复的 300ms 内把负差值按 0 处理：只呈现、不追赶。
+        const bool aclk_valid_now = audio_output_.audioClockValid();
+        if (aclk_valid_now && !aclk_was_valid_) {
+            aclk_valid_since_ms_ = mnpUiNowMs();
+        }
+        aclk_was_valid_ = aclk_valid_now;
+        const bool aclk_just_valid =
+            aclk_valid_now && aclk_valid_since_ms_ > 0 &&
+            (mnpUiNowMs() - aclk_valid_since_ms_) < 300;
         const double clock_step =
             last_sync_audio_clock_ >= 0.0 ? audio_time - last_sync_audio_clock_ : 1.0;
         last_sync_audio_clock_ = audio_time;
         double diff = video_time - audio_time;
+        // 【门控期画面钉锚点】门控未放行（武装段或"已放行、设备尚未 start"段）
+        // 期间设备不消费、音频钟冻结。欠载路径会把这种冻结判成"时钟停走→
+        // 立即上屏"，普通帧于是以解码速度抢跑到门控锚点前方；设备起播后这些
+        // 帧全部变成"超前"被整帧等待，表现为松手后数秒不恢复。
+        // 这里把越过锚点 +0.1s 的普通帧压回队首等起播（不丢内容）：
+        //  · 落点帧豁免——它是用户操作的回显，必须立刻上屏；
+        //  · 暂停态豁免——暂停路径本就不走本函数；
+        //  · pending 段有上限（1600ms，覆盖 burst 250ms + A2 1s 的门控释放
+        //    推迟预算）：门控状态异常时最多钉这么久，之后放行回原同步路径，
+        //    绝不制造永久冻屏。
+        // 等待期间主动尝试一次门控释放：释放要等"下一帧呈现"，而本帧被压回
+        // 后不再有呈现，不主动试就会白等到上限。
+        // 【D4】钉帧上限：门控武装/待起播超过 300ms 后不再钉帧。旧实现只在
+        // pending 段有 1600ms 上限，armed 段无上限 ⇒ 门控一旦异常，渲染会被
+        // 永久挡住（无呈现 → 门控更不会放行，闭环）。300ms 外的画面最多超前
+        // 音频锚点 0.3s，起播后由一次等待吸收。
+        const long long pin_arm_ms = gate_armed_since_ms_.load(std::memory_order_relaxed);
+        const bool pin_expired =
+            pin_arm_ms > 0 && (mnpUiNowMs() - pin_arm_ms) > 300;
+        if (!is_seek_landing && !pause_.paused_ && !pin_expired && audioGateHolding()) {
+            const double gate_anchor =
+                gated_first_audio_pts_.load(std::memory_order_relaxed);
+            const double tb_hold = av_q2d(time_base_);
+            if (gate_anchor != AV_NOPTS_VALUE && gate_anchor > 0.0 &&
+                frame_pts != AV_NOPTS_VALUE && tb_hold > 0.0) {
+                bool hold_ok = true;
+                if (audio_gate_present_pending_.load(std::memory_order_relaxed)) {
+                    const long long since = audioGatePendingSinceMs();
+                    if (since > 0 && mnpUiNowMs() - since > 1600) {
+                        hold_ok = false;
+                    }
+                }
+                if (hold_ok && (double)frame_pts * tb_hold > gate_anchor + 0.10) {
+                    if (audio_gate_present_pending_.load(std::memory_order_relaxed)) {
+                        releaseAudioGateAfterFirstPresent();
+                    }
+                    if (seektrace::enabled()) {
+                        static long long last_pin_ms = 0;
+                        const long long n = mnpUiNowMs();
+                        if (n - last_pin_ms > 100) {
+                            last_pin_ms = n;
+                            char extra[192];
+                            snprintf(extra, sizeof(extra),
+                                     "kind=gate_pin pts=%.3f anchor=%.3f pending=%d",
+                                     frame_pts * tb_hold, gate_anchor,
+                                     audio_gate_present_pending_.load() ? 1 : 0);
+                            seektrace::log("gate.pin",
+                                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                           extra);
+                        }
+                    }
+                    video_queue_->pushFront(queued_frame, pop_epoch, landing_gen);
+                    return false;   // 帧已处置：等设备起播后重判
+                }
+            }
+        }
         // 【解冻结·判据第三条】diff>1s 只可能出现在"时钟不走了、画面在往前推"
         // 的欠载自锁里（健康播放的队列前导恒 ≤0.2s，seek 有代数守卫）。
         // 纯视频不走 audio_stream 分支，不受影响。
@@ -5831,6 +6541,42 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch) 
         // 记载的稳态 -0.12s 视频滞后。要真做提前量须从等待目标里扣掉
         // render 耗时估计，本轮未做（现值远小于 50ms 优秀档，无收益）。
         auto cls = fsched_.classify(diff);
+        // 【D6】刚恢复的音频钟不参与"落后追赶"判决：差值按 0 分类（只呈现）。
+        // 仅本地文件（硬约束：直播路径不动；直播的起播对齐由 A15/A14 负责）。
+        if (!is_live_stream_ && audio_stream && aclk_just_valid && diff < 0.0) {
+            cls = jishi::pipeline::FrameScheduler::Action::Present;
+            if (seektrace::enabled()) {
+                char extra[160];
+                snprintf(extra, sizeof(extra), "clamped_diff=%.3f since_valid_ms=%lld",
+                         diff, mnpUiNowMs() - aclk_valid_since_ms_);
+                seektrace::log("sync.clock_recent",
+                               seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                               seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                               extra);
+            }
+        }
+        // 【seek 时序台账】落点后逐帧记录调度判决：是"等钟/睡到到期/丢帧追赶"哪一档，
+        // 直接回答"恢复期画面为什么停在个位数 fps"。
+        if (trace_sync_left_ > 0 && seektrace::enabled()) {
+            --trace_sync_left_;
+            const char* act = "Present";
+            switch (cls) {
+                case jishi::pipeline::FrameScheduler::Action::Wait: act = "Wait"; break;
+                case jishi::pipeline::FrameScheduler::Action::Delay: act = "Delay"; break;
+                case jishi::pipeline::FrameScheduler::Action::BatchDrop: act = "BatchDrop"; break;
+                case jishi::pipeline::FrameScheduler::Action::DropOne: act = "DropOne"; break;
+                default: break;
+            }
+            char extra[224];
+            snprintf(extra, sizeof(extra),
+                     "action=%s diff=%.3f vt=%.3f at=%.3f stalled=%d paused=%d",
+                     act, diff, video_time, audio_time,
+                     clock_stalled ? 1 : 0, pause_.paused_.load() ? 1 : 0);
+            seektrace::log("sync.decision",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                           extra);
+        }
         // 【冻结修复 2026-11】音频时钟冻结/无效时，等它推进没有意义。
         // 欠载期间 mediaClock() 按 F2-C 设计**停在最后一段真实 PCM**（不墙钟
         // 外推），旧实现靠 stall_ticks 兜底：每帧烧满 80×10ms=800ms → 实测
@@ -5916,7 +6662,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch) 
         // 释放/丢弃路径——压回队首（下圈重判；事件由循环顶 handleEvents 优先
         // 处理），返回 false = 帧已处置。必须排在 AVRES/丢帧分支**之前**。
         if (render_sleep_interrupted_) {
-            video_queue_->pushFront(queued_frame, pop_epoch);
+            video_queue_->pushFront(queued_frame, pop_epoch, landing_gen);
             return false;
         }
 
@@ -5995,6 +6741,10 @@ bool AsyncPipeline::downgradeBrokenInterop(AVFrame*& queued_frame) {
          queued_frame->format == AV_PIX_FMT_D3D11 ||
          queued_frame->format == AV_PIX_FMT_VAAPI) &&
         renderer_.cudaInteropBroken()) {
+        seektrace::log("session.rebuild",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                       "kind=interop_downgrade");
         // 【降级风暴修复】D3D11VA 协商下沉（首帧升级 0→2）在 interop 运行期
         // 失败后若不禁用，下一帧协商又升回 2 → 失败 → 循环（实测注册失败
         // 后 reg/0x0 帧风暴）。禁用后保持 SYNC-CPU 直到下一次 load。
@@ -6161,15 +6911,207 @@ void AsyncPipeline::leaveRebufferHold() {
 }
 
 bool AsyncPipeline::renderFrameFromQueue() {
+    // 【seek 时序台账】渲染循环迭代间隔：>100ms 说明循环本身没被驱动
+    //（不是"没帧可画"），是定位"松手后画面停住"的第一现场。
+    if (seektrace::enabled()) {
+        static long long trace_prev_entry_ms = 0;
+        const long long now = seektrace::nowMs();
+        if (trace_prev_entry_ms && now - trace_prev_entry_ms > 100) {
+            char extra[96];
+            snprintf(extra, sizeof(extra), "gap_ms=%lld", now - trace_prev_entry_ms);
+            seektrace::log("loop.gap",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                           extra);
+        }
+        trace_prev_entry_ms = now;
+    }
+    // 【Q4】1s 一次的 seek 状态机不变式巡检（默认关；Debug/开 env 时生效）
+    {
+        static long long last_inv_ms = 0;
+        const long long n = mnpUiNowMs();
+        if (n - last_inv_ms > 1000) {
+            last_inv_ms = n;
+            checkSeekInvariants("render_1s");
+        }
+    }
     // 【复检·输入延迟】pop 顺带取走 epoch：本帧若被 applySyncPolicy 的统一
     // 收口压回队首，pushFront 用它守卫"压回前发生过 seek/clear"（epoch
     // 不符 = 旧坐标系残帧，归还池而不是进新队列）。
     uint64_t pop_epoch = 0;
-    AVFrame* queued_frame = video_queue_->pop(&pop_epoch);
+    uint64_t landing_gen = 0;
+    AVFrame* queued_frame = video_queue_->pop(&pop_epoch, &landing_gen);
     if (!queued_frame) {
+        // 【S1 观测】撤防已等呈现放行音频，却无帧可取：空洞定位点（形态 A）。
+        if (joint_release_pending_.load(std::memory_order_relaxed) &&
+            seektrace::enabled()) {
+            const long long n = mnpUiNowMs();
+            if (n - joint_wait_frame_log_ms_ >= 100) {
+                joint_wait_frame_log_ms_ = n;
+                char extra[160];
+                snprintf(extra, sizeof(extra), "q=0 demux_phase=%d seeking=%d",
+                         demux_phase_.load(std::memory_order_relaxed),
+                         is_seeking_ ? 1 : 0);
+                seektrace::log("joint.wait_frame",
+                               seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                               seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                               extra);
+            }
+        }
         // 队列空：直播下可能音频仍在跑，先把两边一起停住再等回填。
         maybeHoldForRebuffer();
         return false;
+    }
+    // 【S1 联合起播】松手等 settle 落点期间：普通帧照常弹出但不上屏（保留当前
+    // 画面）。必须继续消费：只停渲染会让视频队列填满、demux 卡在 push 上，
+    // settle 的精确 seek 根本到不了消费点（实测 600ms 后按 no_need 丢弃、画面停 1s+）。
+    // 落点帧不能丢：settle 被 no_need 丢弃时它就是最终内容，也是音频门控的锚点
+    //（丢了会让视频基线钉在后续普通帧上，实测恒定 1.37s 偏置）；压回队首等撤防。
+    // 丢弃发生在任何时钟/底图记账之前，旧世代普通帧不会污染基线。
+    if (joint_drop_frames_.load(std::memory_order_relaxed)) {
+        if (landing_gen != 0) {
+            // 落点帧不能丢：settle 被 no_need 丢弃时它就是最终内容，也是音频门控
+            // 的锚点（丢了会让视频基线钉在后续普通帧上，实测恒定 1.37s 偏置）。
+            // 只保留最新世代（精确 seek 后的 T 会替换 K），撤防时放回队首。
+            if (!joint_held_frame_ || landing_gen >= joint_held_gen_) {
+                if (joint_held_frame_) {
+                    video_queue_->releaseFrame(joint_held_frame_);
+                }
+                joint_held_frame_ = queued_frame;
+                joint_held_gen_ = landing_gen;
+                joint_held_epoch_ = pop_epoch;
+            } else {
+                video_queue_->releaseFrame(queued_frame);
+            }
+        } else {
+            video_queue_->releaseFrame(queued_frame);
+        }
+        return true;
+    }
+    // 【拖动方向】连击/松手静默窗内只上屏落点帧：其余帧是上一落点之后的
+    // 解码前探，反向拖动时它们的 PTS 更大，画出来会把画面带向反方向；
+    // 且此刻音频钟已被 executeSeek 作废，走同步判定只会被整帧判迟到丢掉
+    //（播放态长按冻屏的旧机制）。丢弃必须排在 rememberFrameForPause /
+    // establishClockBaseline 之前：否则暂停底图与首帧基线会停在这些帧上。
+    // 跨世代落点帧不在这里丢：它是连拍间隙渲染端唯一的可画帧，丢掉会让
+    // 队列空转、音频门控等不到呈现（实测 20s 长按 stall_hits=1）。它的
+    // 时钟影响由下方 establishClockBaseline/forceSeekAnchor 的世代守卫拦掉。
+    // 【供数修复·settle 窗不丢】松手静默窗（settle 挂着、120ms 后由 no_need
+    // 收口）内普通帧是上一落点之后的连续内容：burst 丢弃会把钟附近的帧整段
+    // 丢掉，队列只剩武装段积压的超前帧，渲染端 Wait 等首帧到期（零 present，
+    // demux 侧 cap 收敛 ~800ms），空洞拖到下一拍按键（demux5 实测 keyup 后
+    // diff=0.93、延迟 1021ms）。settle 窗内放行正常同步判定；拖动中（settle
+    // 未挂）保留丢弃语义（防反向拖动画错内容）。
+    const bool settle_quiet =
+        seek_coord_.settle_req_pending_.load(std::memory_order_relaxed);
+    if (landing_gen == 0 && seekBurstActive() && !settle_quiet) {
+        if (seektrace::enabled()) {
+            static long long last_bd = 0;
+            const long long n = mnpUiNowMs();
+            if (n - last_bd > 100) {
+                last_bd = n;
+                char extra[160];
+                snprintf(extra, sizeof(extra), "kind=burst_drop pts=%.3f settle=%d idle_ms=%lld",
+                         queued_frame->pts == AV_NOPTS_VALUE ? -1.0
+                                                             : queued_frame->pts * av_q2d(time_base_),
+                         seek_coord_.settle_req_pending_.load(std::memory_order_relaxed) ? 1 : 0,
+                         (long long)seekIdleMs());
+                seektrace::log("frame.drop",
+                               seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                               seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                               extra);
+            }
+        }
+        // 【门控期解码不许空跑】门控未放行时音频钟冻结，且门控武装段
+        // （can_trim=false）解码器带 skip-nonref，丢弃速度可达实时数十倍：
+        // 只丢不进会让解码位置在几百毫秒内冲出去几十秒，松手后画面整段
+        // 超前等钟（实测 avdiff 46s 不恢复）。越过锚点较远的帧改为压回队首：
+        // 队列因此填满、demux 被视频队列背压停住，解码位置被钉在锚点附近；
+        // 下一次 seek 的 flush 会照常清掉它，落点帧仍在队首、不受影响。
+        const long long burst_arm_ms = gate_armed_since_ms_.load(std::memory_order_relaxed);
+        const bool burst_pin_expired =
+            burst_arm_ms > 0 && (mnpUiNowMs() - burst_arm_ms) > 300;
+        if (audioGateHolding() && !burst_pin_expired) {
+            const double gate_anchor =
+                gated_first_audio_pts_.load(std::memory_order_relaxed);
+            const double tb_hold = av_q2d(time_base_);
+            if (gate_anchor != AV_NOPTS_VALUE && gate_anchor > 0.0 &&
+                tb_hold > 0.0 && queued_frame->pts != AV_NOPTS_VALUE &&
+                (double)queued_frame->pts * tb_hold > gate_anchor + 0.30) {
+                video_queue_->pushFront(queued_frame, pop_epoch, landing_gen);
+                return false;
+            }
+        }
+        // 【D4b·读头节拍】拖动期"只丢不画"必须同时限住解码读头：门控已放行
+        // （audCLk 有效）时上面的钉帧不生效，逐帧即时丢弃会让读头以解码速度
+        // 跑出去——100 次随机短按实测有 13 次松手后要等 0.8~2.2s 让音频追上
+        // （视频帧已超前落点数秒）。这里对"越过本次请求目标 0.2s"的帧改为
+        // 每帧睡一个帧周期再丢：读头被钳在目标附近，且 demux 继续供音频
+        //（不阻塞，不会把 PCM 环抽干）。
+        if (queued_frame->pts != AV_NOPTS_VALUE) {
+            const double tgt = seek_coord_.seek_target_time_.load(std::memory_order_relaxed);
+            const double tb_b = av_q2d(time_base_);
+            if (tgt > 0.0 && tb_b > 0.0 &&
+                (double)queued_frame->pts * tb_b > tgt + 0.20) {
+                double fd = stats_fps_ > 1.0 ? 1.0 / stats_fps_ : 0.033;
+                fd = std::max(0.010, std::min(0.050, fd));
+                if (!sleepMsSliced(fd * 1000.0)) {
+                    video_queue_->pushFront(queued_frame, pop_epoch, landing_gen);
+                    return false;
+                }
+            }
+        }
+        video_queue_->releaseFrame(queued_frame);
+        return false;
+    }
+    // 【门控供数上限】音频门控武装段音频钟冻结，普通帧会被"时钟停走→
+    // 立即上屏"的欠载路径放行，画面抢跑到门控锚点前方（实测暂停长按恢复后
+    // 抢跑 2.5s；音频按锚点起播后画面被判超前 → 整帧等待 → 视频断档，
+    // stress 判 resume-dead/video_no_data）。把普通帧限制在锚点之后 0.1s 内：
+    // 画面最多推进到锚点（A2 的"画面追锚点"仍可完成），不再越界。
+    // 这里用"丢弃"是为了同时给解码/队列降载（武装段整段都是落点帧直显，
+    // 普通帧本来就不是可播内容）；"已放行、设备未 start"的 pending 段
+    // 改在 applySyncPolicy 里用 pushFront 钉锚点（不丢内容、有 1600ms 上限）——
+    // 两段都不能覆盖落点帧：落点帧是用户操作回显，必须立刻上屏。
+    if (landing_gen == 0 &&
+        pause_.audio_start_gate_.load(std::memory_order_relaxed)) {
+        const double gate_anchor =
+            gated_first_audio_pts_.load(std::memory_order_relaxed);
+        if (gate_anchor != AV_NOPTS_VALUE && gate_anchor > 0.0 &&
+            queued_frame->pts != AV_NOPTS_VALUE) {
+            const double fpts = queued_frame->pts * av_q2d(time_base_);
+            if (fpts > gate_anchor + 0.10) {
+                // 【S1/ISSUE-003·断档破局】连击窗已收口（settle 无补跳/无新
+                // 请求）但门控仍挂：丢弃循环里没有任何 present 触发放行 ⇒
+                // 死锁到下一拍按键打断（实测松手后空洞 ~750ms）。借本帧尝试
+                // 放行（A2/锚点未就绪时本调用自行保持门控）；放行成功则音频
+                // 从锚（K 后 PCM）起播，武装段条件随之解除，后续帧正常播放。
+                if (!seekBurstActive()) {
+                    releaseAudioGateAfterFirstPresent();
+                }
+                // 【改丢弃为压回】超锚帧是放行后的连续可播内容：丢弃会让队列
+                // 空、音频独走、断档到下一拍按键；压回保留内容，放行后本段
+                // 武装条件解除（audio_start_gate_=false），帧按同步判定逐帧
+                // 正常 present。压回的队列背压由音频包队列（50 包深）缓冲，
+                // 等待期间音频钟冻结、无内容丢失。
+                if (seektrace::enabled()) {
+                    static long long last_gc = 0;
+                    const long long n = mnpUiNowMs();
+                    if (n - last_gc > 100) {
+                        last_gc = n;
+                        char extra[160];
+                        snprintf(extra, sizeof(extra), "kind=gate_cap_hold pts=%.3f anchor=%.3f",
+                                 fpts, gate_anchor);
+                        seektrace::log("frame.drop",
+                                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                       extra);
+                    }
+                }
+                video_queue_->pushFront(queued_frame, pop_epoch, landing_gen);
+                return false;
+            }
+        }
     }
     {
         struct timespec ts_ok;
@@ -6185,10 +7127,60 @@ bool AsyncPipeline::renderFrameFromQueue() {
     periodicHousekeeping();
     rememberFrameForPause(queued_frame);
     noteSeekFirstFrame();
-    establishClockBaseline(queued_frame->pts);
+    // 本世代首个有效上屏帧：兜底锚定 + 落点锚定都只认它。跨世代落点帧
+    // （连拍间隙的上一拍画面）不得消费兜底令牌，否则会把绝对时间轴锚回
+    // 上一拍位置；它也不建基线（见 establishClockBaseline 的世代守卫）。
+    const uint64_t cur_gen =
+        seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+    if (landing_gen == 0 || landing_gen == cur_gen) {
+        forceSeekAnchorOnFirstPresented(queued_frame->pts);
+    }
+    establishClockBaseline(queued_frame->pts, landing_gen);
 
-    if (!applySyncPolicy(queued_frame, pop_epoch)) {
+    if (!applySyncPolicy(queued_frame, pop_epoch, landing_gen)) {
         return true;   // 等待/丢帧/重锚/事件打断已在内部处理，帧也已处置（不能再释放一次）
+    }
+    // 【S1 联合起播】撤防后的下一次呈现：先把音频放行、再送显。
+    // 不要求本帧是落点帧：长按的 settle 常被 no_need 丢弃（无补跳），撤防时
+    // held 里可能没有落点帧，下一次呈现是普通帧——若仍等 swap 后放行，音频
+    // 恒定落后一个渲染段（实测 −63~−278ms）。时钟已在上面
+    // establishClockBaseline/adoptSeekLandingClock 锚定，此时放行不会触发
+    // A2"等视频追上锚点"的长等待；audio.start 与 trace.render.present 落在
+    // 同一毫秒级窗口。
+    if (joint_release_pending_.load(std::memory_order_relaxed)) {
+        joint_release_pending_.store(false, std::memory_order_relaxed);
+        if (seektrace::enabled()) {
+            char extra[160];
+            snprintf(extra, sizeof(extra), "landing_gen=%llu elapsed_ms=%lld",
+                     (unsigned long long)landing_gen,
+                     joint_release_elapsed_ms_);
+            seektrace::log("joint.release",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                           extra);
+        }
+        releaseAudioGateAfterFirstPresent();
+    }
+    if (seektrace::enabled()) {
+        const int64_t fp = queued_frame->pts;
+        const int64_t lfp = last_sync_frame_pts_.load(std::memory_order_relaxed);
+        const double lvt =
+            (first_video_pts_ != AV_NOPTS_VALUE && lfp != AV_NOPTS_VALUE)
+                ? (double)(lfp - first_video_pts_) * av_q2d(time_base_)
+                : -1.0;
+        char extra[224];
+        snprintf(extra, sizeof(extra),
+                 "pts=%.3f video_t=%.3f audio_t=%.3f diff=%.3f aclk_valid=%d underrun=%d",
+                 fp == AV_NOPTS_VALUE ? -1.0 : (double)fp * av_q2d(time_base_),
+                 lvt,
+                 mediaClock(),
+                 last_sync_diff_.load(std::memory_order_relaxed),
+                 audio_output_.audioClockValid() ? 1 : 0,
+                 audio_output_.audioClockUnderrun() ? 1 : 0);
+        seektrace::log("render.present",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                       extra);
     }
     if (!downgradeBrokenInterop(queued_frame)) {
         return true;   // interop 传输失败：本帧跳过（帧已释放）
@@ -6231,7 +7223,20 @@ bool AsyncPipeline::renderFrameFromQueue() {
 
     // 【H1】只按渲染器回报的"真的上屏"计数：失败帧不再让 rendered_frames_ 自增，
     // 否则整场失败（黑屏/冻屏）时 `rendered_frames_ == 0` 的 0 帧判据永远不触发。
+    const long long trace_render_t0 = seektrace::nowMs();
     const bool presented = renderer_.render(queued_frame);
+    if (seektrace::enabled()) {
+        const long long el = seektrace::nowMs() - trace_render_t0;
+        if (el >= 20) {
+            char extra[128];
+            snprintf(extra, sizeof(extra), "kind=present elapsed_ms=%lld ok=%d",
+                     el, presented ? 1 : 0);
+            seektrace::log("wait.end",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                           extra);
+        }
+    }
     if (countsAsPresented(presented)) {
         rendered_frames_.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -6473,12 +7478,44 @@ void AsyncPipeline::paceStatLine() {
 // 13ms ≈ 60Hz vsync 的 3/4：事件响应上界 13ms，查询开销每片一次，可忽略。
 bool AsyncPipeline::sleepMsSliced(double total_ms) {
     if (total_ms <= 0.0) return true;
+    const long long trace_sleep_t0 = seektrace::nowMs();
+    const bool trace_long = total_ms >= 5.0 && seektrace::enabled();
+    if (trace_long) {
+        char extra[128];
+        snprintf(extra, sizeof(extra), "kind=sleep total_ms=%.1f", total_ms);
+        seektrace::log("wait.begin",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                       extra);
+    }
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::duration<double, std::milli>(total_ms);
     for (;;) {
-        if (renderer_.hasPendingWindowEvents()) return false;
+        if (renderer_.hasPendingWindowEvents()) {
+            if (trace_long) {
+                char extra[128];
+                snprintf(extra, sizeof(extra), "kind=sleep interrupted=1 elapsed_ms=%lld",
+                         seektrace::nowMs() - trace_sleep_t0);
+                seektrace::log("wait.end",
+                               seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                               seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                               extra);
+            }
+            return false;
+        }
         auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) return true;
+        if (now >= deadline) {
+            if (trace_long) {
+                char extra[128];
+                snprintf(extra, sizeof(extra), "kind=sleep interrupted=0 elapsed_ms=%lld",
+                         seektrace::nowMs() - trace_sleep_t0);
+                seektrace::log("wait.end",
+                               seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                               seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                               extra);
+            }
+            return true;
+        }
         const auto remain_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             deadline - now);
         long long slice = remain_ns.count();
@@ -6837,6 +7874,7 @@ void AsyncPipeline::maybeReleaseHeadlessAudioGate() {
     if (pause_.audio_start_gate_ && gated_first_audio_pts_ != AV_NOPTS_VALUE) {
         pause_.audio_start_gate_ = false;
         audio_gate_present_pending_ = true;
+        audio_gate_pending_since_ms_.store(mnpUiNowMs(), std::memory_order_relaxed);
     }
     releaseAudioGateAfterFirstPresent();
 }
@@ -6874,26 +7912,174 @@ void AsyncPipeline::markStartupFrameReady() {
     }
 }
 
-// 【A12·2026-11-12】连击静默窗判定（三处门控放行路径共用，口径一致）。
-// 400ms：覆盖压测/真实长按的 60~90ms 连击节奏并留余量；单发点按的音频
-// 起步至多延迟一个窗长，换取锚点/基线/参考严格同拍。
-bool AsyncPipeline::seekQuietWindowActive() const {
+// 距最后一次 seek 请求的毫秒数；请求待消费/executeSeek 在途时返回 0（等价"刚刚"）。
+long long AsyncPipeline::seekIdleMs() const {
     if (seek_coord_.seek_req_pending_.load() ||
         seek_coord_.seek_in_flight_.load()) {
-        return true;
+        return 0;
     }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const long long now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-    return now - seek_coord_.last_req_ms_.load(std::memory_order_relaxed) < 400;
+    const long long last = seek_coord_.last_req_ms_.load(std::memory_order_relaxed);
+    return now > last ? now - last : 0;
+}
+
+// 【A12·2026-11-12】连击静默窗判定（音频线程超时兜底/F2 看门狗共用）。
+// 400ms：覆盖压测/真实长按的 60~90ms 连击节奏并留余量；单发点按的音频
+// 起步至多延迟一个窗长，换取锚点/基线/参考严格同拍。
+bool AsyncPipeline::seekQuietWindowActive() const {
+    return seekIdleMs() < 400;
+}
+
+bool AsyncPipeline::seekBurstActive() const {
+    // 【D3】连击 = "最近一次 seek 请求之后不足 250ms"；结算在途（已松手）
+    // 不再算拖动。旧实现把 settle_req_pending_ 当连击，导致松手后最长 2s
+    // 仍在"只丢不画"并把音频门控一起拖住（本轮实测播放短按冻屏 2.27s）。
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const long long now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    return seek_coord_.burstActive(now, 250, 120);
+}
+
+void AsyncPipeline::checkSeekInvariants(const char* where) const {
+    static const bool on = [] {
+#ifdef NDEBUG
+        const char* v = mnp_env("MNP_SEEK_ASSERT");
+        return v && v[0] && v[0] != '0';
+#else
+        return true;
+#endif
+    }();
+    if (!on) return;
+    // 【直播守卫】周期采样：Render 每秒一次 + executeSeek/落点入队各一次。
+    checkLiveSeekPollution(where);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const long long now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    const uint64_t gen = seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+    const double exact = seek_coord_.seek_exact_target_.load(std::memory_order_relaxed);
+    const bool decide = seek_coord_.seek_audio_decide_pending_.load(std::memory_order_relaxed);
+    const bool inflight = seek_coord_.seek_in_flight_.load(std::memory_order_relaxed);
+    const bool settle = seek_coord_.settle_req_pending_.load(std::memory_order_relaxed);
+    const long long settle_ms = seek_coord_.settle_post_ms_.load(std::memory_order_relaxed);
+    const long long arm_ms = gate_armed_since_ms_.load(std::memory_order_relaxed);
+    auto emit = [&](const char* name) {
+        fprintf(stderr,
+                "[Seek] invariant.violated name=%s where=%s decide_pending=%d "
+                "exact=%.3f in_flight=%d settle=%d gen=%llu req_seq=%llu "
+                "trim_until=%.3f paused=%d\n",
+                name, where ? where : "-", decide ? 1 : 0, exact,
+                inflight ? 1 : 0, settle ? 1 : 0, (unsigned long long)gen,
+                (unsigned long long)seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                seek_coord_.seek_trim_video_until_.load(std::memory_order_relaxed),
+                pause_.paused_.load() ? 1 : 0);
+        seektrace::dumpRecent(name, 10);
+    };
+    // I1：双方到齐后 exact target 必须已清零（D1 的直接判据）
+    if (exact >= 0.0 && seek_coord_.settleReadyForTest(gen)) {
+        emit("I1_exact_after_ready");
+    }
+    // I2：结算在途超过宽限 + 1s 仍未收口（闩锁）
+    if (settle && settle_ms > 0 && now - settle_ms > 7000) {
+        emit("I2_settle_stuck");
+    }
+    // I3：门控武装超过 5s 且无 seek 在途（门控卡死）
+    if (pause_.audio_start_gate_.load(std::memory_order_relaxed) &&
+        !inflight && !pause_.paused_.load() &&
+        arm_ms > 0 && now - arm_ms > 5000) {
+        emit("I3_gate_stuck");
+    }
+    // I4：精确目标超过裁剪截止 3s 仍在（无人消费的泄漏）
+    const long long deadline =
+        seek_coord_.seek_trim_deadline_ms_.load(std::memory_order_relaxed);
+    if (exact >= 0.0 && deadline > 0 && now - deadline > 3000) {
+        emit("I4_exact_expired");
+    }
+}
+
+// 【直播守卫】D1–D6 改动的结算标记（seek_exact_target_ / decide_pending）在
+// 直播路径上不应被置位：直播 seek 语义与点播不同（向前被裁剪/忽略、向后仅
+// DVR 窗口），若命中说明结算状态机被直播路径污染。MNP_LIVE_GUARD=1 时打印
+// 现场 + 最近 10 条 SEEK-TRACE；首次/状态变化/30s 摘要（suppressed=N）去重。
+// 只观测，不改变任何调度行为。
+void AsyncPipeline::checkLiveSeekPollution(const char* where) const {
+    static const bool on = [] {
+        const char* v = mnp_env("MNP_LIVE_GUARD");
+        return v && v[0] && v[0] != '0';
+    }();
+    if (!on) return;
+    if (!is_live_stream_) return;
+    const double exact = seek_coord_.seek_exact_target_.load(std::memory_order_relaxed);
+    const bool audio_decide =
+        seek_coord_.seek_audio_decide_pending_.load(std::memory_order_relaxed);
+    if (exact < 0.0 && !audio_decide) return;
+    const long long now = mnpUiNowMs();
+    static long long last_log_ms = 0;
+    static long long last_key = 0;
+    static long long suppressed = 0;
+    const uint64_t gen = seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+    const long long key = (long long)llround(exact * 1000.0) ^
+                          (long long)(gen * 131ULL);
+    if (key == last_key && now - last_log_ms < 30000) {
+        ++suppressed;
+        return;
+    }
+    MNP_LOGW_ERR("Pipeline",
+                 "live.pollution where=%s exact=%.3f decide_pending=1 "
+                 "settle_pending=%d in_flight=%d gen=%llu burst=%d suppressed=%lld",
+                 where ? where : "-", exact,
+                 seek_coord_.settle_req_pending_.load(std::memory_order_relaxed) ? 1 : 0,
+                 seek_coord_.seek_in_flight_.load(std::memory_order_relaxed) ? 1 : 0,
+                 (unsigned long long)gen,
+                 seek_coord_.burstActive(now, 250, 120) ? 1 : 0,
+                 suppressed);
+    seektrace::dumpRecent("live_pollution", 10);
+    last_key = key;
+    last_log_ms = now;
+    suppressed = 0;
 }
 
 void AsyncPipeline::releaseAudioGateAfterFirstPresent() {
-    markStartupFrameReady();
-    if (!audio_gate_present_pending_) {
-        audio_gate_delay_since_ms_.store(0, std::memory_order_relaxed);
+    // 【S1 联合起播】松手后、最终 settle 落点帧尚未呈现前不得启动音频：
+    // 否则声音从"中途落点"起播，等精确落点再重锚一次（实测 −85~−772ms，
+    // 且中途会先响一段即将被丢弃的内容）。放行由 jointPresentHoldTick 在
+    // 落点帧到来时解除，再由呈现路径调用本函数（先放行、后送显）。
+    if (joint_present_arm_ms_.load(std::memory_order_relaxed) != 0 &&
+        !joint_release_pending_.load(std::memory_order_relaxed)) {
+        seektrace::log("gate.release.defer",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                       "reason=joint");
         return;
     }
+    markStartupFrameReady();
+    if (!audio_gate_present_pending_) {
+        // 【S1/ISSUE-003·武装段自锁修复】放行第一段只能由 establishClockBaseline
+        // 的武装段分支启动，而它要求 gated 锚已就绪：gated 首块晚于落点帧解出时
+        // （音频读前/裁剪节奏），该分支空转、pending 恒 false——此后 gate_cap_hold
+        // 每帧调用的"借帧尝试放行"全部在本行空转，武装段挂死；渲染端对超前帧
+        // 走 Wait 等到期（武装段钟冻结或起步慢 ⇒ 零 present），空洞一直拖到
+        // 下一拍按键/看门狗（demux4 实测 keyup→present 1054ms，主体在此）。
+        // 这里补齐第一段：武装段挂着且锚点已就绪时就地启动 pending 段，与
+        // establishClockBaseline 同语义（gate 清、pending 置、计时锚定）。
+        if (pause_.audio_start_gate_.load(std::memory_order_relaxed) &&
+            gated_first_audio_pts_ != AV_NOPTS_VALUE) {
+            if (!headless_) {
+                pause_.audio_start_gate_.store(false, std::memory_order_release);
+                audio_gate_present_pending_ = true;
+                audio_gate_pending_since_ms_.store(mnpUiNowMs(),
+                                                   std::memory_order_relaxed);
+            }
+        } else {
+            audio_gate_delay_since_ms_.store(0, std::memory_order_relaxed);
+            return;
+        }
+    }
+    seektrace::log("gate.release.attempt",
+                   seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                   seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                   "");
     // 【F1】精确追赶放弃的重锚尚未被音频线程消费时保持门控：否则落点帧已呈现
     // 但 gated 锚点仍停在旧目标 T，present 路径会拿 T 起播造成音画分叉。等音频
     // 线程 flush 重锚（清 gated 锚点）后，由下一次呈现按真实落点放行。
@@ -6906,14 +8092,20 @@ void AsyncPipeline::releaseAudioGateAfterFirstPresent() {
     // clock_offset_"的混合态起播（WARN anchor 比基线 −4.1s / 偏离 30s，
     // 音频内容错位）。让位后由新 seek 的落点帧呈现触发下一次放行，锚点/
     // 基线均属同一拍。
-    // 【A12·2026-11-12】加连击静默窗：连击节奏（60~90ms/拍）下两拍之间
+    // 【A12·2026-11-12】连击静默：连击节奏（50~120ms/拍）下两拍之间
     // pending/in_flight 都会短暂为 false，仅看这两项会让音频在长按中途
-    // 反复起停，而视频供数被逐拍 trim 解码挤压 ⇒ 渐进式落后（实测
-    // 0.66→6.46s）。静默窗 400ms 内不放行——长按全程音频静音，松手结算
-    // 落点呈现后一次放行；单发点按的音频起步最多延迟一个窗长（可接受，
-    // 换取内容严格同拍）。判定与音频线程超时兜底/F2 看门狗共用
-    // seekQuietWindowActive()，三处口径一致。
-    if (seekQuietWindowActive()) {
+    // 反复起停，而视频供数被逐拍 trim 解码挤压 ⇒ 渐进式落后。
+    // 这里按"最后一次请求时刻"判仍在连击（250ms 内）：长按全程音频静音，
+    // 松手后落点呈现即放行；单发点按的音频起步最多延迟 250ms。
+    // 播放态"只上屏落点帧"用同一判据，音画同时恢复，不会出现视频先跑。
+    // 【S1 松手即恢复】最近事件是松手结算且之后没有新 seek 时，不等 120ms
+    // 收口窗：松手后的下一次呈现就放行音频，与首帧送显对齐（拖动静音负责
+    // 遮住收口窗内的旧音频）。连击时 settleLatest 为假，仍按原窗口让路。
+    if (seekBurstActive()) {
+        seektrace::log("gate.release.defer",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                       "reason=burst");
         return;
     }
     // 【修改328】陈旧门控先处理：它会用 dropBefore 裁掉落点前的前缀、把门控
@@ -6929,9 +8121,13 @@ void AsyncPipeline::releaseAudioGateAfterFirstPresent() {
     //（音频解码已读过头，实测 186~250ms）。立即起播会让音频内容领先画面
     //（实测 diff=-0.4s 并触发丢帧）；这里等视频时钟走到锚点再起播，用 δ 的
     // 静音补齐被丢掉的那段。只在播放态等待（暂停时视频时钟不走），上限 1s。
+    // 【S1/ISSUE-003】武装段（audio_start_gate_ 挂着）媒体钟冻结——"等视频
+    // 追上锚"物理不可能，等满 1s 纯浪费（实测松手空洞的剩余段）。武装段
+    // 跳过 A2 等待；放行后钟起步，pending 段（gate 已清）A2 原逻辑照走。
     const double anchor = gated_first_audio_pts_;
     const double landing = seek_coord_.seek_target_time_.load(std::memory_order_relaxed);
     if (!pause_.paused_.load(std::memory_order_relaxed) &&
+        !pause_.audio_start_gate_.load(std::memory_order_relaxed) &&
         anchor != AV_NOPTS_VALUE && landing > 0.0) {
         const double video_now = getCurrentTime();
         // 【A2 2026-11-06】提前放行补偿：旧判据用 anchor−请求目标 决定是否等，
@@ -7036,14 +8232,60 @@ void AsyncPipeline::releaseAudioGateAfterFirstPresent() {
             if (tb > 0.0) start_video = (double)first_video_pts_ * tb;
         }
         audio_gate_present_pending_ = false;
+        gate_armed_since_ms_.store(0, std::memory_order_relaxed);
         mnpStartupProbeTick("audio_gate_released");   // 【启动分段计时】首帧呈现后放行音频
         synchronizer_.setAudioStartPts(anchor_pts);
         gated_first_audio_pts_ = AV_NOPTS_VALUE;
         // 【修改327】先锚定时钟再启动设备：旧顺序 start→anchor 之间回调会读到
         // 上一位置的旧锚点，起播瞬态实测 -0.8s（丢帧后才收敛）。
         audio_output_.anchorAudioClock(anchor_pts);
+        // 【S1 拖动静音】门控起播=音频可听起点：恢复增益（连击窗内仍保持静音）
+        endScrubMute("gate");
         if (audio_queue_) {
+            // 【供数取证】放行水位：此刻 PCM 环领先秒数/包队列深度直接决定
+            // 音频钟能否连续推进（环空 ⇒ underrun ⇒ 钟冻 ⇒ demux 节流停供）。
+            {
+                char sb_extra[192];
+                const int ar_sb = audio_decoder_.getSampleRate();
+                const double bps_sb =
+                    (double)(ar_sb > 0 ? ar_sb : 48000) * 2.0 * 2.0;
+                snprintf(sb_extra, sizeof(sb_extra),
+                         "pcm_ms=%d aq=%d underrun=%d valid=%d aclock=%.3f gate=%d",
+                         (bps_sb > 0.0 && audio_queue_)
+                             ? (int)(audio_queue_->logicalSize() / bps_sb * 1000.0) : -1,
+                         audio_packet_queue_ ? (int)audio_packet_queue_->size() : -1,
+                         audio_output_.audioClockUnderrun() ? 1 : 0,
+                         audio_output_.audioClockValid() ? 1 : 0,
+                         audio_output_.audioClockSeconds(),
+                         pause_.audio_start_gate_.load(std::memory_order_relaxed) ? 1 : 0);
+                seektrace::log("audio.start.begin",
+                               seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                               seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                               sb_extra);
+            }
             audio_output_.start();
+            seektrace::log("audio.start.end",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                           "");
+            // 【起播跳变】Windows 的 IAudioClient::Start 会让设备位置一次性跳过
+            // 设备缓冲（与暂停恢复同源，实测 +0.44~0.55s）。start 之前锚的时钟
+            // 会把这跳变算进"已播秒"：音频钟凭空领先 0.3s，同步回路只能靠永久
+            // 丢帧消化（实测画面恒定 15fps、avdiff 恒 -0.31s）。
+            // start 之后按当前位置重建锚点（frozen=0），与暂停恢复同一口径。
+            audio_output_.resumeAudioClockAfterPause(0.0);
+        }
+        // 起播补偿：绝对时间锚必须等于本次设备钟锚点，否则 pos 会回退到
+        // clock_offset_（旧请求目标），并在每次欠载重启后重复。
+        compensateAudioStartClock(anchor_pts);
+        if (seektrace::enabled()) {
+            char extra[192];
+            snprintf(extra, sizeof(extra), "anchor=%.3f start_video=%.3f",
+                     anchor_pts, start_video);
+            seektrace::log("audio.start",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                           extra);
         }
         // 【A17】放行即复位看门狗计时：后续 A4/A17 重武装时预算从零重算，
         // 否则旧 arm 时间戳会让看门狗在重武装后立即抢跑（实测覆盖掉刚锚定
@@ -7098,6 +8340,21 @@ void AsyncPipeline::maybeForceAudioGateStart() {
         return;
     }
     audio_gate_arm_ms_.store(0, std::memory_order_relaxed);
+    // 【连续性守卫】设备已经在播放（时钟有效）时，看门狗的职责是"别让音频
+    // 永远起不来"，而不是"把正在播的设备按旧锚点重启"。陈旧判定重武装门控
+    // 后音频供数被拖空，此时按 landing 重启会把媒体钟回退到旧落点：画面已
+    // 按媒体钟推进到前方，回退后被判超前 → 每帧等待 → 视频断档（实测 6s
+    // 长按后 avdiff 2.2s、[Diag] stalled(video_stall) video_no_data）。
+    // 这里只收口门控状态；解码线程随即恢复供数，欠载自然补齐。
+    if (audio_output_.isOpen() && audio_output_.audioClockValid()) {
+        audio_gate_present_pending_ = false;
+        gated_first_audio_pts_ = AV_NOPTS_VALUE;
+        MNP_LOGD_STREAM_OUT("Audio",
+                            "gate watchdog skipped: device already playing at "
+                            << getCurrentTime() << "s (landing " << audioGateLandingRef()
+                            << "s)");
+        return;
+    }
     const double landing = audioGateLandingRef();
     // 【A17】与 discardStaleAudioGate 同一保护：landing 属旧 seek 纪元
     // （|intent−landing|>5s，超出合法 GOP 滞后）而门控锚点已对准 intent 时，
@@ -7147,6 +8404,8 @@ void AsyncPipeline::maybeForceAudioGateStart() {
     synchronizer_.setAudioStartPts(anchor);
     audio_output_.anchorAudioClock(anchor);   // 先锚后启：避免回调读到旧锚点
     audio_output_.start();
+    // 看门狗强制放行也必须走同一补偿，绝不能把媒体钟落成 0。
+    compensateAudioStartClock(anchor);
     if (!audio_output_.isOpen()) {
         // 【F3】端点失效/重建失败：把门控重新武装，1.5s 后重试——否则一次
         // 重建失败会让音频永久无声（而这正是原始现场"再也起不来"的形态）。
@@ -7211,11 +8470,327 @@ void AsyncPipeline::acceptanceTick() {
               << " pshow=" << pausedSeekFramesShown()
               << " intent=" << seekIntentTime()
               << " landing=" << lastSeekLandingSec()
-              << std::defaultfloat << "\n";
+              << std::defaultfloat << "\n" << std::flush;
 }
 
-void AsyncPipeline::renderOsdOnce() {
-    // 【渲染 API】头less 模式：无窗口 OSD 合成，no-op
+// 【音画同步独立指标】MNP_AVSYNC_TRACE=1：每 100ms 一行 av.drift 采样（默认关、
+// 零行为变化、不参与决策）。av.drift = 上屏帧 PTS − 音频当前播放位置（媒体钟，
+// = clock_offset_ + 设备已播秒）。正值=视频超前，负值=音频超前；valid=0 表示
+// 音频钟无效（暂停/门控/设备未起），该样本不计入判据。t_ms 与 MNP_SEEK_TRACE
+// 共用 seektrace::nowMs() 原点，可直接与 seek 事件对齐。
+void AsyncPipeline::avSyncTick() {
+    static const bool on = [] {
+        const char* v = mnp_env("MNP_AVSYNC_TRACE");
+        return v && v[0] && v[0] != '0';
+    }();
+    if (!on) {
+        return;
+    }
+    const long long now = seektrace::nowMs();
+    if (avsync_last_ms_ != 0 && now - avsync_last_ms_ < 100) {
+        return;
+    }
+    avsync_last_ms_ = now;
+    const double vpts = lastPresentedPts();
+    if (vpts < 0.0) {
+        return;   // 还没有任何上屏帧，drift 无定义
+    }
+    const bool valid = audio_output_.audioClockValid();
+    const double apos = getCurrentTime();
+    const double drift_ms = valid ? (vpts - apos) * 1000.0 : 0.0;
+    fprintf(stderr,
+            "[Sync] av.drift t_ms=%lld gen=%llu paused=%d valid=%d "
+            "vpts_ms=%.1f apos_ms=%.1f drift_ms=%.1f aclk_ms=%.1f underrun=%d\n",
+            now,
+            (unsigned long long)seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+            isPaused() ? 1 : 0, valid ? 1 : 0, vpts * 1000.0, apos * 1000.0,
+            drift_ms, audio_output_.audioClockSeconds() * 1000.0,
+            audio_output_.audioClockUnderrun() ? 1 : 0);
+    fflush(stderr);
+}
+
+// 【S1 联合起播】松手：投递结算意图，并登记"这一拍松手"的联合窗。
+// 只登记时刻与请求序号快照；是否真的保持画面由渲染循环按"结算仍是最新事件"
+// 判定——X11 自动重复会成对发 KeyRelease/KeyPress，伪 KeyUp 之后紧跟的
+// KeyDown 会前移 seek_req_seq_，本次布防随即作废（长按期间画面照常跟手）。
+void AsyncPipeline::seekSettle() {
+    seek_coord_.postSettleRequest();
+    // 【ISSUE-003·所见即所得结算】松手时上一拍 K→T 裁剪还在解码途中：把结算
+    // 目标从 intent(T) 改写为**当前上屏位置**（last_presented_sec_）——用户看到
+    // 什么就停在什么。四项裁剪目标（视频 trim/音频 trim/精确目标/意图）统一改
+    // 写为 shown，既有精确路径自然收敛：落点≈shown、音频锚=shown PCM、时钟锚
+    // =shown——音画/意图三者一致，不再付 K→T 追赶长尾（实测松手额外 +409ms）。
+    // 对比首版（清 trim→落点变"当前解码位置"、锚链三处语义连环炸）：本版不改
+    // 令牌分配、不动 F1/deadline/burst 语义，只是"目标改写"。
+    // 暂停态豁免：D5 的"K 先上屏 + T 替换"依赖 T 的裁剪解码。
+    if (!pause_.paused_.load(std::memory_order_relaxed) &&
+        seek_coord_.seek_trim_video_until_.load(std::memory_order_relaxed) >= 0.0) {
+        const double shown = last_presented_sec_.load(std::memory_order_relaxed);
+        if (shown > 0.0) {
+            const double trim_v = seek_coord_.seek_trim_video_until_.exchange(
+                shown, std::memory_order_relaxed);
+            seek_coord_.seek_exact_target_.store(shown, std::memory_order_relaxed);
+            seek_coord_.seek_intent_time_.store(shown, std::memory_order_relaxed);
+            audio_decoder_.setTrimUntil(shown);
+            // 【回滚记录 2026-11-16】曾在此置 settle_immediate_ 让结算立即消费
+            // （flush 重跳 shown）：实测 over400 11%→14.7%（demux11）——重跳收益
+            // 取决于 shown 前关键帧距离，远的样本反而比"等裁剪段续解"更差；
+            // 仅 max 改善（868→741）。净效果为负，回滚，标志机制保留在
+            // SeekCoordinator（三处清零路径已就位，暂无置位点）。
+            // 【实测回退记录】曾在此加 audio_queue_->dropBefore(shown) 试图让
+            // 音频锚跟随 shown——实测 over400 15.5%→28.4% 恶化（锚跟随与
+            // discardStaleAudioGate 的重算时机交互出新的等待形式），已回退。
+            // 断档的完整机制仍需专项（见 MEMORY §15.12 的下轮入口）。
+            if (seektrace::enabled()) {
+                char extra[160];
+                snprintf(extra, sizeof(extra),
+                         "shown=%.3f old_trim=%.3f", shown, trim_v);
+                seektrace::log("settle.retarget_shown",
+                               seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                               seek_coord_.settle_post_seq_.load(std::memory_order_relaxed),
+                               extra);
+            }
+        }
+    }
+    // 【S1 联合起播·测试开关】MNP_JOINT_PRESENT=0 回退旧路径（松手立即恢复
+    // 呈现/音频），供 ISSUE-003 的 keyup→present 口径做无 hold 对照。默认开。
+    if (!joint_present_enabled_) {
+        return;
+    }
+    // 音频门控已放行（音频正在播）时不布防：此时没有"等落点再起播"可言，
+    // hold 只会白白压住呈现、让音画差距变大（实测上一点按的 audio.start 与
+    // keyup 同毫秒竞速时 +906ms）。暂停/直播同理。
+    // 【观测】这里会清掉上一拍布防——穿透类 bug（present 先于音频 444ms）
+    // 的清零来源曾无法归因，清零必须留痕。
+    if (pause_.paused_.load(std::memory_order_relaxed) || is_live_stream_ ||
+        !audioGateHolding()) {
+        const long long prev = joint_present_arm_ms_.exchange(
+            0, std::memory_order_relaxed);
+        joint_release_pending_.store(false, std::memory_order_relaxed);
+        if (prev != 0 && seektrace::enabled()) {
+            seektrace::log("joint.disarm",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.settle_post_seq_.load(std::memory_order_relaxed),
+                           pause_.paused_.load(std::memory_order_relaxed)
+                               ? "reason=paused"
+                               : (is_live_stream_ ? "reason=live"
+                                                  : "reason=no_gate"));
+        }
+        return;
+    }
+    const long long now = mnpUiNowMs();
+    joint_arm_settle_seq_.store(
+        seek_coord_.settle_post_seq_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    joint_arm_done_count_.store(
+        seek_coord_.settle_done_count_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    joint_arm_gen_.store(seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+    joint_present_arm_ms_.store(now, std::memory_order_relaxed);
+    joint_release_pending_.store(false, std::memory_order_relaxed);
+    if (seektrace::enabled()) {
+        char extra[128];
+        snprintf(extra, sizeof(extra), "target=%.3f budget_ms=%d",
+                 seek_coord_.seek_intent_time_.load(std::memory_order_relaxed),
+                 kJointPresentBudgetMs);
+        seektrace::log("joint.arm",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.settle_post_seq_.load(std::memory_order_relaxed),
+                       extra);
+    }
+}
+
+// 【S1 联合起播】渲染循环每圈问一次：true=本圈不取帧（保留当前画面等结算）。
+// 撤防的三种出口：结算已完成（置 release_pending，立刻呈现落点并先放行音频）、
+// 超预算（最多冻结 kJointPresentBudgetMs）、或又出现了新的 seek 请求（照常跟手）。
+bool AsyncPipeline::jointPresentHoldTick() {
+    const long long arm = joint_present_arm_ms_.load(std::memory_order_relaxed);
+    if (arm == 0) {
+        return false;
+    }
+    // 【S1·根因①】executeSeek 在 demux 线程开头把 paused_ 置 true（"seek
+    // 期间的暂停同样要重画一帧"，#47 历史语义），executeSeek 结束才恢复——
+    // 播放态长按的每一拍 executeSeek 都制造一个几十 ms 的**假暂停**窗口。
+    // 联合窗若被它拆除（实测 disarm reason=paused_tick → present 抢跑，
+    // 音频晚 135/177ms）。假暂停的特征：seek 执行状态仍活跃；真暂停
+    // （用户暂停）两者皆假。仅有 is_seeking_ 不够（executeSeek 与消费点
+    // 之间有窗口），加 seek_in_flight_。
+    if (pause_.paused_.load(std::memory_order_relaxed) && !is_seeking_ &&
+        !seek_coord_.seek_in_flight_.load(std::memory_order_relaxed)) {
+        const long long prev = joint_present_arm_ms_.exchange(
+            0, std::memory_order_relaxed);
+        joint_release_pending_.store(false, std::memory_order_relaxed);
+        joint_drop_frames_.store(false, std::memory_order_relaxed);
+        if (joint_held_frame_) {   // 暂停：暂存帧交给暂停路径重新取，直接归还
+            video_queue_->releaseFrame(joint_held_frame_);
+            joint_held_frame_ = nullptr;
+        }
+        if (prev != 0 && seektrace::enabled()) {
+            seektrace::log("joint.disarm",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.seek_req_seq_.load(std::memory_order_relaxed),
+                           "reason=paused_tick");
+        }
+        return false;
+    }
+    const long long now = mnpUiNowMs();
+    const bool latest =
+        seek_coord_.seek_req_seq_.load(std::memory_order_relaxed) ==
+        joint_arm_settle_seq_.load(std::memory_order_relaxed);
+    if (!latest) {
+        // 松手后又出现按键/拖动：联合窗作废，落点帧照常呈现（长按跟手）。
+        joint_present_arm_ms_.store(0, std::memory_order_relaxed);
+        joint_release_pending_.store(false, std::memory_order_relaxed);
+        joint_drop_frames_.store(false, std::memory_order_relaxed);
+        if (joint_held_frame_) {   // 新请求会重新 seek，暂存帧已过期
+            video_queue_->releaseFrame(joint_held_frame_);
+            joint_held_frame_ = nullptr;
+        }
+        if (seektrace::enabled()) {
+            seektrace::log("joint.cancel",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.seek_req_seq_.load(std::memory_order_relaxed),
+                           "reason=new_request");
+        }
+        return false;
+    }
+    const bool settle_pending =
+        seek_coord_.settle_req_pending_.load(std::memory_order_relaxed);
+    const bool settle_done =
+        seek_coord_.settle_done_count_.load(std::memory_order_relaxed) >
+        joint_arm_done_count_.load(std::memory_order_relaxed);
+    // 结算被消费端丢弃（单发点按 last seek 已精确）：不再有补跳，直接放行本圈。
+    const bool settle_dropped = !settle_pending && !settle_done;
+    const bool seek_running =
+        is_seeking_ ||
+        seek_coord_.seek_req_pending_.load(std::memory_order_relaxed) ||
+        seek_coord_.seek_in_flight_.load(std::memory_order_relaxed);
+    const long long elapsed = now - arm;
+    if (elapsed >= kJointPresentBudgetMs) {
+        // 超预算：宁可牺牲联合起播也不能无限冻住画面。仍置 pending，让下一次
+        // 呈现（多半就是迟到的落点帧）先放行音频再送显。
+        joint_present_arm_ms_.store(0, std::memory_order_relaxed);
+        joint_release_pending_.store(true, std::memory_order_relaxed);
+        joint_drop_frames_.store(false, std::memory_order_relaxed);
+        if (joint_held_frame_) {   // 暂存落点放回队首，走正常呈现/提前放行
+            video_queue_->pushFront(joint_held_frame_, joint_held_epoch_,
+                                    joint_held_gen_);
+            joint_held_frame_ = nullptr;
+        }
+        joint_release_elapsed_ms_ = elapsed;
+        if (seektrace::enabled()) {
+            char extra[128];
+            snprintf(extra, sizeof(extra), "elapsed_ms=%lld settle_done=%d",
+                     elapsed, settle_done ? 1 : 0);
+            seektrace::log("joint.timeout",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.seek_req_seq_.load(std::memory_order_relaxed),
+                           extra);
+        }
+        return false;
+    }
+    // 结算"真正落地"的判据不能只是 settle_done：demux 消费结算与 executeSeek
+    // 开跑之间有窗口，此时 is_seeking_/in_flight 可能短暂为假，提前撤防会让
+    // 音频先起、落点后到（实测 +151/−368ms）。只认"本世代落点已产出"：
+    //   · settle_ready：精确目标的视频落点+音频裁剪双双确认（D1 口径）；
+    //   · 暂存帧已是本世代落点：关键帧落点（不做精确裁剪）也覆盖。
+    const uint64_t cur_gen = seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+    const bool new_gen = cur_gen > joint_arm_gen_.load(std::memory_order_relaxed);
+    const bool settle_ready =
+        new_gen &&
+        seek_coord_.settle_ready_gen_.load(std::memory_order_relaxed) == cur_gen &&
+        seek_coord_.settle_ready_mask_.load(std::memory_order_relaxed) == 3u;
+    const bool held_cur_landing =
+        new_gen && joint_held_frame_ != nullptr && joint_held_gen_ == cur_gen;
+    const bool landing_ready = settle_done && !is_seeking_ &&
+                               (settle_ready || held_cur_landing);
+    // ready 额外要求连击静默窗收口：否则 pre-present 放行会被门控的 burst
+    // 判定挡回（reason=burst），音频退回 swap 之后才起（实测恒定 −130ms）。
+    if ((settle_dropped || landing_ready) && !seek_running && !seekBurstActive()) {
+        joint_present_arm_ms_.store(0, std::memory_order_relaxed);
+        joint_release_pending_.store(true, std::memory_order_relaxed);
+        joint_drop_frames_.store(false, std::memory_order_relaxed);
+        if (joint_held_frame_) {   // 暂存落点放回队首，走正常呈现/提前放行
+            video_queue_->pushFront(joint_held_frame_, joint_held_epoch_,
+                                    joint_held_gen_);
+            joint_held_frame_ = nullptr;
+        }
+        joint_release_elapsed_ms_ = elapsed;
+        if (seektrace::enabled()) {
+            char extra[224];
+            snprintf(extra, sizeof(extra),
+                     "elapsed_ms=%lld done=%d dropped=%d q=%zu held_gen=%llu cur_gen=%llu",
+                     elapsed, settle_done ? 1 : 0, settle_dropped ? 1 : 0,
+                     video_queue_ ? video_queue_->size() : 0u,
+                     (unsigned long long)joint_held_gen_,
+                     (unsigned long long)cur_gen);
+            seektrace::log("joint.ready",
+                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                           seek_coord_.seek_req_seq_.load(std::memory_order_relaxed),
+                           extra);
+        }
+        return false;
+    }
+    if (seektrace::enabled() && (joint_hold_log_ms_ == 0 ||
+                                 now - joint_hold_log_ms_ >= 200)) {
+        joint_hold_log_ms_ = now;
+        char extra[160];
+        snprintf(extra, sizeof(extra),
+                 "elapsed_ms=%lld settle_pending=%d done=%d seek_running=%d",
+                 elapsed, settle_pending ? 1 : 0, settle_done ? 1 : 0,
+                 seek_running ? 1 : 0);
+        seektrace::log("joint.hold",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.seek_req_seq_.load(std::memory_order_relaxed),
+                       extra);
+    }
+    // 保持：照常弹帧但丢弃（见 renderFrameFromQueue 的 joint_drop_frames_ 分支）。
+    joint_drop_frames_.store(true, std::memory_order_relaxed);
+    return false;
+}
+
+// 【S1 拖动静音】结束拖动静音：连击窗还在（仍按住/连按）就保持静音，交给
+// scrubAudioTick 在窗口结束后收口；恢复只改 PCM 增益目标，由回调 30ms 淡入。
+void AsyncPipeline::endScrubMute(const char* why) {
+    if (!scrub_mute_on_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (seekBurstActive()) {
+        return;
+    }
+    scrub_mute_on_.store(false, std::memory_order_relaxed);
+    audio_output_.setScrubMute(false);
+    if (seektrace::enabled()) {
+        seektrace::log("audio.scrub_end",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.seek_req_seq_.load(std::memory_order_relaxed), why);
+    }
+}
+
+void AsyncPipeline::scrubAudioTick() {
+    // 【S4】seek 收口后补执行被推迟的恢复（请求不再被 is_seeking_ 丢弃）
+    if (resume_pending_.load(std::memory_order_relaxed) && !is_seeking_) {
+        resume_pending_.store(false, std::memory_order_relaxed);
+        resumePlayback();   // 内部 guard：非暂停态直接返回
+    }
+    // 【S1 联合起播】松手后等 settle 落点期间保持静音：此时 is_seeking_ 可能
+    // 短暂为假（两拍之间），若按"连击窗结束"提前淡入，会先响一段旧位置 PCM，
+    // 随后 settle 精确 seek 又把它掐掉。
+    if (joint_present_arm_ms_.load(std::memory_order_relaxed) != 0 &&
+        !joint_release_pending_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (!scrub_mute_on_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (is_seeking_ || seekBurstActive()) {
+        return;
+    }
+    endScrubMute("quiet");
+}
+
+void AsyncPipeline::renderOsdOnce() {    // 【渲染 API】头less 模式：无窗口 OSD 合成，no-op
     if (headless_) {
         return;
     }
@@ -7522,7 +9097,21 @@ double AsyncPipeline::clamp(double value, double min_val, double max_val) {
 }
 
 void AsyncPipeline::flush(bool keep_last_frame) {
-    video_queue_->clear();
+    // 【seek 时序台账】flush 是本 bug 的"双 flush 交错"嫌疑点：入口/出口都要
+    // 能判定它耗时多久、在哪一代发生。
+    const long long trace_flush_t0 = seektrace::nowMs();
+    seektrace::log("flush.begin", seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                   seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                   keep_last_frame ? "keep_last=1" : "keep_last=0");
+    // 【连击落点】seek 路径（keep_last_frame=true）不能整段清空：只保留
+    // 尚未上屏的最新落点帧。render 线程在两次 executeSeek 之间可能只有
+    // 几毫秒可运行（A09 seek 分支 10ms 轮询），整段 clear 会把每拍落点都
+    // 吞掉，表现为拖动中 2s 无画、lp 持续增长而 ls 不动。
+    if (keep_last_frame) {
+        video_queue_->clearKeepingLatestLanding();
+    } else {
+        video_queue_->clear();
+    }
     if (audio_queue_) {
         audio_queue_->clear();
     }
@@ -7557,6 +9146,15 @@ void AsyncPipeline::flush(bool keep_last_frame) {
     // 保留旧原点 → seek 后媒体时间继续从旧原点累计）。绝对位置由调用方
     // 经 clock_offset_ 恢复（seek=target / setSpeed=当前值 / 换轨重连=0）
     demux_wall_origin_ms_.store(0, std::memory_order_relaxed);   // 【修改389d】原子化
+    {
+        char extra[96];
+        snprintf(extra, sizeof(extra), "elapsed_ms=%lld",
+                 seektrace::nowMs() - trace_flush_t0);
+        seektrace::log("flush.end",
+                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                       extra);
+    }
 }
 
 }} // namespace jishi::pipeline

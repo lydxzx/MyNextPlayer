@@ -100,6 +100,7 @@ add_library(player_core
     demuxer/demuxer.cpp
     decoder/decoder.cpp
     decoder/hwdecoder.cpp
+    decoder/hw_decoder_factory.cpp   # 【架构抽取②】HW 传输模式协商收口（自 async_pipeline 搬入）
     decoder/vk_video_probe.cpp   # 【任务B/P4.3】Vulkan Video 能力探测（dlopen）
     decoder/cuda_gfx.cpp
     config/config.cpp

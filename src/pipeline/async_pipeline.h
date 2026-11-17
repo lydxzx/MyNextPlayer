@@ -21,6 +21,7 @@ extern "C" {
 
 #include "core/demuxer/demuxer.h"
 #include "core/decoder/decoder.h"
+#include "core/decoder/hw_decoder_factory.h"   // 【架构抽取②】传输模式协商 + gpuVendorTag
 #include "core/synchronizer/synchronizer.h"
 #include "pipeline/io_worker.h"   // 【任务D】可抛弃 IO worker
 #include "pipeline/network_resilience.h"  // 【架构债抽取①】网络韧性决策（纯逻辑）
@@ -148,7 +149,7 @@ public:
     // 【修改398】松手结算（keyup）：只投递"松手意图"，由 demux 线程在最后
     // 一拍落点帧产出后消费，补一次精确 seek 到累积目标。不覆盖 pending 请求，
     // 因此连击中"每拍一帧上屏"（修改397）不受影响。可在任意线程调用。
-    void seekSettle() override { seek_coord_.postSettleRequest(); }
+    void seekSettle() override;
     // 【修改398】门禁观测器：累积目标（用户以为自己在哪儿，不随落点回写）、
     // 最近真正上屏的帧时间、松手结算请求次数。
     double seekIntentTime() const {
@@ -289,6 +290,9 @@ public:
     void setSpeed(double speed);              // 倍速 0.25-4.0（音频 WSOLA 音调不变）
     double getSpeed() const { return speed_; }
     void toggleFullscreen();                  // 全屏切换
+    // 【全屏光标自动隐藏】每圈收敛一次（tickUiMain 调用，渲染线程）：全屏下
+    // 无键鼠操作超时或控制栏不可见 ⇒ 隐藏；任意输入/控制栏可见 ⇒ 立即显示。
+    void updateCursorVisibility();
     void cycleViewMode();                     // 窗口缩放模式：适应→填充→拉伸
     void requestScreenshot();                 // 截图（下一帧 swap 前落盘）
     void toggleAbLoop();                      // A-B 循环：设A→设B→清除
@@ -422,7 +426,15 @@ private:
     void periodicHousekeeping();                  // 调度调优/进度落盘/统计窗口/A-B 循环
     void rememberFrameForPause(AVFrame* frame);   // 暂停渲染用的最后一帧快照
     void noteSeekFirstFrame();                    // seek→首帧 e2e 延迟打印
-    void adoptSeekLandingClock(double landing_sec);  // 【修改316】绝对时间轴锚到实际落点
+    // 【修改316】绝对时间轴锚到实际落点；gen 必须与布防时的世代一致，
+    // 否则直接放弃（陈旧世代帧不得改写本拍时钟）。
+    void adoptSeekLandingClock(double landing_sec, uint64_t gen);
+    // 本世代首个可上屏帧已到而锚定令牌仍未消费：强制用该帧 PTS 锚定，
+    // 保证任何情况下都不会出现"媒体钟停在请求目标、内容在别处"的永久错开。
+    void forceSeekAnchorOnFirstPresented(int64_t frame_pts);
+    // 音频起播把绝对时间锚钉到本次锚点 PTS：等价于给设备钟 elapsed 基补
+    // anchor−clock_offset_，避免每次重启把媒体钟落成 0 并回退一个 GOP。
+    void compensateAudioStartClock(double anchor_pts);
     void checkAudioAnchor(double anchor_pts, double video_pts,
                           const char* where = ""); // 【修改317/327】音频首帧 vs 起播时视频时钟
     // 【修改353】直播起播按视频首帧基线对齐音频内容：音频内容更早 ⇒ 裁掉基线
@@ -439,6 +451,14 @@ private:
     // 拿请求目标当参考会把落点附近合法音频判成"陈旧 4s"→反复清队/重试上限→
     // 带着陈旧锚点 start anyway（音画永久偏移 + 帧调度等音频钟 → 画面不动）。
     double audioGateLandingRef() const;
+    // 门控"未放行"统一判据：武装段（audio_start_gate_）或已放行、设备尚未
+    // start 的 pending 段（audio_gate_present_pending_）。两段里设备都不消费，
+    // PCM/包队列会填满——demux 音频入队据此让位给视频，渲染侧据此把画面
+    // 钉在门控锚点附近等起播。
+    bool audioGateHolding() const;
+    // pending 段起点（毫秒，0=未进入）。渲染侧钉锚点用：等待有上限，
+    // 门控异常时不能让画面永久冻在锚点。
+    long long audioGatePendingSinceMs() const;
     // 【切台】当前视频内容时间（绝对 PTS 秒，与音频 anchor 同口径）。
     // checkAudioAnchor 必须拿它比较；getCurrentTime() 是相对秒，换台把
     // clock_offset_ 复位后会差出整段绝对 PTS（实测 WARN delta=36109s）。
@@ -451,14 +471,31 @@ private:
     void alignVideoBaselineToAudioAnchor(double anchor_pts, const char* where);
     bool discardStaleAudioGate(const char* where);    // 【修改317】陈旧门控检测与重布防
     // 【A12】连击静默窗：请求待消费 / executeSeek 在途 / 最近 400ms 内有过
-    // seek 请求（含松手结算）任一成立即视为"连击进行中"。门控放行（present）、
-    // 音频线程超时兜底、F2 看门狗三处共用，保证长按期间音频完全静默、
-    // 松手结算落点呈现后一次放行，三处口径不会互相抢跑。
+    // seek 请求 任一成立即视为"连击进行中"。门控放行（present）、音频线程
+    // 超时兜底、F2 看门狗三处共用，保证长按期间音频完全静默、松手结算落点
+    // 呈现后一次放行，三处口径不会互相抢跑。
     bool seekQuietWindowActive() const;
+    // 距最后一次 seek 请求的毫秒数（请求待消费/在途时按 0 计）。
+    long long seekIdleMs() const;
+    // 【拖动跟手】"仍在拖动/连击"判定：请求待消费 / executeSeek 在途 /
+    // 最近 250ms 内有过 seek 请求。播放态拖动期间只放行落点帧、音频门控
+    // 保持静默；松手 250ms 后两者一起恢复。与 seekQuietWindowActive() 的
+    // 400ms 口径分开：后者服务音频线程的兜底/看门狗。
+    bool seekBurstActive() const;
+    // 【Q4】seek 状态机不变式（MNP_SEEK_ASSERT=1 或 Debug 常开）：
+    // 触发时打印现场 + 最近 10 条 seek trace，不改变任何调度行为。
+    void checkSeekInvariants(const char* where) const;
+    // 【直播守卫】D1–D6 的结算标记只应出现在点播 seek 上；直播路径命中
+    // exact target / decide_pending 时打印现场并 dump 最近 10 条 SEEK-TRACE。
+    // 开关 MNP_LIVE_GUARD=1（默认关），只观测、不改调度。
+    void checkLiveSeekPollution(const char* where) const;
     // 【修改394a】seek_audio_gate_retries_ 已随 seek 状态域迁 SeekCoordinator
     double audioAnchorAtSeekLanding(double first_audio_pts);  // 【修改316】音频锚点/前缀丢弃
-    void establishClockBaseline(int64_t frame_pts);  // 首帧 PTS↔音频时钟映射
-    bool applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch);
+    // 首帧 PTS↔音频时钟映射；landing_gen 为本帧携带的落点世代（0=普通帧），
+    // 只有本世代落点帧才允许消费锚定令牌。
+    void establishClockBaseline(int64_t frame_pts, uint64_t landing_gen);
+    bool applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
+                         uint64_t landing_gen);
     // false=本帧不画（内部已释放/丢弃/**压回队首**：睡眠被输入事件打断时）
     bool downgradeBrokenInterop(AVFrame*& queued_frame);  // false=本帧不画
     void applyToneMapMetadata(AVFrame* frame);      // HDR10 MaxCLL → tone mapping 峰值
@@ -679,7 +716,7 @@ private:
     int volume_ = 100;
     // 【修改394a·蓝图 §18.13 阶段 2a】seek 请求/intent 记账、trim 区间、
     // 音画门控判定状态族（seek_target_time_ / seek_intent_time_ / just_seeked_ /
-    // seek_anchor_pending_ / seek_trim_* / seek_exact_target_ /
+    // seek_anchor_gen_ / seek_trim_* / seek_exact_target_ /
     // seek_audio_decide_* / seek_landing_known_ / seek_request_ms_）已整体
     // 迁 SeekCoordinator（pipeline/seek_coordinator.h）：类型与 memory_order
     // 原样随搬，执行位置与线程拓扑零变化；pure 状态迁移（postRequest /
@@ -726,6 +763,11 @@ private:
     std::atomic<uint64_t> landing_gen_{0};
     std::atomic<long long> gate_first_audio_ms_{0};             // 首帧时间戳（超时用）
     std::atomic<bool> audio_gate_present_pending_{false};      // 【冷启动对齐】待呈现后释放
+    // 【门控期画面钉锚点】门控未放行（武装段，或"已放行、设备尚未 start"段）
+    // 期间音频钟冻结，普通帧若按"时钟停走→立即上屏"放行会抢跑到锚点前方，
+    // 设备起播后整段被判超前等待——松手后数秒不恢复即由此而来。
+    // pending 段起点给这条等待设上限：门控状态异常时最多钉这么久，不能永久冻屏。
+    std::atomic<long long> audio_gate_pending_since_ms_{0};
     // 【F6·2026-11-06】冷启动基线钉帧：门控放行时把 first_video_pts_ 钉在
     // "触发放行的这一帧"（presenting_frame_pts_），而不是等下一次 establish
     // 才取帧。MNP_F6_PIN_RELEASE=0 可单独关掉回退。只影响首次基线（NOPTS），
@@ -747,6 +789,10 @@ private:
     //（实测音频解码线程卡在 PCM 背压 → gated_first 永不置位 → 永远无 anchor）。
     // 兜底按落点挑真实 PCM 强制起播，保证设备有消费者、解码能继续。
     std::atomic<long long> audio_gate_arm_ms_{0};
+    // 【D4】门控武装时刻（executeSeek 布防时写，放行/丢弃时清）。与
+    // audio_gate_arm_ms_ 不同：后者是"看门狗从何时开始计时"（布防后首次
+    // 巡检才起算，且静默窗内不写），不能用来判"门控已持续多久"。
+    std::atomic<long long> gate_armed_since_ms_{0};
     // 【修复 2026-10-17】启动类 OSD 首帧后显示（一次性）；▶ 时间文本在 load 时生成
     bool startup_osd_shown_ = false;
     std::string startup_time_osd_;
@@ -777,6 +823,15 @@ private:
     void maybeReleaseHeadlessAudioGate() override;   // 【修改412】经 ILoopServices
     // 【乱序长按验收 2026-11-06】MNP_OBS=1 时每 500ms 的只读快照（默认关）
     void acceptanceTick() override;
+    // 【音画同步独立指标】MNP_AVSYNC_TRACE=1 时每 100ms 一行 [Sync] av.drift：
+    // av.drift = 上屏帧 PTS − 音频当前播放位置（媒体钟）。只观测，不参与决策。
+    void avSyncTick() override;
+    // 【S1 拖动静音】拖动结束/门控起播后恢复 PCM 增益（见 endScrubMute）
+    void scrubAudioTick() override;
+    // 【S1 联合起播】渲染循环每圈调用：松手结算仍在途时返回 true（本圈不取帧，
+    // 保留当前画面）；结算完成/超时后撤防并置 joint_release_pending_，由下一次
+    // 落点帧呈现先把音频放行再呈现（首帧送显与音频重启同拍）。
+    bool jointPresentHoldTick();
 
     // ---- 【修复】统一参考时钟（音频未启动时墙钟回退，原点=首帧基线） ----
     double wallMediaClock() const;
@@ -982,6 +1037,9 @@ private:
     std::atomic<int> audio_switch_req_{-1};
     int audio_out_rate_ = 0;          // 设备输出采样率（换轨用 swr 转换到它）
     bool fullscreen_ = false;
+    // 【全屏光标自动隐藏】渲染线程私有（handleEvents 写、tickUiMain 读）
+    long long ui_last_input_ms_ = 0;      // 最近一次键鼠输入（空闲计时基准）
+    bool cursor_visible_applied_ = true;  // 已下发到窗口的光标可见性（幂等去重）
     std::atomic<bool> screenshot_pending_{false};   // 截图请求（swap 前消费）
     bool ab_active_ = false;            // A-B 已设 A 点
     bool ab_has_b_ = false;             // A-B 已设 B 点（循环中）
@@ -1074,6 +1132,44 @@ private:
         kDemuxPhaseVideoPush = 7,    // 视频帧队列满时的 push 背压
     };
     std::atomic<int> demux_phase_{kDemuxPhaseOther};
+    // 【seek 时序台账】每个 seek 世代只记一次"首帧解码"（demux 线程私有）
+    uint64_t trace_decode_gen_ = ~0ull;
+    // 【seek 时序台账】落点呈现后继续记录 N 帧同步判决（渲染线程私有）
+    int trace_sync_left_ = 0;
+    // 【D6】音频钟"无效→有效"的时刻（渲染线程私有）：恢复 ≤300ms 内不追墙钟
+    bool aclk_was_valid_ = false;
+    long long aclk_valid_since_ms_ = 0;
+    // 【D1】音频裁剪确认的世代（音频解码线程私有；每代只确认一次）
+    uint64_t audio_ack_gen_ = ~0ull;
+    // 【音画同步独立指标】av.drift 采样节流锚（渲染线程私有，100ms）
+    long long avsync_last_ms_ = 0;
+    // 【S1 拖动静音】拖动期 PCM 增益目标（seek 置真；连击窗结束/门控起播清假）
+    std::atomic<bool> scrub_mute_on_{false};
+    // 【S1 联合起播】松手时刻与本次结算的请求序号快照（0=未布防）。
+    // 布防只记"哪一拍松手"；是否真的保持由渲染循环按"结算仍是最新事件"判定，
+    // X11 自动重复产生的伪 KeyUp 会被随后的 KeyDown（序号前移）作废。
+    std::atomic<long long> joint_present_arm_ms_{0};
+    std::atomic<uint64_t> joint_arm_settle_seq_{0};
+    std::atomic<uint64_t> joint_arm_done_count_{0};
+    std::atomic<uint64_t> joint_arm_gen_{0};
+    // 【S1 联合起播·测试开关】MNP_JOINT_PRESENT=0 关闭 hold（登记 TEST_HOOKS）
+    bool joint_present_enabled_ = true;
+    // 撤防后等"下一次呈现"做提前放行（只认本世代落点帧）。渲染线程私有写。
+    std::atomic<bool> joint_release_pending_{false};
+    // 保持期间照常弹帧但普通帧不上屏（排空队列，避免 demux 被背压卡在 push 上
+    // 导致 settle 决策/精确 seek 到不了消费点）；落点帧暂存到这里，撤防时放回
+    // 队首由呈现路径统一处理（含音频提前放行）。渲染线程私有。
+    std::atomic<bool> joint_drop_frames_{false};
+    AVFrame* joint_held_frame_ = nullptr;
+    uint64_t joint_held_gen_ = 0;
+    uint64_t joint_held_epoch_ = 0;
+    long long joint_hold_log_ms_ = 0;        // joint.hold 打印节流（渲染线程私有）
+    long long joint_release_elapsed_ms_ = 0; // 撤防时的等待时长（joint.release 取证）
+    long long joint_wait_frame_log_ms_ = 0;  // joint.wait_frame 打印节流（渲染线程私有）
+    // 【S4】seek 在途时收到的恢复请求：不丢弃，等 executeSeek 收口后在本圈补执行
+    std::atomic<bool> resume_pending_{false};
+    // 拖动结束/门控起播时恢复增益；连击窗未结束时交给 scrubAudioTick 收口
+    void endScrubMute(const char* why);
     SeekProfTimes seek_prof_;
     bool seek_prof_enabled_ = false;
     // 【MEM 取证·MNP_MEM_DIAG】每 ~1s 打印 RSS 与"队列/解码池/尾帧引用"三块字节。
@@ -1088,7 +1184,13 @@ private:
     // 【seek 落点直显】demux 侧标记"本拍还有落点帧未入队"；落点帧入队时记下它的
     // PTS，渲染侧据此跳过音画等待/延迟（落点帧必须立刻上屏，不能等音频时钟）。
     bool seek_landing_pending_frame_ = false;
+    // 产出本拍落点帧的 seek 世代（随帧入队；渲染侧据此区分"本拍落点"与
+    // 连击时保留下来的上一拍落点——后者可上屏但不得改写本拍音频锚点）。
+    uint64_t seek_landing_gen_ = 0;
     std::atomic<double> seek_landing_pts_{-1.0};
+    // 本世代"首个可上屏帧"兜底锚定标记：executeSeek 末尾武装，渲染/暂停路径
+    // 首个有效帧消费；令牌仍在时用该帧 PTS 强制锚定（gen=0 表示已消费）。
+    std::atomic<uint64_t> seek_first_frame_gen_{0};
     void resetSeekProfile(double target_pts);
     void finishSeekProfile(const char* src);
     static long long seekProfNowUs();   // 单调微秒（QPC 级，不受 15.6ms tick 限制）
@@ -1104,6 +1206,19 @@ private:
     // 计数由渲染线程写、demux 线程读；paused_shown_at_exec_ 仅在 demux 线程读写。
     std::atomic<uint64_t> paused_seek_shown_{0};
     uint64_t paused_shown_at_exec_ = 0;
+    // 【D5】暂停态两段显示：精确 seek 解出的关键帧 K 先上屏（不等 K→T 解码），
+    // T 到达后再替换（硬切；淡入受渲染后端无帧级 alpha 限制未实现）。
+    // 写点：executeSeek（布防/复位）、demux 解码路径（K/T 入队）、暂停上屏路径
+    //（K 上屏 / T 替换），全部以 pause_.paused_ 为门；播放态不读写这些字段。
+    std::atomic<bool> pause_k_deliver_{false};   // 本拍允许把首个解码帧当 K 直送
+    std::atomic<bool> pause_k_stage_{false};     // 当前显示的是 K，等 T 替换
+    std::atomic<bool> pause_k_shown_{false};     // K 已经上屏（下一次弹出=替换）
+    // 【MNP_REL_SEEK / MNP_DRAG_PREVIEW】下一次 seek() 是否只要关键帧落点。
+    // 由 UI 线程在调用 seek() 前写入，seek() 读取后复位；默认 false=exact。
+    std::atomic<bool> seek_mode_keyframes_{false};
+    std::atomic<uint64_t> pause_k_gen_{0};       // K 的 seek 世代（替换前校验）
+    std::atomic<double> pause_k_pts_{-1.0};      // K 的 PTS（替换日志/单测）
+    std::atomic<long long> pause_k_req_ms_{0};   // K 所属请求的投递时刻（算 wait_ms）
     // 【修改394a】请求化通道字段（seek_req_pending_ / seek_in_flight_ /
     // seek_post_ms_ / seek_req_target_ / seek_done_flag_ / seek_done_target_ /
     // seek_gen_）已迁 SeekCoordinator；本类仅持唯一实例，消费仍由 demuxLoop

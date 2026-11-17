@@ -29,8 +29,13 @@ public:
      * 渲染端按音频时钟等待期间生产者持续覆盖队头，每圈都取到超前约一个
      * 队列深度的帧，diff 永不收敛（实测 4K 锁死 ~3fps）。
      * close() 或阻塞期间发生 clear()（seek/flush）时丢弃该帧并立即返回。
+     * landing_gen：0=普通帧；>0=该帧是某次 seek 的落点帧，值为产出它的
+     * seek 世代。落点标记必须随帧走：全局"最新落点 PTS"单槽在连击时会被
+     * 下一拍覆盖，渲染线程手里那帧就认不出来，会被音频钟判迟到丢弃。
+     * 返回值：true=帧已进入队列；false=被丢弃（队列关闭/池取壳失败/
+     * 阻塞期间发生过 clear）。调用方据此决定"落点标记是否已被消费"。
      */
-    void push(AVFrame* frame);
+    bool push(AVFrame* frame, uint64_t landing_gen = 0);
     
     /**
      * 从队列取出帧。如果队列为空返回 nullptr。
@@ -38,8 +43,9 @@ public:
      * pushFront() 压回（睡眠被输入事件打断），用它在 pushFront 里守卫
      * "pop 之后发生过 clear()/seek（epoch 已变化）"——旧坐标系的帧
      * 不能进新队列。
+     * landing_gen（可空出参）：本帧的落点世代（0=普通帧）。
      */
-    AVFrame* pop(uint64_t* epoch = nullptr);
+    AVFrame* pop(uint64_t* epoch = nullptr, uint64_t* landing_gen = nullptr);
 
     /**
      * 【复检·输入延迟】把刚 pop 出的帧压回队首（睡眠被事件打断时用：
@@ -49,7 +55,7 @@ public:
      * （否则 seek 后会闪一帧残画）。可能瞬时越过 capacity_ 一帧（pop 与
      * 压回之间生产者又入队），背压谓词 size()<capacity_ 会自行节流，无碍。
      */
-    void pushFront(AVFrame* frame, uint64_t epoch_at_pop);
+    void pushFront(AVFrame* frame, uint64_t epoch_at_pop, uint64_t landing_gen = 0);
     
     /**
      * 获取队列前端的帧（不移除）
@@ -62,6 +68,30 @@ public:
      * seek/flush 前的旧帧塞进清空后的队列。
      */
     void clear();
+
+    /**
+     * 队列里没有落点帧时才清空；与 hasLanding()+clear() 的区别是**判定与
+     * 清空在同一把锁内**。两段式调用存在 TOCTOU：判完"没有落点"到真正
+     * clear 之间，生产者可能刚好把落点帧入队，结果连按 seek 时每一拍都
+     * 把刚落点清掉（实测播放态长按 2s 无画、vq/vland 恒 0）。
+     */
+    void clearUnlessLanding();
+
+    /**
+     * 连击 seek 专用清队列：只保留**最新一个落点帧**，其余（更老的落点、
+     * 解码前探帧）全部丢弃并唤醒生产者。
+     * 为什么不能直接 clear：demux 连拍时"落点入队 → 下一拍 executeSeek"
+     * 之间可能短于一次渲染轮询，clear 会把唯一能上屏的落点也清掉，渲染
+     * 端只剩空转 ⇒ 长按期间 fps 掉到个位、音频门控等不到呈现卡死
+     * （实测 [Diag] stalled(video_stall) verdict=video_no_data）。
+     * 为什么**按世代过滤不行**：新拍 executeSeek 一进来就递增世代，若只
+     * 保留本世代落点，上一拍落点（屏幕上正在显示的内容）会被立刻清掉，
+     * 渲染端在新落点解码出来前的 46~90ms 里无帧可画——20s 长按实测
+     * stall_hits=1、方向一致率跌到 0.83。所以这里必须保留任意世代的最新
+     * 落点；跨世代落点帧的**显示**无害（就是上一拍的位置），它的**时钟
+     * 影响**由渲染侧的世代守卫拦掉（不消费锚定令牌、不建基线）。
+     */
+    void clearKeepingLatestLanding();
 
     /**
      * 关闭队列：此后 push 立即丢帧返回，唤醒全部等待者。
@@ -130,9 +160,15 @@ public:
     void releaseFrame(AVFrame* frame);
     
 private:
+    // 调用方必须持 mutex_；清空动作的唯一实现（全清 / 保留最新落点），
+    // 唤醒生产/消费者由调用方在解锁后负责。
+    void clearLocked(bool keep_latest_landing);
+
     std::deque<AVFrame*> queue_;
     // 与 queue_ 一一对应的入队时刻（只多存时间戳，不碰帧数据）
     std::deque<std::chrono::steady_clock::time_point> stamp_;
+    // 与 queue_ 一一对应的"落点世代"（0=普通帧；随帧移动，清除/出队同步）
+    std::deque<uint64_t> landing_gen_;
     std::vector<double> age_samples_;   // 驻留延迟样本（上限 kAgeSamples）
     static const size_t kAgeSamples = 4000;
     double age_sum_ms_ = 0.0;

@@ -140,6 +140,7 @@ const wchar_t kDummyClassName[] = L"MyNextPlayerDummy";
 constexpr COLORREF kHintBg = RGB(0x17, 0x18, 0x1A);
 const UINT kMsgReveal = WM_APP + 1;      // 【F2】异线程请求揭示窗口（owner 线程执行）
 const UINT kMsgFullscreen = WM_APP + 2;  // 【复检】异线程请求全屏切换（owner 线程执行）
+const UINT kMsgCursorVisible = WM_APP + 3;  // 【全屏光标自动隐藏】异线程请求切光标可见性
 
 }  // namespace
 
@@ -500,6 +501,13 @@ public:
             gl_ctx_ = nullptr;
         }
         if (hwnd_) {
+            // 【全屏光标自动隐藏】销毁前恢复 ShowCursor 计数：计数是线程局部
+            // 的，隐藏态若带到下一场会话（-1）会让新窗口光标一直不可见。
+            // 只在确曾隐藏时 +1，配对抵消 applyCursorVisible(false) 的 -1。
+            if (!cursor_visible_.load(std::memory_order_relaxed)) {
+                ShowCursor(TRUE);
+                cursor_visible_.store(true, std::memory_order_relaxed);
+            }
             if (dc_) {
                 ReleaseDC(hwnd_, dc_);
                 dc_ = nullptr;
@@ -643,6 +651,22 @@ public:
         return fullscreen_.load(std::memory_order_relaxed);
     }
 
+    // 【全屏光标自动隐藏】Win32 ShowCursor 是**线程局部计数器**（每线程一份，
+    // 计数<0 才隐藏），且只有进程最后一个窗口销毁时系统才重置。渲染线程直接
+    // 调会改到渲染线程的计数、与 owner 线程的消息泵不一致 ⇒ 统一投递到 owner
+    // 线程执行；状态去重在调用方（管线 tickUiMain）与本方法各做一层。
+    void setCursorVisible(bool visible) override {
+        const bool applied = cursor_visible_.load(std::memory_order_relaxed);
+        if (visible == applied) return;
+        cursor_visible_.store(visible, std::memory_order_relaxed);
+        if (!hwnd_) return;
+        if (GetCurrentThreadId() == owner_tid_) {
+            applyCursorVisible(visible);
+        } else {
+            PostMessageW(hwnd_, kMsgCursorVisible, (WPARAM)visible, 0);
+        }
+    }
+
     int desktopWidth() override { return GetSystemMetrics(SM_CXSCREEN); }
     int desktopHeight() override { return GetSystemMetrics(SM_CYSCREEN); }
 
@@ -709,6 +733,15 @@ public:
     void* nativeHandle() const override { return (void*)hwnd_; }
 
 private:
+    // 【全屏光标自动隐藏】在 owner 线程改 ShowCursor 计数：只在状态变化时
+    // ±1，使计数始终在 0/-1 之间（隐藏=-1、显示=0），不会因反复调用累积成
+    // 正整数导致"再怎么隐藏都可见"。窗口销毁前无条件恢复一次（见 destroyWindow）。
+    void applyCursorVisible(bool visible) {
+        // 只在确实变化时才动计数：owner 线程收到消息晚于新一次请求时，
+        // 后到消息携带的状态可能已过期（状态快照由 cursor_visible_ 持有）。
+        ShowCursor(visible ? TRUE : FALSE);
+    }
+
     // 【复检】全屏的实际动作：只在 owner 线程调用（setFullscreen 同线程直调 /
     // 异线程经 kMsgFullscreen 投递）。成功才翻 fullscreen_——失败保持原状态，
     // 下次 setFullscreen 可重试（isFullscreen 查到的是真值）。
@@ -1179,6 +1212,10 @@ private:
                 // 【复检】异线程 setFullscreen 的投递落点：owner 线程执行样式变更
                 if (self) self->applyFullscreen(wp != 0);
                 return 0;
+            case kMsgCursorVisible:
+                // 【全屏光标自动隐藏】渲染线程投递的 ShowCursor 在 owner 线程执行
+                if (self) self->applyCursorVisible(wp != 0);
+                return 0;
             case WM_DESTROY:
                 PostQuitMessage(0);
                 return 0;
@@ -1203,6 +1240,9 @@ private:
     std::atomic<int> win_w_{0}, win_h_{0};
     std::atomic<int> client_w_{0}, client_h_{0};
     std::atomic<bool> fullscreen_{false};
+    // 【全屏光标自动隐藏】期望的光标可见态（true=显示）。owner 线程改
+    // ShowCursor 计数只发生在状态变化时；销毁窗口前无条件恢复为 true。
+    std::atomic<bool> cursor_visible_{true};
     RECT saved_rect_{};
     bool has_d3d11_interop_ = false;  // 【蓝图 P 项】WGL_NV_DX_interop2 探测结果
     int wheel_accum_ = 0;             // 【修改344】滚轮 delta 累计（合并消息/高分辨率滚轮）

@@ -91,15 +91,22 @@ bool AudioFrameQueue::pushBlocking(const uint8_t* data, int bytes,
     const uint64_t mark0 = clear_mark_.load(std::memory_order_acquire);
     // 【F1】判满用逻辑水位（usedBytes），与 push() 同一口径。消费端停机时
     // 惰性 clear 后容量立即释放，不再"看起来满"而永久背压。
+    // 【长按让位】等待期间置位 push_waiting_，demux 在音频门控挂起期据此
+    // 丢音频包让位给视频（否则 demux 每包阻塞 2s，视频断供）。所有退出
+    // 路径都必须先清标志。
+    push_waiting_.store(true, std::memory_order_release);
     while (usedBytes() + static_cast<size_t>(bytes) > capacity_) {
         if (abort && abort()) {
+            push_waiting_.store(false, std::memory_order_release);
             return false;
         }
         if (clear_gen_.load(std::memory_order_acquire) != gen0) {
+            push_waiting_.store(false, std::memory_order_release);
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+    push_waiting_.store(false, std::memory_order_release);
     // 【F1】等满条件解除后仍需复核"clear 是否发生在本次等待期间"：
     // 世代或用水位任一前移都说明本块属旧位置，必须放弃（否则旧位置 PCM
     // 会被当成新数据播出）。用水位复核还能覆盖 clear 已发布 clear_mark、

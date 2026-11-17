@@ -1394,4 +1394,14 @@ bool Renderer::isWindowFullscreen() const {
     return false;
 }
 
+void Renderer::setWindowCursorVisible(bool visible) {
+    if (use_gpu_ && ws_) {
+        ws_->setCursorVisible(visible);
+        return;
+    }
+    if (window_) {
+        SDL_ShowCursor(visible ? SDL_ENABLE : SDL_DISABLE);
+    }
+}
+
 }}

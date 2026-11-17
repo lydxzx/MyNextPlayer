@@ -101,6 +101,18 @@ public:
     /** 环形缓冲容量（字节，2 的幂） */
     size_t capacity() const { return capacity_; }
 
+    /**
+     * 【长按让位】pushBlocking 正在背压等待（解码线程被 PCM 水位顶住）。
+     * demux 在音频门控挂起期据此丢音频包让位给视频：门控期设备不消费，
+     * 解码线程顶住后音频包队列 50 深填满，demux 每包阻塞 2s，夹在音频包
+     * 之间的视频包被拖着走（实测物理键盘长按松手后 video_no_data 2s、
+     * 画面等钟 5s）。按水位判断不可靠——块大小不定，水位未到 75% 也可能
+     * 因下一块放不下而背压。
+     */
+    bool pushWaiting() const {
+        return push_waiting_.load(std::memory_order_acquire);
+    }
+
     /** 【音频时钟诊断】push 时队列满而丢弃的字节总数（音画失步定界用） */
     uint64_t droppedBytes() const {
         return dropped_bytes_.load(std::memory_order_relaxed);
@@ -128,6 +140,8 @@ private:
     std::atomic<uint64_t> clear_mark_{0};
     uint64_t read_gen_{0};      // 仅消费线程写：上次 pop 见到的世代
     std::atomic<uint64_t> dropped_bytes_{0};  // 【音频时钟诊断】满时丢弃字节
+    // 【长按让位】仅 pushBlocking 线程写：true=正在背压等待消费者腾空间
+    std::atomic<bool> push_waiting_{false};
 
     // 【修改328】按 PTS 定位丢弃所需的分块元数据。只在 push/clear/dropBefore
     // 里加锁；pop 热路径仍无锁（元数据不参与消费）。
