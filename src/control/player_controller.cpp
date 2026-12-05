@@ -1,0 +1,753 @@
+#include "player_controller.h"
+#include "subtitle/osd_manager.h"
+#include "core/config/config.h"
+#include "audio/AudioOutput.h"
+#include "audio/audio_device_resolve.h"
+#include "pipeline/seek_coordinator.h"   // 【seek 时序台账】seektrace
+#include "util/log.h"
+#include <iostream>
+#include <sstream>
+#include <iomanip>
+#include <cmath>
+
+namespace jishi { namespace control {
+
+PlayerController::PlayerController(jishi::pipeline::IPipeline* pipeline, jishi::subtitle::OsdManager* osd_manager)
+    : pipeline_(pipeline), osd_manager_(osd_manager) {
+    // 键位绑定：input.conf（未配置→全默认键位）
+    bindings_.load("");
+    // OSD 时长配置项（0=沿用调用方时长）
+    auto& cfg = jishi::config::ConfigManager::getInstance();
+    if (cfg.isLoaded()) {
+        osd_duration_ms_ = cfg.getInt(CONFIG_KEY_OSD_DURATION, 0);
+    }
+}
+
+PlayerController::~PlayerController() {
+}
+
+// 辅助函数：格式化时间（秒 -> HH:MM:SS）
+static std::string formatTime(double seconds) {
+    int total_seconds = static_cast<int>(seconds);
+    int hours = total_seconds / 3600;
+    int minutes = (total_seconds % 3600) / 60;
+    int secs = total_seconds % 60;
+    
+    std::ostringstream oss;
+    if (hours > 0) {
+        oss << std::setfill('0') << std::setw(2) << hours << ":";
+    }
+    oss << std::setfill('0') << std::setw(2) << minutes << ":"
+        << std::setfill('0') << std::setw(2) << secs;
+    return oss.str();
+}
+
+// 辅助函数：clamp - 限制值在范围内
+static double clamp(double value, double min_val, double max_val) {
+    if (value < min_val) return min_val;
+    if (value > max_val) return max_val;
+    return value;
+}
+
+// 辅助函数：显示 OSD（简化版，只负责调用）
+void PlayerController::showOsd(const std::string& text, int duration_ms, int position) {
+    if (!osd_manager_ || !pipeline_) {
+        return;
+    }
+
+    // 配置 osd_duration（ms）覆盖调用方时长（0=沿用）
+    if (osd_duration_ms_ > 0) {
+        duration_ms = osd_duration_ms_;
+    }
+
+    // 使用音频时钟作为 OSD 的 Start 时间
+    double current_time = pipeline_->getAudioClock();
+    osd_manager_->show_osd(text, current_time, duration_ms, position);
+}
+
+// ===================================================================
+// 自定义键位动作分发（input.conf）
+// 语义与下方默认键位一致；返回 false 表示该动作无法执行（回退默认）
+// ===================================================================
+bool PlayerController::executeAction(KeyAction action) {
+    if (!pipeline_) {
+        return false;
+    }
+
+    switch (action) {
+        case KeyAction::QUIT:
+            should_quit_ = true;
+            return true;
+
+        case KeyAction::PLAY_PAUSE:
+            if (state_ == PlaybackState::PLAYING) pause();
+            else if (state_ == PlaybackState::PAUSED) play();
+            return true;
+
+        case KeyAction::SEEK_BACK:
+        case KeyAction::SEEK_FWD:
+            // 改走 seekBy：按 getCurrentTime()±N 计算会被关键帧
+            // 落点的时钟重锚打断（落点 K 早于目标 ⇒ 下一次又从 K 起算，长按
+            // 连发原地打转，实测目标序列 7.2→5.0→5.1→5.0…）。seekBy 以
+            // "上次请求目标"（seek_intent_time_，不随落点回写）为基准累积。
+            seekByKey(action == KeyAction::SEEK_BACK ? -SEEK_STEP : SEEK_STEP);
+            return true;
+
+        case KeyAction::VOLUME_UP:
+            setVolume((volume_ + 5 > 150) ? 150 : volume_ + 5);
+            return true;
+
+        case KeyAction::VOLUME_DOWN:
+            setVolume((volume_ - 5 < 0) ? 0 : volume_ - 5);
+            return true;
+
+        case KeyAction::MUTE:
+            if (muted_) unmute(); else mute();
+            return true;
+
+        case KeyAction::AUDIO_DEVICE:   // 循环切换音频输出设备
+            cycleAudioDevice();
+            return true;
+
+        case KeyAction::SUB_TOGGLE:
+            toggleSubtitle();
+            return true;
+
+        case KeyAction::SUB_TRACK:
+            nextSubtitleTrack();
+            return true;
+
+        case KeyAction::AUDIO_TRACK:
+            pipeline_->switchAudioTrack();
+            return true;
+
+        case KeyAction::FULLSCREEN:
+            pipeline_->toggleFullscreen();
+            return true;
+
+        case KeyAction::VIEW_MODE:
+            pipeline_->cycleViewMode();
+            return true;
+
+        case KeyAction::SCREENSHOT:
+            pipeline_->requestScreenshot();
+            return true;
+
+        case KeyAction::SPEED_DOWN: {
+            double sp = pipeline_->getSpeed();
+            pipeline_->setSpeed((sp > 1.0) ? 1.0 : (sp > 0.5 ? 0.5 : 0.25));
+            return true;
+        }
+
+        case KeyAction::SPEED_UP: {
+            double sp = pipeline_->getSpeed();
+            pipeline_->setSpeed((sp < 1.0) ? 1.0 : (sp < 2.0 ? 2.0 : 4.0));
+            return true;
+        }
+
+        case KeyAction::FRAME_STEP:
+            pipeline_->frameStep();
+            return true;
+
+        case KeyAction::AB_LOOP:
+            pipeline_->toggleAbLoop();
+            return true;
+
+        case KeyAction::ITEM_NEXT:
+            return requestMediaNav(1);
+
+        case KeyAction::ITEM_PREV:
+            return requestMediaNav(-1);
+
+        default:
+            return false;
+    }
+}
+
+bool PlayerController::requestMediaNav(int delta) {
+    if (delta == 0) {
+        return false;
+    }
+    if (!media_nav_) {
+        MNP_LOGW_STREAM_ERR("Media", "media.nav state=ignored reason=no_handler");
+        return false;
+    }
+    showOsd(delta > 0 ? "下一曲" : "上一曲", 1000, 1);
+    MNP_LOGI_STREAM_OUT("Media", "media.nav request=" << (delta > 0 ? "next" : "prev"));
+    media_nav_(delta);
+    return true;
+}
+
+void PlayerController::play() {
+    if (!pipeline_) return;
+    
+    // seek 在途时不丢弃播放请求：resumePlayback 会把它记成 pending，
+    // 由渲染循环在 executeSeek 收口后补执行（原先直接 return 会让"暂停态
+    // 连发 seek 后立刻播放"永远停在暂停）。
+
+    // 【片尾重播】暂停在片尾时按播放 = 从头重播（mpv keep-open /
+    // VLC / YouTube Replay 同行为）。否则 resume 没有新帧可播，按钮像没反应。
+    if (state_ == PlaybackState::PAUSED) {
+        const double dur = pipeline_->getDuration();
+        const double pos = pipeline_->getCurrentTime();
+        constexpr double kEndWindow = 0.3;
+        if (dur > 1.0 && pos >= dur - kEndWindow) {
+            pipeline_->seek(0.0);
+            pipeline_->resumePlayback();
+            state_ = PlaybackState::PLAYING;
+            showOsd("▶ 从头播放 | " + formatTime(dur), 1000, 1);
+            MNP_LOGI_STREAM_OUT("Pipeline", "playback.eof_restart action=seek_0s");
+            return;
+        }
+    }
+
+    if (state_ == PlaybackState::PAUSED) {
+        pipeline_->resumePlayback();
+        state_ = PlaybackState::PLAYING;
+        // 显示播放 OSD，包含时间信息，左下角
+        double current_time = pipeline_->getCurrentTime();
+        double duration = pipeline_->getDuration();
+        std::string current_str = formatTime(current_time);
+        std::string total_str = formatTime(duration);
+        showOsd("▶ " + current_str + " | " + total_str, 1000, 1);
+    } else if (state_ == PlaybackState::STOPPED) {
+        state_ = PlaybackState::PLAYING;
+        // 显示播放 OSD，包含时间信息，左下角
+        double current_time = pipeline_->getCurrentTime();
+        double duration = pipeline_->getDuration();
+        std::string current_str = formatTime(current_time);
+        std::string total_str = formatTime(duration);
+        showOsd("▶ " + current_str + " | " + total_str, 1000, 1);
+    }
+}
+
+void PlayerController::pause() {
+    if (!pipeline_) return;
+    
+    // 如果正在 SEEK，忽略暂停请求
+    if (pipeline_->isSeeking()) {
+        return;
+    }
+    
+    if (state_ == PlaybackState::PLAYING) {
+        pipeline_->pausePlayback();
+        state_ = PlaybackState::PAUSED;
+        // 显示暂停 OSD，包含时间信息，左下角
+        double current_time = pipeline_->getCurrentTime();
+        double duration = pipeline_->getDuration();
+        std::string current_str = formatTime(current_time);
+        std::string total_str = formatTime(duration);
+        showOsd("⏸ " + current_str + " | " + total_str, 1000, 1);
+    }
+}
+
+void PlayerController::stop() {
+    if (state_ != PlaybackState::STOPPED) {
+        pipeline_->stopPlayback();
+        state_ = PlaybackState::STOPPED;
+    }
+}
+
+void PlayerController::seek(double timestamp) {
+    if (!pipeline_) return;
+
+    // 【缺陷修复】旧实现 isSeeking() 时丢弃新请求 + 渲染线程同步执行 seek
+    //（与 demuxLoop 的 av_read_frame 并发）→ 连续快速敲击左右键崩溃。
+    // 现 pipeline::seek() 仅投递请求（demuxLoop 单线程消费，连击合并覆盖
+    // target），此处不再丢弃。
+    double duration = pipeline_->getDuration();
+
+    // 执行 SEEK（Pipeline::seek() 内部会再次 clamp，确保安全）
+    pipeline_->seek(timestamp);
+
+    // 显示 SEEK OSD - 显示目标时间 / 总时长
+    std::string target_str = formatTime(timestamp);
+    std::string total_str = formatTime(duration);
+    showOsd(" " + target_str + " | " + total_str, 1000, 0);
+}
+
+void PlayerController::seekByKey(double delta) {
+    if (!pipeline_) return;
+
+    // 相对 seek 走 seekBy：基准 = max(显示位置, 上次请求目标)，
+    // 关键帧落点重锚不再打断连发累积；OSD 显示本次请求目标（返回值）。
+    const double target = pipeline_->seekBy(delta);
+    showOsd(" " + formatTime(target) + " | " +
+                formatTime(pipeline_->getDuration()), 1000, 0);
+}
+
+void PlayerController::setVolume(int volume) {
+    // 限制范围 0-150（>100% 为软件增益 boost，软限幅防削波破音）
+    if (volume < 0) volume = 0;
+    if (volume > 150) volume = 150;
+    
+    volume_ = volume;
+    muted_ = false;
+    
+    // 通知 Pipeline 更新音量
+    pipeline_->setVolume(volume_);
+    
+    // 显示 OSD
+    showOsd("音量: " + std::to_string(volume_) + "%", 1000, 0);
+}
+
+// 循环切换音频输出设备
+// 候选序列 = [默认(空串)] + SDL 枚举到的输出设备；播放中可热切换。
+// 设备列表为空（如无声卡的 CI/WSL 环境）时给出明确提示，不做无意义的切换。
+void PlayerController::cycleAudioDevice() {
+    if (!pipeline_) return;
+
+    const std::vector<std::string> devices = pipeline_->listAudioDevices();
+    if (devices.empty()) {
+        showOsd("无可切换的音频设备", 1500, 0);
+        MNP_LOGW_ERR("Audio", "device.none_available action=cycle_rejected");
+        return;
+    }
+
+    // 候选项：默认 + 各设备
+    std::vector<std::string> candidates;
+    candidates.emplace_back("");  // 默认设备
+    for (const auto& d : devices) candidates.push_back(d);
+
+    const std::string cur = pipeline_->currentAudioDevice();
+    size_t idx = 0;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i] == cur) { idx = i; break; }
+    }
+    const std::string next = candidates[(idx + 1) % candidates.size()];
+
+    if (!pipeline_->setAudioDevice(next)) {
+        showOsd("音频设备切换失败", 1500, 0);
+        return;
+    }
+
+    // OSD 过长时截断，避免整屏被设备名占满
+    std::string label = next.empty() ? std::string("默认设备") : next;
+    if (label.size() > 40) label = label.substr(0, 37) + "...";
+    showOsd("音频设备: " + label, 1500, 0);
+    MNP_LOGI_OUT("Audio", "device.switched device=%s",
+                 next.empty() ? "(default)" : next.c_str());
+}
+
+// 【多端点实开暴露的缺口修补】文本命令路径的具名选择。
+// 为什么不能把请求串直接喂给后端：后端拿不到匹配时会**静默回退默认端点**
+// （既定的安全行为，启动配置路径适用——用户至少知道自己配了啥），但命令路径
+// 里那是撒谎：客户端发 `audio_device 蓝牙` 拿到 OK，声音却还在扬声器上。
+// 所以这里先在**本机活动渲染端点**里解析（与两个后端同一个纯函数
+// resolveEndpointIndex：id 优先、其次友好名全等），命中才切，且**用 id 落地**
+// ——友好名可能重复或被驱动改名，id 才是端点本身。
+// 外部文件的唯一入口：拖放与 loadfile 文本命令都汇到这里。
+// sink 由 main 注入（播放列表归 main 所有）；没注入时必须**明说**，
+// 不能再打一句 "pending" 让日志看起来像成功了。
+bool PlayerController::addMediaFile(const std::string& path) {
+    if (path.empty()) {
+        MNP_LOGW_STREAM_ERR("Playlist", "playlist.add rejected reason=empty_path");
+        return false;
+    }
+    if (!file_sink_) {
+        MNP_LOGW_STREAM_ERR("Playlist", "playlist.add rejected reason=no_sink path="
+                        << path);
+        return false;
+    }
+    if (!file_sink_(path)) {
+        MNP_LOGW_STREAM_ERR("Playlist", "playlist.add rejected reason=sink_refused path=" << path);
+        return false;
+    }
+    MNP_LOGI_STREAM_OUT("Playlist", "playlist.added path=" << path);
+    showOsd("已加入播放列表", 1500, 1);
+    return true;
+}
+
+bool PlayerController::setAudioDeviceByName(const std::string& req) {
+    if (!pipeline_ || req.empty()) {
+        return false;
+    }
+    const auto devs = AudioOutput::listDevicesDetailed();
+    const int idx = jishi::audio::resolveEndpointIndex(devs, req);
+    if (idx < 0) {
+        showOsd("音频设备: 未找到 " + req, 1800, 0);
+        MNP_LOGW_ERR("Audio", "device.not_matched request=%s action=reject", req.c_str());
+        return false;
+    }
+    if (!pipeline_->setAudioDevice(devs[idx].id)) {
+        showOsd("音频设备切换失败", 1500, 0);
+        return false;
+    }
+    std::string label = devs[idx].name;
+    if (label.size() > 40) label = label.substr(0, 37) + "...";
+    showOsd("音频设备: " + label, 1500, 0);
+    MNP_LOGI_OUT("Audio", "device.selected_by_cmd index=%d device=%s", idx,
+                 devs[idx].name.c_str());
+    return true;
+}
+
+void PlayerController::mute() {
+    if (!muted_) {
+        muted_ = true;
+        // 状态变化走日志体系（旧实现的 4 条 printf 是调试残留，绕过级别与限流）
+        MNP_LOGI_ERR("Audio", "audio.mute muted=1 volume=0");
+        pipeline_->setVolume(0);
+        showOsd("🔇 静音", 1000, 0);
+
+        // 【关键修复】立即触发一次渲染，确保OSD立即显示
+        pipeline_->requestImmediateRender();
+    }
+}
+
+void PlayerController::unmute() {
+    if (muted_) {
+        muted_ = false;
+        pipeline_->setVolume(volume_);
+        showOsd("🔊 音量: " + std::to_string(volume_) + "%", 1000, 0);
+        
+        // 【关键修复】立即触发一次渲染，确保OSD立即显示
+        pipeline_->requestImmediateRender();
+    }
+}
+
+void PlayerController::toggleSubtitle() {
+    // 切换字幕显示/隐藏
+    static bool subtitle_show = true;
+    subtitle_show = !subtitle_show;
+    pipeline_->toggleSubtitle(subtitle_show);
+}
+
+void PlayerController::nextSubtitleTrack() {
+    // 循环切换外挂字幕（管线侧完成，OSD 由管线显示）
+    if (pipeline_) {
+        pipeline_->nextSubtitleTrack();
+    }
+}
+
+void PlayerController::setOsdRenderer(void* renderer) {
+    if (osd_manager_) {
+        osd_manager_->setSubtitleRenderer(static_cast<jishi::render::SubtitleRenderer*>(renderer));
+    }
+}
+
+bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
+    using jishi::platform::MnpEventType;
+    using jishi::platform::MnpKey;
+
+    if (event.type == MnpEventType::Quit) {
+        should_quit_ = true;
+        return true;
+    }
+
+    // 窗口事件处理
+    if (event.type == MnpEventType::Resize) {
+        // Renderer 经 drawable 尺寸/viewport 自动处理缩放
+        return false;
+    }
+    if (event.type == MnpEventType::Redraw ||
+        event.type == MnpEventType::FocusGained) {
+        // 窗口暴露/恢复/获焦点 → 重绘（OpenGL 模式尤为重要）
+        if (pipeline_) {
+            pipeline_->requestRepaint();
+        }
+        return false;
+    }
+
+    // 键盘事件处理
+    if (event.type == MnpEventType::KeyDown) {
+        // 自定义键位优先（input.conf）；未绑定则落到下方默认键位
+        {
+            KeyAction act = bindings_.actionFor(event.key);
+            if (act != KeyAction::NONE && executeAction(act)) {
+                return false;
+            }
+        }
+
+        switch (event.key) {
+            case MnpKey::Left:  // 左箭头：后退 SEEK_STEP 秒（seekBy 累积）
+                seekByKey(-SEEK_STEP);
+                break;
+
+            case MnpKey::Right:  // 右箭头：前进 SEEK_STEP 秒（seekBy 累积）
+                seekByKey(+SEEK_STEP);
+                break;
+
+            case MnpKey::Space:  // 空格：暂停/继续
+                MNP_LOGD_OUT("Input", "key.space state=%d", (int)state_);
+                if (state_ == PlaybackState::PLAYING) {
+                    MNP_LOGD_OUT("Input", "key.action action=pause");
+                    pause();
+                } else if (state_ == PlaybackState::PAUSED) {
+                    MNP_LOGD_OUT("Input", "key.action action=play");
+                    play();
+                } else {
+                    MNP_LOGW_ERR("Input", "key.ignored state=%d "
+                                          "reason=not_playing_or_paused", (int)state_);
+                }
+                break;
+
+            case MnpKey::M:  // M：静音切换
+                MNP_LOGD_OUT("Input", "key.mute muted=%d", muted_);
+                if (muted_) {
+                    unmute();
+                } else {
+                    mute();
+                }
+                break;
+
+            case MnpKey::Up:  // 上箭头：音量 +5（上限 150% boost）
+                {
+                    int new_volume = volume_ + 5;
+                    if (new_volume > 150) new_volume = 150;
+                    setVolume(new_volume);
+                }
+                break;
+
+            case MnpKey::Down:  // 下箭头：音量 -5
+                {
+                    int new_volume = volume_ - 5;
+                    if (new_volume < 0) new_volume = 0;
+                    setVolume(new_volume);
+                }
+                break;
+
+            case MnpKey::S:  // S：显示/隐藏字幕
+                toggleSubtitle();
+                break;
+
+            case MnpKey::T:  // T：切换字幕轨道
+                nextSubtitleTrack();
+                break;
+
+            // 播放控制
+            case MnpKey::F:    // F：全屏切换
+            case MnpKey::F11:
+                if (pipeline_) pipeline_->toggleFullscreen();
+                break;
+
+            case MnpKey::V:    // V：窗口缩放模式（适应/填充/拉伸）
+                if (pipeline_) pipeline_->cycleViewMode();
+                break;
+
+            case MnpKey::P:    // P：截图（PPM）
+                if (pipeline_) pipeline_->requestScreenshot();
+                break;
+
+            case MnpKey::LeftBracket:   // [：减速
+                if (pipeline_) {
+                    double sp = pipeline_->getSpeed();
+                    // 向下一档收敛：1→0.5→0.25
+                    double target = (sp > 1.0) ? 1.0 : (sp > 0.5 ? 0.5 : 0.25);
+                    pipeline_->setSpeed(target);
+                }
+                break;
+
+            case MnpKey::RightBracket:  // ]：加速
+                if (pipeline_) {
+                    double sp = pipeline_->getSpeed();
+                    // 向上一档收敛：<1→1→2→4
+                    double target = (sp < 1.0) ? 1.0 : (sp < 2.0 ? 2.0 : 4.0);
+                    pipeline_->setSpeed(target);
+                }
+                break;
+
+            case MnpKey::Period:        // .：帧步进（暂停时）
+                if (pipeline_) pipeline_->frameStep();
+                break;
+
+            // 【媒体层】切曲意图交给宿主；内核不持有列表
+            case MnpKey::PageDown:      // PGDN：下一曲
+                requestMediaNav(1);
+                break;
+
+            case MnpKey::PageUp:        // PGUP：上一曲
+                requestMediaNav(-1);
+                break;
+
+            case MnpKey::L:             // L：A-B 循环（设A→设B→清除）
+                if (pipeline_) pipeline_->toggleAbLoop();
+                break;
+
+            case MnpKey::Hash:          // #：循环切换音轨
+                if (pipeline_) pipeline_->switchAudioTrack();
+                break;
+
+            case MnpKey::X:             // X：字幕延迟 +0.5s（延后）
+                if (pipeline_) pipeline_->adjustSubtitleDelay(0.5);
+                break;
+
+            case MnpKey::Z:             // Z：字幕延迟 -0.5s（提前）
+                if (pipeline_) pipeline_->adjustSubtitleDelay(-0.5);
+                break;
+
+            case MnpKey::A:             // A：循环切换音频输出设备
+                cycleAudioDevice();
+                break;
+
+            case MnpKey::Escape:  // ESC：退出
+                should_quit_ = true;
+                break;
+
+            default:
+                break;
+        }
+
+        return true;
+    }
+
+    // 松手结算：方向键（或 input.conf 绑到 seek 的键）松开后，补一次
+    // 精确 seek 到累积目标。按键按住的自动重复只发 KeyDown（Win32/SDL），
+    // 松手才发 KeyUp；X11 自动重复会成对发 KeyRelease/KeyPress——那对伪 KeyUp
+    // 由 SeekCoordinator 的静默窗 + req_seq 快照识别后丢弃，不会在连按中途补跳。
+    // 单发点按即便到达这里，need_settle 为假时结算也会被丢弃（不多跳一次）。
+    if (event.type == MnpEventType::KeyUp) {
+        KeyAction act = bindings_.actionFor(event.key);
+        const bool seek_key =
+            (act == KeyAction::SEEK_BACK || act == KeyAction::SEEK_FWD) ||
+            (act == KeyAction::NONE &&
+             (event.key == MnpKey::Left || event.key == MnpKey::Right));
+        if (seek_key) {
+            // 【seek 时序台账】KeyUp 到达用户态：Win32 WM_KEYUP 不自带硬件
+            // 时间戳（available=0），本行 t_ms 即用户态可见的松手时刻。
+            jishi::pipeline::seektrace::log("keyup", 0, 0, "hw_ts=unavailable");
+        }
+        if (seek_key && pipeline_) {
+            pipeline_->seekSettle();
+        }
+        return true;
+    }
+
+    // 拖放文件（Win32 WM_DROPFILES / X11 XDND 都已生产者）→ 接入播放列表。
+    // 之前这里只 printf "playlist wiring pending"：能力看起来通了，实际什么都没发生。
+    if (event.type == MnpEventType::DropFile) {
+        return addMediaFile(event.drop_path);
+    }
+
+    return false;
+}
+
+// ===================================================================
+// 控制命令总线执行：插件 exec_command 命令最终落地处。
+// 调用线程 = 渲染线程（PluginManager 经 SDL 事件投递后由 handleEvents 消费）。
+// ===================================================================
+bool PlayerController::executeCommandText(const std::string& cmd) {
+    ParsedCommand pc = CommandBus::parse(cmd);
+    if (!pc.ok) {
+        MNP_LOGW_STREAM_ERR("IPC", "command.invalid text='" << cmd << "'");
+        return false;
+    }
+    return executeCommand(pc);
+}
+
+bool PlayerController::executeCommand(const ParsedCommand& pc) {
+    if (!pipeline_) return false;
+
+    switch (pc.type) {
+        case ParsedCommand::Type::PLAY:
+            play();
+            return true;
+        case ParsedCommand::Type::PAUSE:
+            pause();
+            return true;
+        case ParsedCommand::Type::TOGGLE:
+            return executeAction(KeyAction::PLAY_PAUSE);
+        case ParsedCommand::Type::QUIT:
+            should_quit_ = true;
+            return true;
+
+        case ParsedCommand::Type::SEEK: {
+            double duration = pipeline_->getDuration();
+            constexpr double EPSILON = 0.1;
+            double t = pc.arg;
+            if (duration > EPSILON) {
+                t = clamp(t, 0.0, duration - EPSILON);
+            } else if (t < 0.0) {
+                t = 0.0;
+            }
+            seek(t);
+            return true;
+        }
+        case ParsedCommand::Type::SEEK_BY: {
+            // 基准由管线决定（max(显示位置, 上次请求目标)）：关键帧模式落点 K
+            // 落后目标一个 GOP 时，按显示位置累加会原地踏步。
+            pipeline_->seekBy(pc.arg);
+            return true;
+        }
+        case ParsedCommand::Type::VOLUME:
+            setVolume(static_cast<int>(std::lround(pc.arg)));
+            return true;
+        case ParsedCommand::Type::SPEED:
+            pipeline_->setSpeed(clamp(pc.arg, 0.25, 4.0));
+            return true;
+
+        case ParsedCommand::Type::SCREENSHOT: return executeAction(KeyAction::SCREENSHOT);
+        case ParsedCommand::Type::FULLSCREEN: return executeAction(KeyAction::FULLSCREEN);
+        case ParsedCommand::Type::VIEW_MODE:  return executeAction(KeyAction::VIEW_MODE);
+        case ParsedCommand::Type::SUB_TOGGLE: return executeAction(KeyAction::SUB_TOGGLE);
+        case ParsedCommand::Type::SUB_TRACK:  return executeAction(KeyAction::SUB_TRACK);
+        case ParsedCommand::Type::AUDIO_TRACK:return executeAction(KeyAction::AUDIO_TRACK);
+        case ParsedCommand::Type::FRAME_STEP: return executeAction(KeyAction::FRAME_STEP);
+        case ParsedCommand::Type::AB_LOOP:    return executeAction(KeyAction::AB_LOOP);
+        case ParsedCommand::Type::NEXT:       return executeAction(KeyAction::ITEM_NEXT);
+        case ParsedCommand::Type::PREV:       return executeAction(KeyAction::ITEM_PREV);
+
+        case ParsedCommand::Type::OSD:
+            showOsd(pc.str, 2000, 0);
+            return true;
+
+        case ParsedCommand::Type::AUDIO_DEVICE_NEXT:
+            return executeAction(KeyAction::AUDIO_DEVICE);
+
+        case ParsedCommand::Type::AUDIO_DEVICE_DEFAULT:
+            if (!pipeline_->setAudioDevice("")) {
+                showOsd("音频设备切换失败", 1500, 1);
+                return false;
+            }
+            showOsd("音频设备: 默认设备", 1500, 1);
+            return true;
+
+        case ParsedCommand::Type::AUDIO_DEVICE:
+            return setAudioDeviceByName(pc.str);
+
+        case ParsedCommand::Type::LOADFILE:
+            return addMediaFile(pc.str);
+
+        default:
+            return false;
+    }
+}
+
+// 状态查询（插件 query_state 落地处；path/title 由 PluginManager 提供）
+std::string PlayerController::queryState(const std::string& key) {
+    if (!pipeline_) return std::string();
+    if (key == "pos") {
+        // 【内核口径】对外位置钳在 [0, duration]：EOF 后内部时钟可能继续走，
+        // 但 UI/宿主看到的播放位置不应越过片长。
+        double t = pipeline_->getCurrentTime();
+        const double d = pipeline_->getDuration();
+        if (d > 0) {
+            if (t < 0) t = 0;
+            if (t > d) t = d;
+        }
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", t);
+        return std::string(buf);
+    }
+    if (key == "dur") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", pipeline_->getDuration());
+        return std::string(buf);
+    }
+    if (key == "volume") return std::to_string(volume_);
+    if (key == "speed") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", pipeline_->getSpeed());
+        return std::string(buf);
+    }
+    if (key == "paused") return (state_ == PlaybackState::PAUSED) ? "1" : "0";
+    // 【内核 API v1】片尾状态（keep-open/自然 EOF）；供任意语言前端读
+    if (key == "eof") return pipeline_->eofReached() ? "1" : "0";
+    if (key == "audio_device") return pipeline_->currentAudioDevice();
+    // 【嵌入式前端·窗口自适应】视频原始尺寸导出
+    //（QueryState 键集见 async_pipeline.cpp 的 kStateKeys，两处需同步）
+    if (key == "width") return std::to_string(pipeline_->getVideoWidth());
+    if (key == "height") return std::to_string(pipeline_->getVideoHeight());
+    return std::string();
+}
+
+}}

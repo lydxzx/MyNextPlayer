@@ -1,0 +1,736 @@
+# MyNextPlayer 接入手册
+
+面向调用方，不要求读源码。你可以用任意语言控制播放器，或者把引擎嵌进自己的窗口。
+
+- 内核 ABI：`MNP_PLAYER_ABI_VERSION = 1`
+- 渲染 ABI：`MNP_RENDER_ABI_VERSION = 3`
+- 媒体层 ABI：`MNP_MEDIA_ABI_VERSION = 1`
+- IPC：行文本协议（UTF-8，一行请求/一行应答）
+- 开关/环境变量：[SWITCHES.md](SWITCHES.md)（取值、默认值、0/1 语义与外部语言设置方式）
+- 更新日期：2026-10-26
+
+> 验证范围：Python、C# 示例在本机构建上实际跑过（C# socket 片段用 .NET
+> Framework csc 编译运行；仓库内另有 C# P/Invoke 门禁）；Rust/Go/Node.js/
+> Java 示例只依赖各自标准库的 TCP socket，本机没有对应工具链，未实际编译。
+> 协议本身与语言无关，按第 2 节的收发格式即可对接。
+
+## 30 秒版
+
+**控制一个已经运行的播放器（任何语言）：**
+
+1. 启动时加 `MNP_IPC_PORT=18923`；
+2. 连 `127.0.0.1:18923`，发一行 `pause\n`，读一行 `OK\n`。
+
+```python
+# Python（仓库封装）
+import sys
+sys.path.insert(0, "python")
+from mnp_control import MnpRemote
+MnpRemote(port=18923).command("pause")
+```
+
+```c
+/* C/C++ 宿主进程内（不是跨进程） */
+mnp_player_pause(mnp_player_default());
+```
+
+**要在自己的窗口里显示视频**：用第 5 节的 `mnp_render_gl_start_url` +
+`mnp_render_gl_render_frame`。
+
+---
+
+## 0. 先选接入方式
+
+| 你的场景 | 推荐接口 | 需要链接 C 库吗 |
+|---|---|---|
+| 用 Python/Rust/Go/Node/Java/C# 控制**已经在运行**的播放器 | **IPC**（TCP 或 Unix socket） | 否 |
+| C/C++ 把播放引擎嵌进自己的进程，自己提供 GL 窗口 | **C ABI**：`mnp_render` + `mnp_player` | 是 |
+| 管理播放列表、M3U、历史、恢复位置 | `mnp_media` C ABI / `mnp_media_service` / REST | 可选 |
+| Python 快速控制 | `MnpRemote`（IPC 封装） | 否 |
+| 只想要 HTTP | 媒体层 REST（**只能管列表，不能暂停/seek**） | 否 |
+
+两条最重要的边界：
+
+1. **播放器内核只播一条 URL。** 列表、下一曲、循环、历史都在媒体层，不在内核里。
+2. **REST 不是播放控制接口。** `/pause`、`/seek` 这类路径不存在；播放控制走 IPC 或 C ABI。
+
+---
+
+## 0.5 预编译 SDK：libmnp（推荐给第三方）
+
+`build-win/sdk/libmnp-1/`（`cmake --build build-win --target sdk --config Release`
+生成）就是"mpv 的 libmpv-2.dll"对应物：
+
+| 文件 | 说明 |
+|---|---|
+| `libmnp-1.dll` | 播放内核 + 渲染 + 控制 + 媒体列表，一个库（运行时唯一必带文件） |
+| `libmnp-1.lib` | Windows 导入库，只给 C/C++ 调用方链接用；ctypes / `LoadLibrary` 不需要，部署时不用带 |
+| `include/mnp/{client,render,media,plugin,version}.h` | 公开入口头；`#include "mnp/client.h"` 即可 |
+| `include/{control,media,plugin}/*.h` | 聚合头直接引用它们（`mnp/client.h` → `control/mnp_player.h` 等），整棵树都要保留 |
+| （仅 `MNP_STATIC_LIB=OFF` 时）FFmpeg 运行库 | `$FFMPEG_ROOT/bin` 整个目录（当前包为 7 个 DLL + 3 个可执行文件）；`MNP_STATIC_LIB=ON` 时为单文件，无其它 DLL |
+
+OSD 图标字体已在构建期编进二进制，SDK 目录不需要 `fonts/`。
+Linux 产物在 `build/sdk/libmnp-1/`，三个 `.so` 名字是同一个库：
+`libmnp.so.1.0.0` 是库体（SONAME `libmnp.so.1`），`libmnp.so.1` 是运行期名字，
+`libmnp.so` 是链接期名字（`-lmnp`）。部署只需 `libmnp.so.1`；编译还需 `libmnp.so`
+与 `include/`。Linux 端仍动态依赖系统 FFmpeg（`libavcodec.so.62` 等）。
+
+调用方启动时先校验版本，再调用其它接口：
+
+```c
+#include "mnp/version.h"
+#include "mnp/client.h"
+#include "mnp/render.h"
+
+int v = mnp_client_api_version();
+if (!MNP_CLIENT_API_COMPATIBLE(v)) {
+    fprintf(stderr, "libmnp ABI mismatch: runtime 0x%08x, built 0x%08x\n",
+            v, MNP_CLIENT_API_VERSION);
+    return 1;
+}
+/* 渲染：mnp_render_gl_start_url / render_frame / stop
+ * 控制：mnp_player_default + mnp_player_pause/seek/get_state/... */
+```
+
+规则：major 相同即 ABI 兼容；结构体只许尾部追加（首字段 `abi_version` 由库
+回填）；破坏性变更升 major 并换库文件名（`libmnp-2`），新旧库可共存。
+`mnp_render.dll` / `mnp_media.dll` 继续提供（原生 exe 等既有调用方使用），
+行为与 `libmnp-1.dll` 内的同名 API 一致。
+
+## 1. 启动播放器并打开 IPC
+
+IPC 默认关闭，必须显式给端口或 Unix socket 路径。
+
+### Windows
+
+```bat
+chcp 65001 >nul
+set MNP_IPC_PORT=18923
+build-win\Release\jishi_player.exe --backend d3d11 "D:\video\test.mkv"
+```
+
+（历史说明：曾提供 `qt_remote\launch.cmd` / `MyNextPlayerQt.bat` 的 Qt 嵌入式前端入口，
+已随 Qt 前端移除；原生播放器即完整入口，拖拽可用根目录 `mnp_win_play.bat`。）
+
+### Linux
+
+```bash
+export MNP_IPC_PORT=18923
+./build/jishi_player --backend gl /media/test.mkv
+
+# 或者 Unix socket（仅 Linux）
+MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
+```
+
+启动成功的日志：
+
+```
+[IPC] listening on 127.0.0.1:18923
+# 或
+[IPC] listening on unix:/tmp/mnp.sock
+```
+
+说明：
+
+- TCP 只绑定 `127.0.0.1`，不对外网开放；Unix socket 仅本机。
+- Windows 只支持 TCP：**不要设置 `MNP_IPC_SOCK`**（设置后 IPC 启动会失败，不会回退到端口）。
+- 同一个播放器可以接多个客户端，命令按到达顺序处理。
+- `MNP_IPC_PORT` 和 `MNP_IPC_SOCK` 同时给时，Unix socket 优先（Linux）。
+- 没有 IPC 环境变量时播放器行为完全不变。
+
+---
+
+## 2. IPC 行协议（任何语言）
+
+连接后按行收发：
+
+```
+<一行请求>\n
+<一行应答>\n
+```
+
+编码固定 UTF-8。应答共五种形态：
+
+| 应答 | 含义 |
+|---|---|
+| `OK` | 命令已**入队**（不代表已经执行完成） |
+| `ERR <原因>` | 失败，原因见下表 |
+| `state`/数值查询的原始值 | 例如 `12.345` |
+| `EVENT <id> <arg> <str>` | `poll` 有事件 |
+| `NONE` | `poll` 本轮无事件 |
+
+`ERR <原因>` 的取值（`src/control/mnp_ipc.cpp:153-185`）：
+
+| 应答 | 含义 |
+|---|---|
+| `ERR empty` | 发了空行 |
+| `ERR arg` | 参数错（如 `set` 缺值） |
+| `ERR parse` | 命令拼写错或参数越界 |
+| `ERR full` | 命令队列满 |
+| `ERR unknown` | `state <key>` 的 key 不认识 |
+| `ERR set` | `set <key> <value>` 被拒绝 |
+
+### 2.1 命令表
+
+命令是异步的：返回 `OK` 后，实际动作由播放器主循环执行。需要确认结果时轮询状态。
+
+| 命令 | 参数 | 说明 |
+|---|---|---|
+| `play` | 无 | 从当前位置继续播放；EOF 后从 0 重播 |
+| `pause` | 无 | 暂停（片尾 keep-open 时也算 paused） |
+| `toggle` | 无 | 播放/暂停切换 |
+| `seek <秒>` | >= 0 | 绝对跳转；执行层会钳到片长 |
+| `seek_by <秒>` | 任意 | 相对跳转，负数为后退；基准 = `max(当前显示位置, 上次请求目标)`——关键帧落点落后目标一个 GOP 时，连按仍能逐段前进 |
+| `volume <0..150>` | 0..150 | 音量，超过 100 为 boost |
+| `speed <0.25..4>` | 0.25..4.0 | 播放速度 |
+| `screenshot` | 无 | 截图到播放器工作目录，文件名 `screenshot_YYYYMMDD_HHMMSS.ppm` |
+| `fullscreen` | 无 | 切换全屏 |
+| `view_mode` | 无 | 循环切换画面模式 |
+| `sub_toggle` | 无 | 字幕开关 |
+| `sub_track` | 无 | 循环切换字幕轨 |
+| `audio_track` | 无 | 循环切换音轨 |
+| `audio_device <名称>` | 设备名原文，可含空格 | 按名称选择音频输出设备；空参数拒绝 |
+| `audio_device_next` | 无 | 循环切换音频输出设备 |
+| `frame_step` | 无 | 暂停状态下单帧步进 |
+| `ab_loop` | 无 | A-B 循环标记/清除 |
+| `next` | 无 | 请求下一曲（转发给宿主；宿主没注册 handler 时被忽略） |
+| `prev` | 无 | 请求上一曲（同上） |
+| `loadfile <路径>` | 路径原文，可含空格 | 由宿主播放列表接住；不打断当前播放 |
+| `osd <文本>` | 任意文本 | 在 OSD 显示 2 秒 |
+| `quit` | 无 | 请求结束播放会话（原生播放器会退出进程；嵌入宿主自行决定窗口去留） |
+
+### 2.2 状态查询
+
+```
+state <key>
+```
+
+返回原始字符串；未知 key 返回 `ERR unknown`。数值统一用 `.` 小数点，时间单位是秒。
+
+| key | 类型 | 含义 |
+|---|---|---|
+| `pos` | 秒 | 当前播放位置，已钳在 `[0, dur]` |
+| `dur` | 秒 | 总时长；`0` = 未知（直播/未解析） |
+| `volume` | 整数 | 0..150 |
+| `speed` | 小数 | 0.25..4.0 |
+| `paused` | `0`/`1` | 是否暂停（包含片尾 keep-open） |
+| `eof` | `0`/`1` | 是否已到片尾 |
+| `audio_device` | 字符串 | 实际音频设备名；空 = 默认 |
+| `width` | 像素 | 视频源宽；0 = 未知 |
+| `height` | 像素 | 视频源高；0 = 未知 |
+
+读取的是即时快照（宿主把状态查询直连管线），不是 500ms 轮询缓存；但高频轮询仍建议 100–200ms 一次。
+
+### 2.3 事件
+
+```
+poll
+```
+
+有事件时返回：
+
+```
+EVENT <event_id> <arg> <str>
+```
+
+没有事件返回 `NONE`。事件行**固定三段** `EVENT <id> <arg> <str>`（应答由
+`snprintf("EVENT %d %.6f %s")` 生成；`str` 为空时行尾会留一个空格）。解析时
+先去掉 `EVENT ` 前缀，再按空格切两刀得到 id/arg/str，`str` 可能是空串但字段
+始终存在。
+
+| id | 名称 | arg | str | 何时产生 |
+|---|---|---|---|---|
+| 0 | `LOAD` | 0 | 路径 | **仅插件层；IPC 客户端不保证收到** |
+| 1 | `PLAY` | 当前秒 | 空 | 恢复播放 |
+| 2 | `PAUSE` | 当前秒 | 空 | 暂停 |
+| 3 | `SEEK` | 目标秒 | 空 | seek 完成 |
+| 4 | `EOF` | 片尾秒 | 空 | 自然播到结尾 |
+| 5 | `QUIT` | 当前秒 | 空 | 会话结束/退出 |
+| 6 | `TICK` | 当前秒 | 空 | **仅插件层；IPC 客户端请用 `state pos`** |
+
+`EOF` 只表示“播到结尾”，不会自动切歌。切歌逻辑属于宿主/媒体层。
+
+### 2.4 原始会话示例
+
+```
+→ pause
+← OK
+→ state pos
+← 12.345
+→ state dur
+← 634.200
+→ seek 30
+← OK
+→ poll
+← EVENT 3 30.000
+→ quit
+← OK
+```
+
+### 2.5 `state` 与 `set`
+
+除了只读状态，IPC 还接受：
+
+```
+set <key> <value>
+```
+
+这是宿主写入状态快照的通道（主要给宿主/插件用）。普通控制客户端**不要**用它模拟播放状态；暂停请用 `pause`，seek 请用 `seek`。
+
+---
+
+## 3. 各语言示例：暂停 / 跳转 / 读状态
+
+以下都只依赖 TCP socket，不需要链接任何 C 库。把端口换成你的 `MNP_IPC_PORT`。
+
+### 3.1 Python（推荐用仓库封装）
+
+```python
+import sys
+sys.path.insert(0, "python")
+from mnp_control import MnpRemote
+
+with MnpRemote(port=18923) as r:
+    print("pause ->", r.command("pause"))
+    print("pos   ->", r.get_state("pos"), "/", r.get_state("dur"))
+    print("seek  ->", r.command("seek 30"))
+
+    # 非阻塞取事件；生产代码里放在 100–500ms 的循环里
+    ev = r.poll()
+    if ev:
+        print("event ->", ev)   # (event_id, arg, str)
+```
+
+### 3.2 Rust（标准库，无第三方 crate）
+
+```rust
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+
+fn main() -> std::io::Result<()> {
+    let mut stream = TcpStream::connect("127.0.0.1:18923")?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    for cmd in ["pause", "seek 30", "state pos"] {
+        stream.write_all(format!("{}\n", cmd).as_bytes())?;
+        stream.flush()?;
+        let mut reply = String::new();
+        reader.read_line(&mut reply)?;
+        print!("{} -> {}", cmd, reply);
+    }
+    Ok(())
+}
+```
+
+Rust 也可以直接 FFI 绑定 C ABI（见第 5 节），但**先建议用 IPC**：不需要处理 DLL 搜索路径、调用约定和回调生命周期。
+
+### 3.3 Go
+
+```go
+package main
+
+import (
+    "bufio"
+    "fmt"
+    "net"
+)
+
+func main() {
+    conn, err := net.Dial("tcp", "127.0.0.1:18923")
+    if err != nil {
+        panic(err)
+    }
+    defer conn.Close()
+    r := bufio.NewReader(conn)
+    for _, cmd := range []string{"pause", "seek 30", "state pos"} {
+        fmt.Fprintf(conn, "%s\n", cmd)
+        line, _ := r.ReadString('\n')
+        fmt.Printf("%s -> %s", cmd, line)
+    }
+}
+```
+
+### 3.4 Node.js
+
+```js
+const net = require("net");
+
+const sock = net.connect(18923, "127.0.0.1");
+sock.setEncoding("utf8");
+sock.on("connect", () => sock.write("pause\n"));
+
+let buf = "";
+sock.on("data", (chunk) => {
+  buf += chunk;
+  const i = buf.indexOf("\n");
+  if (i >= 0) {
+    console.log("reply:", buf.slice(0, i));
+    sock.end();
+  }
+});
+```
+
+真实项目里把发送/接收做成请求-应答队列，不要在同一个连接上并发盲写。
+
+### 3.5 Java / Kotlin
+
+```java
+import java.io.*;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+public class PauseDemo {
+    public static void main(String[] args) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", 18923);
+             BufferedReader in = new BufferedReader(
+                 new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+             Writer out = new OutputStreamWriter(
+                 socket.getOutputStream(), StandardCharsets.UTF_8)) {
+            for (String cmd : new String[]{"pause", "seek 30", "state pos"}) {
+                out.write(cmd + "\n");
+                out.flush();
+                System.out.println(cmd + " -> " + in.readLine());
+            }
+        }
+    }
+}
+```
+
+### 3.6 C#
+
+```csharp
+using System;
+using System.IO;
+using System.Net.Sockets;
+using System.Text;
+
+class PauseDemo {
+    static void Main() {
+        using (var client = new TcpClient("127.0.0.1", 18923))
+        using (var stream = client.GetStream())
+        using (var reader = new StreamReader(stream, Encoding.UTF8)) {
+            foreach (var cmd in new[] { "pause", "seek 30", "state pos" }) {
+                var bytes = Encoding.UTF8.GetBytes(cmd + "\n");
+                stream.Write(bytes, 0, bytes.Length);
+                Console.WriteLine(cmd + " -> " + reader.ReadLine());
+            }
+        }
+    }
+}
+```
+
+C# 要访问媒体层 C ABI 时可直接 P/Invoke，现成示例：
+`examples/media_csharp/MediaDemo.cs`（UTF-8 手工编组、回调保活都有）。
+
+### 3.7 Shell（bash `/dev/tcp`）
+
+```bash
+exec 3<>/dev/tcp/127.0.0.1/18923
+printf 'pause\n' >&3
+read -r reply <&3
+echo "$reply"
+exec 3<&-
+```
+
+---
+
+## 4. 行为与范围
+
+- **异步**：`OK` 只代表命令入队；不要用它判断 seek 已完成。需要确认时轮询 `state pos` 或等 `EVENT 3`。
+- **范围在解析层拒绝**：`volume` 超出 0..150、`speed` 超出 0.25..4、负数 `seek` 会直接返回 `ERR parse`，不会静默钳位。
+- **EOF 语义**：EOF 后 `paused=1`、`eof=1`；再 `play` 从 0 重播；EOF 后 `seek` 到中段再 `play` 从该处继续。
+- **next/prev**：只有宿主注册了媒体导航 handler 才有效（原生 jishi_player 宿主的 `src/main.cpp` 已注册）。headless 嵌入者要么自己用媒体层，要么不依赖这两个命令。
+- **截图位置**：播放器进程的当前工作目录。
+- **无鉴权**：IPC 只在本机回环地址/Unix socket 上，适合本机自动化；不要把它暴露到公网。
+- **命令队列**：队列满返回 `ERR full`，客户端应退避重试。
+
+---
+
+## 5. 进程内 C ABI（C / C++ / Rust FFI）
+
+### 5.1 库与头文件
+
+| 库 | Windows 产物 | Linux 产物 | 导出 |
+|---|---|---|---|
+| 渲染 + 播放内核 | `build-win/src/core/Release/mnp_render.dll` + `.lib` | `build/src/core/libmnp_render.so` | `mnp_render_*`、`mnp_player_*`、`mnp_ctl_*` |
+| 媒体层 | `build-win/Release/mnp_media.dll` | `build/src/core/libmnp_media.so` | `mnp_media_*` |
+
+头文件：
+
+- `include/control/mnp_render.h` — 嵌入渲染
+- `include/control/mnp_player.h` — 类型化播放控制/状态/事件
+- `include/control/mnp_control.h` — 底层 CommandBus 控制通道
+- `include/media/mnp_media.h` — 列表/历史/持久化
+
+Windows 上的 `mnp_render.dll` 依赖 FFmpeg/SDL 等 DLL，运行时把 `build-win/Release` 加入 `PATH` 或与应用同目录。注意：`build-win/Release/mnp_render.dll` 可能是旧副本，**以 `build-win/src/core/Release/` 下的为准**。
+
+### 5.2 C ABI 约定
+
+- 调用约定：Cdecl；函数名不做 C++ 修饰（头文件已 `extern "C"`）。
+- 字符串：UTF-8，以 NUL 结尾；输出缓冲由调用方提供。
+- 句柄不透明，只能通过对应 destroy 释放；不要跨 DLL 释放。
+- 所有控制函数线程安全；控制命令异步入队。
+- 调用前先校验版本：`mnp_player_version()` / `mnp_render_version()` / `mnp_media_version()`。
+
+### 5.3 类型化控制 API（`mnp_player.h`）
+
+| 函数 | 作用 |
+|---|---|
+| `mnp_player_default()` | 取进程内默认播放器（无需创建） |
+| `mnp_player_play/pause/toggle` | 控制播放 |
+| `mnp_player_seek(seconds)` / `seek_by(delta)` | 跳转 |
+| `mnp_player_set_volume(0..150)` / `set_speed(0.25..4)` | 音量/速度 |
+| `mnp_player_toggle_subtitle` / `next_subtitle_track` / `next_audio_track` | 字幕/音轨 |
+| `mnp_player_ab_loop` / `frame_step` / `screenshot` | 功能 |
+| `mnp_player_set_audio_device(name)` / `next_audio_device` | 音频设备 |
+| `mnp_player_quit` | 退出 |
+| `mnp_player_get_state(MnpPlayerState*)` | 即时状态快照 |
+| `mnp_player_poll_event(...)` | 非阻塞事件 |
+
+### 5.4 最小 C 示例
+
+```c
+#include <stdio.h>
+#include "control/mnp_player.h"
+
+int main(void) {
+    if (mnp_player_version() != MNP_PLAYER_ABI_VERSION) {
+        fprintf(stderr, "ABI mismatch\n");
+        return 1;
+    }
+    MnpPlayer* p = mnp_player_default();
+    if (!p) return 1;
+
+    mnp_player_pause(p);
+
+    MnpPlayerState st;
+    if (mnp_player_get_state(p, &st) == MNP_PLAYER_OK) {
+        printf("pos=%.3f dur=%.3f paused=%d eof=%d\n",
+               st.position, st.duration, st.paused, st.eof);
+    }
+    return 0;
+}
+```
+
+**重要**：这段代码只有在**当前进程里真的有一个引擎**时才有意义。`mnp_player_default()` 取的是进程内的默认 CommandBus；单独链接一个 `mnp_control` 库不会连到别的播放器进程。跨进程请用 IPC。
+
+### 5.5 嵌入渲染（自绘窗口）
+
+`mnp_render` 是 libmpv render API 的同款形态：引擎 headless 运行，你提供 GL 3.3 Core 上下文并逐帧绘制。
+
+```c
+// 宿主已有 current 的 GL 上下文
+mnp_render_gl_start_url(argv[1]);
+
+while (mnp_render_gl_running()) {
+    int rc = mnp_render_gl_render_frame(0, width, height);
+    if (rc == 1) {
+        // 你的窗口系统 swap（GLFW/SDL/Qt 各自的 swap）
+        mnp_render_gl_report_swap();
+    }
+    // 控制通过与上面相同的 mnp_player_* 完成
+}
+
+mnp_render_gl_stop();
+```
+
+规则：
+
+- `render_frame` 必须在**创建/持有 GL 上下文的那条线程**调用。返回 `-3` 表示当时没有 current 上下文（不再"假装画成功"，否则宿主回读到黑屏却拿到 `1`）；GLX/EGL 宿主都适用。
+- `rc=2` 表示同一帧不重绘，宿主可跳过 swap。
+- 状态优先用 `mnp_render_query_state("pos"/"dur"/"paused"/"eof"/"frame_ready"/"volume"/"speed"/"width"/"height")` 直读管线；`mnp_player_get_state` 也可用，但它是通用门面。
+  其中 **`frame_ready` 是起播就绪判据**（1=已有可画的第一帧，或纯音频流无视频可画；0=还不该 swap），不能用 `pos` 代替：headless 有音频时媒体钟会冻到宿主第一次真正呈现。
+- 上下文丢失/重建后调用 `mnp_render_gl_forget_context()`。
+- 解码/渲染路径看引擎的 `[DECODE]` 结论行：嵌入式引擎本身不画，`渲染=` 会写 `宿主GL(...)`；零拷贝 sink 在宿主上下文就绪后挂接，届时会补一行 `[DECODE] 路径更新`（如 `传输=零拷贝 GL interop`）。`mnp_render_gl_query_sink_caps` 在 EGL 宿主上同样可用。
+- 零拷贝 sink 细节见 `docs/KERNEL_API.md` 第 6 节。（曾随仓库附带完整 PySide6 宿主示例
+  `qt_remote/mnp_embedded.py`，已移除；按第 6 节接口自行实现宿主即可。）
+
+### 5.6 Rust FFI 提示
+
+没有随仓库维护的 Rust binding。推荐两条路：
+
+1. **IPC**（第 2、3 节）——零 FFI。
+2. `bindgen` 生成绑定：
+
+```bash
+bindgen include/control/mnp_player.h -- -Iinclude > src/mnp_player_sys.rs
+```
+
+然后链接 `mnp_render`（Linux `-lmnp_render`；Windows 用 `mnp_render.lib` 并把 DLL 放可执行文件旁）。C ABI 只包含 `extern "C"` 函数和普通结构体，没有 C++ 类型，Rust 可以直接调用；Rust 侧把对应结构体定义为 `#[repr(C)]` 即可，字符串按 UTF-8/NUL 结尾处理。
+
+### 5.7 其他语言的进程内绑定
+
+- C#：`DllImport` + `CallingConvention.Cdecl`，可参考 `examples/media_csharp/MediaDemo.cs`。
+- Java/Kotlin：JNA/JNI 均可，但仓库没有维护绑定；一般直接用 IPC 更快。
+- Go：`cgo` 可调 C ABI；一般用 IPC。
+- Node.js：`koffi`/`ffi-napi` 可调 C ABI；一般用 IPC。
+
+---
+
+## 6. 媒体层（播放列表）
+
+媒体层只回答“播什么、按什么顺序播”，不负责暂停/seek。
+
+### 6.1 独立进程 + 行协议
+
+```bat
+build-win\Release\mnp_media_service.exe --port 9190 --state D:\tmp\mnp_list.state
+```
+
+```bash
+./build/mnp_media_service --port 9190 --state /tmp/mnp_list.state
+```
+
+Python 客户端：
+
+```python
+import sys
+sys.path.insert(0, "python")
+from mnp_media_client import MediaClient
+
+with MediaClient(port=9190) as m:
+    m.add("/media/a.mkv")
+    m.add_titled("/media/b.mkv", "第二集")
+    print("count:", m.count(), "current:", m.current())
+    print("next index:", m.next())
+    print("title:", m.title(1))
+    m.save("/tmp/mnp_list.state")   # 可选
+```
+
+行协议命令：`PING VERSION ADD ADD_TITLED INSERT REMOVE CLEAR COUNT GET TITLE
+CURRENT SET_CURRENT NEXT PREV MOVE SORT SHUFFLE REPEAT POSITION SAVE LOAD
+LOAD_M3U QUIT`。成功返回 `OK ...`，失败返回 `ERR <code> <message>`。
+
+### 6.2 REST（只映射媒体层）
+
+```bash
+python python/mnp_media_rest.py --listen-port 9191 --service-port 9190
+```
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/list` | 列表 + current/repeat/position |
+| GET | `/current` | 当前项 |
+| GET | `/title/<i>` | 第 i 项标题 |
+| POST | `/add` | `{"url": "...", "title": "..."?}` |
+| POST | `/m3u` | `{"path": "..."}` |
+| POST | `/next` / `/prev` | 前后切 |
+| POST | `/repeat/<0\|1\|2>` | OFF/LIST/ONE |
+| POST | `/position/<秒>` | 保存恢复位置 |
+| PUT | `/current/<i>` | 设当前项 |
+| DELETE | `/items/<i>` | 删除条目 |
+| GET | `/health` | `{"ok": true}` |
+
+REST 只绑定 `127.0.0.1`，无鉴权、单线程；跨机使用需要自己加反向代理和鉴权。
+
+### 6.3 C ABI 协调器
+
+`mnp_media` 的 `mnp_media_coordinator_*` 把列表和“内核播放回调”接起来：宿主提供 `MnpMediaPlayFn(user, url)`，回调里调用你的播放入口（原生宿主调用 PlayerController，嵌入宿主调用 `mnp_render_gl_start_url`）。`on_eof` 推进下一曲；`repeat=ONE` 重播当前项。
+
+---
+
+## 7. 常见配方
+
+### 7.1 暂停/继续
+
+```python
+r.command("pause")   # 暂停
+r.command("play")    # 继续
+r.command("toggle")  # 切换
+```
+
+### 7.2 进度条
+
+```python
+pos = float(r.get_state("pos") or 0)
+dur = float(r.get_state("dur") or 0)
+```
+
+`dur=0` 表示直播/未知；此时不要画比例，显示“直播”或仅显示已播时间。
+
+### 7.3 事件循环
+
+```python
+while True:
+    ev = r.poll()          # 非阻塞：None 只表示本轮没有事件
+    if ev is None:
+        time.sleep(0.1)    # 轮询间隔，不要 break（事件可能稍后才到）
+        continue
+    event_id, arg, text = ev
+    if event_id == 4:      # EOF
+        ...                # 调媒体层切下一曲
+```
+
+### 7.4 音量/速度滑条
+
+```python
+r.command(f"volume {int(value)}")   # 0..150
+r.command(f"speed {value:.2f}")     # 0.25..4.0
+```
+
+### 7.5 字幕/音轨
+
+```python
+r.command("sub_toggle")   # 开关字幕
+r.command("sub_track")    # 循环下一条字幕轨
+r.command("audio_track")  # 循环下一条音轨
+```
+
+当前没有“列出所有轨道”的 IPC 命令；需要轨道列表/精确选择时，走 C ABI 或扩展 CommandBus。
+
+### 7.6 自动下一曲
+
+1. 用媒体层维护列表；
+2. 收到 `EOF` 后 `media.next()` 得到下一项 URL；
+3. 对外部播放器：停当前会话/用 `loadfile`/重启播放器打开新 URL（取决于宿主）；
+4. 对嵌入宿主：`mnp_render_gl_stop()` → `mnp_render_gl_start_url(next_url)`。
+
+原生 `jishi_player` 已经在宿主里接好了这条路，外部脚本通常不需要自己重开进程。
+
+---
+
+## 8. 排错
+
+| 现象 | 原因/处理 |
+|---|---|
+| `ConnectionRefusedError` | 播放器没带 `MNP_IPC_PORT`/`MNP_IPC_SOCK` 启动，或端口不一致 |
+| `command()` 返回 `False` | 应答不是 `OK`（任意 `ERR ...`）。要区分原因用 `request()` 拿原始应答（`ERR arg`/`ERR parse`/`ERR full`） |
+| `get_state()` 返回 `None` | key 拼错（`ERR unknown`）或该 key 当前取不到；连接断开不会返回 `None`，而是抛 `ConnectionError` |
+| seek 后 `pos` 没立刻变 | 命令异步；轮询 `pos` 或等 `EVENT 3` |
+| 日志中文乱码 | 控制台不是 UTF-8：Windows 先 `chcp 65001` |
+| `MnpControl` 在 Windows 加载失败 | 该封装只找 `libmnp_control.so`（Linux 构建）；Windows 请用 IPC 或 `mnp_render.dll` |
+| 双击 exe 后看不到日志/一闪而过 | 原生播放器没有后台日志文件；从 cmd/PowerShell 启动，或设 `MNP_LOG_FILE` 落盘 |
+
+---
+
+## 9. 与 mpv 的对照
+
+mpv 的公开资料形态：
+
+- 用户/命令/属性/JSON IPC 手册：`https://mpv.io/manual/master/`（HTML，无官方 PDF，可浏览器打印）
+- C API：`libmpv` 的 `include/mpv/client.h`（Doxygen 注释；仓库内 `DOCS/client-api-changes.rst` 记录变更）
+- 第三方绑定：Python `python-mpv`、Rust `libmpv-rs`、Go `mpvipc` 等，均为社区维护
+
+对应关系：
+
+| mpv | MyNextPlayer |
+|---|---|
+| `--input-ipc-server=/tmp/mpvsocket` | `MNP_IPC_SOCK=/tmp/mnp.sock` 或 `MNP_IPC_PORT=...` |
+| JSON IPC `{"command":["set_property","pause",true]}` | 行文本 `pause` |
+| `get_property time-pos` | `state pos` |
+| `observe_property` / 事件 | `poll` 拉取事件 |
+| libmpv `mpv_command` / `mpv_get_property` | `mnp_player_*` / `mnp_ctl_*` |
+| libmpv render API | `mnp_render_gl_*` |
+| 内建播放列表 | 独立媒体层 `mnp_media`（内核刻意不持有列表） |
+
+差异：mpv 的 IPC 是 JSON、能力更全；本项目是行文本，胜在实现简单、任何语言几行 socket 就能接。需要 JSON 时在客户端包一层即可。
+
+---
+
+## 10. 版本与契约
+
+- 各库都有 `*_version()`；调用方启动时校验，不匹配直接拒绝。
+- 只允许追加函数/结构体尾部字段；不改变已有函数语义、错误码、句柄生命周期。
+- 破坏性变更必须升 ABI 版本，并保留一版迁移说明。
+- 完整符号与边界：`include/control/*.h`、`include/media/mnp_media.h`；
+  边界门禁见 `bench/verify_kernel_boundary.py`；内核分层说明见 `docs/KERNEL_API.md`。

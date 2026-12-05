@@ -1,0 +1,319 @@
+// 跨进程控制通道实现（非阻塞，主线程 tick 驱动）
+#include "mnp_ipc.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using SockLen = int;
+#define MNPSOCK_INVALID INVALID_SOCKET
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+using SockLen = socklen_t;
+#define MNPSOCK_INVALID (-1)
+#endif
+
+extern "C" {
+#include "control/mnp_control.h"
+}
+
+#include "util/log.h"
+
+namespace jishi {
+namespace control {
+
+namespace {
+
+// 单行上限：无换行的超长输入直接断开，避免接收缓冲无界增长。
+constexpr size_t kMaxLineBytes = 64 * 1024;
+constexpr size_t kMaxPendingOutputBytes = 256 * 1024;
+
+void setNonBlock(int fd) {
+#ifdef _WIN32
+    u_long mode = 1;
+    ioctlsocket((SOCKET)fd, FIONBIO, &mode);
+#else
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+#endif
+}
+
+void closeFd(int fd) {
+    if (fd < 0) return;
+#ifdef _WIN32
+    closesocket((SOCKET)fd);
+#else
+    ::close(fd);
+#endif
+}
+
+}  // namespace
+
+IpcServer::~IpcServer() {
+    stop();
+}
+
+bool IpcServer::start(uint16_t port, const std::string& unix_path) {
+    if (port == 0 && unix_path.empty()) {
+        return false;  // 未配置 → 不启用
+    }
+#ifdef _WIN32
+    if (!unix_path.empty()) return false;  // Windows 走 TCP
+    WSADATA wsa;
+    static bool wsa_init = false;
+    if (!wsa_init) { WSAStartup(MAKEWORD(2, 2), &wsa); wsa_init = true; }
+#endif
+
+    if (!unix_path.empty()) {
+#ifndef _WIN32
+        ::unlink(unix_path.c_str());
+        int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return false;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", unix_path.c_str());
+        if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0 ||
+            ::listen(fd, 8) != 0) {
+            closeFd(fd);
+            return false;
+        }
+        // 仅属主可连接：Unix socket 的访问控制就看文件权限，而目录可能是 /tmp
+        // 这类共享位置（umask 不保证）。TCP 分支仍只绑 127.0.0.1，按
+        // "同用户本机进程"信任模型使用，不引入会破坏既有客户端的 token 握手。
+        ::chmod(unix_path.c_str(), 0600);
+        setNonBlock(fd);
+        listen_fd_ = fd;
+        unix_path_ = unix_path;
+        MNP_LOGI_OUT("IPC", "listen.ready socket=unix path=%s", unix_path.c_str());
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    int fd = (int)::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);  // 仅本机
+    addr.sin_port = ::htons(port);
+    if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0 || ::listen(fd, 8) != 0) {
+        closeFd(fd);
+        return false;
+    }
+    setNonBlock(fd);
+    listen_fd_ = fd;
+    port_ = port;
+    MNP_LOGI_OUT("IPC", "listen.ready host=127.0.0.1 port=%u", (unsigned)port);
+    return true;
+}
+
+void IpcServer::stop() {
+    for (const auto& client : clients_) closeFd(client.fd);
+    clients_.clear();
+    if (listen_fd_ >= 0) {
+        closeFd(listen_fd_);
+        listen_fd_ = -1;
+    }
+#ifndef _WIN32
+    if (!unix_path_.empty()) ::unlink(unix_path_.c_str());
+#endif
+}
+
+void IpcServer::acceptNew() {
+    if (listen_fd_ < 0) return;
+    for (int i = 0; i < 8; i++) {  // 每轮最多接 8 个，防饿死主循环
+        int c = (int)::accept(listen_fd_, nullptr, nullptr);
+        if (c < 0) break;
+        setNonBlock(c);
+        clients_.push_back({c, {}, {}});
+    }
+}
+
+void IpcServer::dropClient(int fd) {
+    for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+        if (it->fd == fd) {
+            clients_.erase(it);
+            break;
+        }
+    }
+    closeFd(fd);
+}
+
+void IpcServer::queueReply(int fd, const std::string& reply) {
+    // 先标记、跳出迭代后再统一清理：旧写法在 range-for 内 dropClient(fd)
+    // 直接 erase 当前元素，虽因紧随其后的 return 侥幸安全，但任何后续改动
+    // 都会踩到失效迭代器。这里把"追加"和"摘除"分成两步。
+    bool overflow = false;
+    for (auto& client : clients_) {
+        if (client.fd != fd) continue;
+        client.output += reply;
+        if (client.output.empty() || client.output.back() != '\n') {
+            client.output.push_back('\n');
+        }
+        overflow = client.output.size() > kMaxPendingOutputBytes;
+        break;
+    }
+    if (overflow) dropClient(fd);
+}
+
+bool IpcServer::flushClient(int fd) {
+    for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+        if (it->fd != fd) continue;
+        while (!it->output.empty()) {
+#ifdef _WIN32
+            int n = ::send((SOCKET)fd, it->output.data(),
+                           (int)std::min<size_t>(it->output.size(), 64 * 1024), 0);
+            if (n > 0) {
+                it->output.erase(0, (size_t)n);
+                continue;
+            }
+            if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) return true;
+#else
+            ssize_t n = ::send(fd, it->output.data(),
+                               std::min<size_t>(it->output.size(), 64 * 1024), MSG_NOSIGNAL);
+            if (n > 0) {
+                it->output.erase(0, (size_t)n);
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                return true;
+            }
+#endif
+            clients_.erase(it);
+            closeFd(fd);
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+std::string IpcServer::handleLine(const std::string& line) {
+    if (line.empty()) return "ERR empty";
+    if (line.rfind("state ", 0) == 0) {
+        std::string key = line.substr(6);
+        char buf[256];
+        int n = mnp_ctl_get_state(mnp_ctl_default(), key.c_str(), buf, sizeof(buf));
+        return n > 0 ? std::string(buf) : "ERR unknown";
+    }
+    if (line.rfind("set ", 0) == 0) {
+        size_t sp = line.find(' ', 4);
+        if (sp == std::string::npos) return "ERR arg";
+        std::string key = line.substr(4, sp - 4);
+        std::string val = line.substr(sp + 1);
+        return mnp_ctl_set_state(mnp_ctl_default(), key.c_str(), val.c_str()) == 0
+                   ? "OK" : "ERR set";
+    }
+    if (line == "poll") {
+        int ev = 0;
+        double arg = 0.0;
+        char sbuf[256];
+        if (mnp_ctl_poll(mnp_ctl_default(), &ev, &arg, sbuf, sizeof(sbuf)) == 1) {
+            char out[320];
+            std::snprintf(out, sizeof(out), "EVENT %d %.6f %s", ev, arg, sbuf);
+            return std::string(out);
+        }
+        return "NONE";
+    }
+    // 其余按命令文本投递（返回码区分：0 ok / -1 arg / -2 parse / -3 full）
+    int rc = mnp_ctl_command(mnp_ctl_default(), line.c_str());
+    if (rc == 0) return "OK";
+    if (rc == -1) return "ERR arg";
+    if (rc == -3) return "ERR full";
+    return "ERR parse";
+}
+
+void IpcServer::service(int fd) {
+    char buf[1024];
+    for (;;) {
+#ifdef _WIN32
+        int n = ::recv((SOCKET)fd, buf, sizeof(buf), 0);
+#else
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+#endif
+        if (n > 0) {
+            auto client = std::find_if(clients_.begin(), clients_.end(),
+                                       [fd](const Client& c) { return c.fd == fd; });
+            if (client == clients_.end()) return;
+            client->input.append(buf, (size_t)n);
+            if (client->input.size() > kMaxLineBytes) {
+                dropClient(fd);
+                return;
+            }
+            size_t pos;
+            while ((pos = client->input.find('\n')) != std::string::npos) {
+                std::string line = client->input.substr(0, pos);
+                client->input.erase(0, pos + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                queueReply(fd, handleLine(line));
+                if (std::none_of(clients_.begin(), clients_.end(),
+                                 [fd](const Client& c) { return c.fd == fd; })) {
+                    return;
+                }
+            }
+            continue;
+        }
+        if (n == 0) {
+            dropClient(fd);
+            return;
+        }
+#ifdef _WIN32
+        if (WSAGetLastError() == WSAEWOULDBLOCK) break;
+#else
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+#endif
+        dropClient(fd);
+        return;
+    }
+    flushClient(fd);
+}
+
+void IpcServer::tick() {
+    acceptNew();
+    if (clients_.empty() || listen_fd_ < 0) return;
+
+#ifndef _WIN32
+    std::vector<pollfd> pfds;
+    pfds.reserve(clients_.size());
+    for (const auto& client : clients_) {
+        pollfd p{};
+        p.fd = client.fd;
+        p.events = POLLIN | (client.output.empty() ? 0 : POLLOUT);
+        pfds.push_back(p);
+    }
+    if (::poll(pfds.data(), pfds.size(), 0) <= 0) return;
+    for (size_t i = 0; i < pfds.size(); i++) {
+        if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+            service(pfds[i].fd);
+        } else if (pfds[i].revents & POLLOUT) {
+            flushClient(pfds[i].fd);
+        }
+    }
+#else
+    std::vector<int> snapshot;
+    snapshot.reserve(clients_.size());
+    for (const auto& client : clients_) snapshot.push_back(client.fd);
+    for (int fd : snapshot) {
+        service(fd);
+        flushClient(fd);
+    }
+#endif
+}
+
+}  // namespace control
+}  // namespace jishi

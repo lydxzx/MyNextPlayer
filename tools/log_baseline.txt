@@ -1,0 +1,20 @@
+# 日志契约基线（只减不增）。生成：python tools/check_logs.py --write-baseline
+# budget_unique=0
+# 修好的条目请删除；新增违规必须改代码，不许追加到本文件。
+# 格式：<path>|<rule>|<字面量>   或   <path>|log.endl|n=<计数>   或   <path>|log.bare|n=<计数>
+include/audio/AudioOutput.h|log.bare|n=1
+include/pipeline/startup_probe.h|log.bare|n=1
+include/util/log.h|log.bare|n=3
+src/core/config/config.cpp|log.bare|n=2
+src/main.cpp|log.bare|n=42
+src/pipeline/diag_ring.cpp|log.bare|n=6
+src/render/renderer.cpp|log.bare|n=1
+src/video/out/d3d11_overlay.cpp|log.bare|n=1
+src/video/out/d3d11_selftest.cpp|log.bare|n=12
+src/video/out/example_usage.c|log.bare|n=2
+src/video/out/gl_renderer.c|log.bare|n=1
+src/video/out/gl_video_pass.c|log.bare|n=1
+src/video/out/present_sync.cpp|log.bare|n=2
+src/video/out/vk_renderer.c|log.bare|n=1
+src/video/out/vk_renderer_internal.h|log.bare|n=1
+src/video/out/win_vsync_trace.cpp|log.bare|n=11

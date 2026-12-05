@@ -1,0 +1,409 @@
+// 【媒体层】独立进程：把 MnpMediaList 通过 127.0.0.1 行协议暴露给任意语言前端。
+// 媒体层不依赖内核/FFmpeg/GL；宿主（Qt/C#/脚本）只发文本命令，拿回列表状态。
+#include "media/mnp_media.h"
+#include "core/config/mnp_env.h"
+#include "util/log.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using SockLen = int;
+#define MNP_INVALID_SOCKET INVALID_SOCKET
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using SockLen = socklen_t;
+#define MNP_INVALID_SOCKET (-1)
+#endif
+
+namespace {
+
+constexpr int kLineMax = 65536;
+
+void closeSocket(int fd) {
+#ifdef _WIN32
+    closesocket((SOCKET)fd);
+#else
+    ::close(fd);
+#endif
+}
+
+bool sendAll(int fd, const std::string& text) {
+    size_t off = 0;
+    while (off < text.size()) {
+#ifdef _WIN32
+        int n = ::send((SOCKET)fd, text.data() + off, (int)(text.size() - off), 0);
+#else
+        ssize_t n = ::send(fd, text.data() + off, text.size() - off, MSG_NOSIGNAL);
+#endif
+        if (n <= 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+void reply(int fd, const std::string& line) {
+    sendAll(fd, line + "\n");
+}
+
+bool parseInt(const std::string& s, long* out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    long v = std::strtol(s.c_str(), &end, 10);
+    if (errno != 0 || !end || *end != '\0') return false;
+    *out = v;
+    return true;
+}
+
+bool parseDouble(const std::string& s, double* out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    if (errno != 0 || !end || *end != '\0') return false;
+    *out = v;
+    return true;
+}
+
+std::string restAfterSpace(const std::string& line, size_t pos) {
+    size_t i = pos;
+    while (i < line.size() && line[i] == ' ') ++i;
+    return line.substr(i);
+}
+
+std::string escapeField(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '\t': out += "\\t"; break;
+            case '\r': out += "\\r"; break;
+            case '\n': out += "\\n"; break;
+            default: out += c; break;
+        }
+    }
+    return out;
+}
+
+struct Session {
+    MnpMediaList* list = nullptr;
+    std::string state_path;
+};
+
+void persist(const Session& s) {
+    if (s.state_path.empty()) return;
+    int rc = mnp_media_save(s.list, s.state_path.c_str());
+    if (rc != MNP_MEDIA_OK) {
+        MNP_LOGE_ERR("Media", "state.save_failed rc=%d path=%s", rc,
+                     s.state_path.c_str());
+    }
+}
+
+// 返回 false 表示客户端请求退出服务。
+bool handleLine(Session& s, int fd, const std::string& raw) {
+    std::string line = raw;
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    if (line.empty()) return true;
+
+    const size_t sp = line.find(' ');
+    const std::string cmd = line.substr(0, sp);
+    const std::string arg = (sp == std::string::npos) ? std::string() : line.substr(sp + 1);
+
+    auto intArg = [&](long* v) {
+        return parseInt(arg, v) ? true : (reply(fd, "ERR -1 invalid index"), false);
+    };
+
+    if (cmd == "PING") {
+        reply(fd, "OK PONG");
+    } else if (cmd == "VERSION") {
+        reply(fd, "OK " + std::to_string(mnp_media_version()));
+    } else if (cmd == "ADD") {
+        if (arg.empty()) { reply(fd, "ERR -1 empty url"); return true; }
+        int idx = mnp_media_add(s.list, arg.c_str());
+        if (idx < 0) { reply(fd, "ERR " + std::to_string(idx) + " add failed"); return true; }
+        persist(s);
+        reply(fd, "OK " + std::to_string(idx));
+    } else if (cmd == "ADD_TITLED") {
+        const size_t tab = arg.find('\t');
+        if (tab == std::string::npos || tab + 1 >= arg.size()) {
+            reply(fd, "ERR -1 usage: ADD_TITLED <title>\\t<url>");
+            return true;
+        }
+        const std::string title = arg.substr(0, tab);
+        const std::string url = arg.substr(tab + 1);
+        int idx = mnp_media_add_titled(s.list, url.c_str(), title.c_str());
+        if (idx < 0) { reply(fd, "ERR " + std::to_string(idx) + " add failed"); return true; }
+        persist(s);
+        reply(fd, "OK " + std::to_string(idx));
+    } else if (cmd == "INSERT") {
+        const size_t sep = arg.find(' ');
+        long idx = 0;
+        if (sep == std::string::npos || !parseInt(arg.substr(0, sep), &idx)) {
+            reply(fd, "ERR -1 usage: INSERT <index> <url>");
+            return true;
+        }
+        std::string url = restAfterSpace(arg, sep);
+        if (url.empty()) { reply(fd, "ERR -1 empty url"); return true; }
+        int rc = mnp_media_insert(s.list, (int)idx, url.c_str());
+        if (rc < 0) { reply(fd, "ERR " + std::to_string(rc) + " insert failed"); return true; }
+        persist(s);
+        reply(fd, "OK " + std::to_string(rc));
+    } else if (cmd == "REMOVE") {
+        long idx = 0; if (!intArg(&idx)) return true;
+        int rc = mnp_media_remove(s.list, (int)idx);
+        if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " remove failed"); return true; }
+        persist(s);
+        reply(fd, "OK");
+    } else if (cmd == "CLEAR") {
+        int rc = mnp_media_clear(s.list);
+        persist(s);
+        reply(fd, rc == MNP_MEDIA_OK ? "OK" : "ERR " + std::to_string(rc) + " clear failed");
+    } else if (cmd == "COUNT") {
+        reply(fd, "OK " + std::to_string(mnp_media_count(s.list)));
+    } else if (cmd == "SNAPSHOT") {
+        char buf[kLineMax];
+        std::snprintf(buf, sizeof(buf), "OK SNAP %d %d %d %.6f",
+                      mnp_media_count(s.list), mnp_media_current(s.list),
+                      mnp_media_get_repeat(s.list), mnp_media_position(s.list));
+        reply(fd, buf);
+        const int count = mnp_media_count(s.list);
+        for (int i = 0; i < count; ++i) {
+            char url[kLineMax] = {0};
+            char title[kLineMax] = {0};
+            mnp_media_get(s.list, i, url, sizeof(url));
+            mnp_media_get_title(s.list, i, title, sizeof(title));
+            reply(fd, "ITEM " + std::to_string(i) + "\t" +
+                         escapeField(url) + "\t" + escapeField(title));
+        }
+        reply(fd, "END");
+    } else if (cmd == "TITLE") {
+        long idx = 0; if (!intArg(&idx)) return true;
+        char buf[kLineMax] = {0};
+        int n = mnp_media_get_title(s.list, (int)idx, buf, sizeof(buf));
+        if (n < 0) reply(fd, "ERR " + std::to_string(n) + " title failed");
+        else reply(fd, std::string("OK ") + buf);
+    } else if (cmd == "GET") {
+        long idx = 0; if (!intArg(&idx)) return true;
+        char buf[kLineMax] = {0};
+        int n = mnp_media_get(s.list, (int)idx, buf, sizeof(buf));
+        if (n < 0) reply(fd, "ERR " + std::to_string(n) + " get failed");
+        else reply(fd, std::string("OK ") + buf);
+    } else if (cmd == "CURRENT") {
+        reply(fd, "OK " + std::to_string(mnp_media_current(s.list)));
+    } else if (cmd == "SET_CURRENT") {
+        long idx = 0; if (!intArg(&idx)) return true;
+        int rc = mnp_media_set_current(s.list, (int)idx);
+        if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " set_current failed"); return true; }
+        persist(s);
+        reply(fd, "OK");
+    } else if (cmd == "NEXT" || cmd == "PREV") {
+        int idx = (cmd == "NEXT") ? mnp_media_next(s.list) : mnp_media_prev(s.list);
+        if (idx >= 0) persist(s);
+        reply(fd, "OK " + std::to_string(idx));
+    } else if (cmd == "MOVE") {
+        const size_t sep = arg.find(' ');
+        long from = 0, to = 0;
+        if (sep == std::string::npos || !parseInt(arg.substr(0, sep), &from) ||
+            !parseInt(restAfterSpace(arg, sep), &to)) {
+            reply(fd, "ERR -1 usage: MOVE <from> <to>");
+            return true;
+        }
+        int rc = mnp_media_move(s.list, (int)from, (int)to);
+        if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " move failed"); return true; }
+        persist(s);
+        reply(fd, "OK");
+    } else if (cmd == "SORT") {
+        int rc = mnp_media_sort(s.list);
+        if (rc == MNP_MEDIA_OK) persist(s);
+        reply(fd, rc == MNP_MEDIA_OK ? "OK" : "ERR " + std::to_string(rc) + " sort failed");
+    } else if (cmd == "SHUFFLE") {
+        long seed = (long)std::time(nullptr);
+        if (!arg.empty() && !parseInt(arg, &seed)) {
+            reply(fd, "ERR -1 invalid seed");
+            return true;
+        }
+        int rc = mnp_media_shuffle(s.list, (unsigned int)seed);
+        if (rc == MNP_MEDIA_OK) persist(s);
+        reply(fd, rc == MNP_MEDIA_OK ? "OK" : "ERR " + std::to_string(rc) + " shuffle failed");
+    } else if (cmd == "REPEAT") {
+        if (arg.empty()) {
+            reply(fd, "OK " + std::to_string(mnp_media_get_repeat(s.list)));
+            return true;
+        }
+        long mode = 0;
+        if (!parseInt(arg, &mode)) { reply(fd, "ERR -1 usage: REPEAT <0|1|2>"); return true; }
+        int rc = mnp_media_set_repeat(s.list, (int)mode);
+        if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " repeat failed"); return true; }
+        persist(s);
+        reply(fd, "OK");
+    } else if (cmd == "POSITION") {
+        if (arg.empty()) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.6f", mnp_media_position(s.list));
+            reply(fd, std::string("OK ") + buf);
+        } else {
+            double sec = 0.0;
+            if (!parseDouble(arg, &sec)) { reply(fd, "ERR -1 invalid position"); return true; }
+            int rc = mnp_media_set_position(s.list, sec);
+            if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " position failed"); return true; }
+            persist(s);
+            reply(fd, "OK");
+        }
+    } else if (cmd == "SAVE") {
+        const std::string path = arg.empty() ? s.state_path : arg;
+        if (path.empty()) { reply(fd, "ERR -1 no path"); return true; }
+        int rc = mnp_media_save(s.list, path.c_str());
+        reply(fd, rc == MNP_MEDIA_OK ? "OK" : "ERR " + std::to_string(rc) + " save failed");
+    } else if (cmd == "LOAD") {
+        if (arg.empty()) { reply(fd, "ERR -1 no path"); return true; }
+        int rc = mnp_media_load(s.list, arg.c_str());
+        if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " load failed"); return true; }
+        persist(s);
+        reply(fd, "OK " + std::to_string(mnp_media_count(s.list)));
+    } else if (cmd == "LOAD_M3U") {
+        if (arg.empty()) { reply(fd, "ERR -1 no path"); return true; }
+        int rc = mnp_media_load_m3u(s.list, arg.c_str());
+        if (rc < 0) { reply(fd, "ERR " + std::to_string(rc) + " load_m3u failed"); return true; }
+        persist(s);
+        reply(fd, "OK " + std::to_string(rc));
+    } else if (cmd == "QUIT") {
+        reply(fd, "OK BYE");
+        return false;
+    } else if (cmd == "HELP") {
+        reply(fd, "OK PING VERSION ADD ADD_TITLED INSERT REMOVE CLEAR COUNT SNAPSHOT GET TITLE CURRENT "
+                  "SET_CURRENT NEXT PREV MOVE SORT SHUFFLE REPEAT POSITION SAVE LOAD "
+                  "LOAD_M3U QUIT");
+    } else {
+        reply(fd, "ERR -1 unknown command");
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        MNP_LOGE_ERR("Media", "wsastartup.failed");
+        return 1;
+    }
+#endif
+
+    int port = 0;
+    const char* env_port = mnp_env("MNP_MEDIA_PORT");
+    if (env_port && *env_port) port = std::atoi(env_port);
+    std::string state_path;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--port" && i + 1 < argc) {
+            port = std::atoi(argv[++i]);
+        } else if (a == "--state" && i + 1 < argc) {
+            state_path = argv[++i];
+        } else {
+            MNP_LOGE_ERR("Media", "usage argv0=%s args=--port N,--state FILE env=MNP_MEDIA_PORT",
+                         argv[0]);
+            return 2;
+        }
+    }
+
+    MnpMediaList* list = mnp_media_create();
+    if (!list) {
+        MNP_LOGE_ERR("Media", "list.create_failed");
+        return 1;
+    }
+
+    Session session;
+    session.list = list;
+    session.state_path = state_path;
+    if (!state_path.empty()) {
+        int rc = mnp_media_load(list, state_path.c_str());
+        MNP_LOGI_OUT("Media", "state.load rc=%d count=%d path=%s", rc,
+                     mnp_media_count(list), state_path.c_str());
+    }
+
+    int server = (int)socket(AF_INET, SOCK_STREAM, 0);
+    if (server == (int)MNP_INVALID_SOCKET) {
+        MNP_LOGE_ERR("Media", "socket.create_failed");
+        mnp_media_destroy(list);
+        return 1;
+    }
+    int one = 1;
+    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(server, (sockaddr*)&addr, sizeof(addr)) != 0) {
+        MNP_LOGE_ERR("Media", "bind.failed host=127.0.0.1 port=%d", port);
+        closeSocket(server);
+        mnp_media_destroy(list);
+        return 1;
+    }
+    if (listen(server, 4) != 0) {
+        MNP_LOGE_ERR("Media", "listen.failed backlog=4");
+        closeSocket(server);
+        mnp_media_destroy(list);
+        return 1;
+    }
+    SockLen alen = sizeof(addr);
+    if (getsockname(server, (sockaddr*)&addr, &alen) == 0) {
+        port = ntohs(addr.sin_port);
+    }
+    MNP_LOGI_OUT("Media", "listen.ready host=127.0.0.1 port=%d count=%d", port,
+                 mnp_media_count(list));
+
+    bool running = true;
+    while (running) {
+        int client = (int)accept(server, nullptr, nullptr);
+        if (client == (int)MNP_INVALID_SOCKET) continue;
+        std::string pending;
+        char chunk[4096];
+        bool client_open = true;
+        while (client_open) {
+#ifdef _WIN32
+            int n = ::recv((SOCKET)client, chunk, sizeof(chunk), 0);
+#else
+            ssize_t n = ::recv(client, chunk, sizeof(chunk), 0);
+#endif
+            if (n <= 0) break;
+            pending.append(chunk, (size_t)n);
+            size_t nl = 0;
+            while ((nl = pending.find('\n')) != std::string::npos) {
+                std::string line = pending.substr(0, nl);
+                pending.erase(0, nl + 1);
+                if (line.size() > kLineMax) {
+                    reply(client, "ERR -1 line too long");
+                    continue;
+                }
+                if (!handleLine(session, client, line)) {
+                    running = false;
+                    client_open = false;
+                    break;
+                }
+            }
+        }
+        closeSocket(client);
+        if (running) persist(session);
+    }
+
+    closeSocket(server);
+    if (!state_path.empty()) persist(session);
+    mnp_media_destroy(list);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
+}

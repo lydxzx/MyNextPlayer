@@ -1,0 +1,7 @@
+# 统一行尾（复审 §18.3）：仓库存 LF，Windows 脚本保持 CRLF。
+# 第三方源码保持原样（-text），避免 vendor 目录被归一化。
+* text=auto eol=lf
+third_party/** -text
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

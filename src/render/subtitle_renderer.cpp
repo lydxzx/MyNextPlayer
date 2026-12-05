@@ -1,0 +1,711 @@
+#include "subtitle_renderer.h"
+#include "core/config/mnp_env.h"
+#include "util/log.h"
+#include "render/render_backend.h"  // "哪个后端在合成"的唯一判据
+#include "pipeline/startup_probe.h"  // 【启动分段计时】字体栈初始化细分
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <cstring>
+#include <cstdlib>
+#include <cmath>
+#include <chrono>
+#include "core/config/config.h"  // 样式覆盖 config 兜底
+#include "core/embedded_font.h"  // 图标字形兜底字体（构建期内嵌，不读外部 .ttf）
+
+extern "C" {
+    #include <SDL2/SDL.h>
+}
+
+namespace {
+
+// OSD 图标（▶ ▮ ×）此前在 Windows 上由 DirectWrite 回退到 Segoe UI Symbol，
+// 字形与 Linux 的 DejaVu Serif 不同（▮ 更矮更宽，观感偏大）。这里把 DejaVu Serif
+// 在构建期编进二进制、经 libass 内存字体注入，两平台共用同一套字形。
+//
+// 字体来源优先级：
+//   1) 用户显式覆盖：MNP_OSD_ICON_FONT 指到一个 .ttf 才读盘（仅此一处允许外部文件）；
+//   2) 构建期内嵌字节（默认，唯一需要保证的路径）。
+// 已删除 exe 同目录 fonts/、源码树 assets/、系统 dejavu 目录这些"按相对路径找"的
+// 候选——那些会让"删掉字体文件后的行为"取决于环境，无法作为兜底判据。
+std::vector<char> loadOsdFontBytes(std::string* source) {
+    if (const char* env = mnp_env("MNP_OSD_ICON_FONT")) {
+        std::ifstream f(env, std::ios::binary | std::ios::ate);
+        if (f.good() && f.tellg() > 0) {
+            const std::streamsize size = f.tellg();
+            std::vector<char> data(static_cast<size_t>(size));
+            f.seekg(0);
+            if (f.read(data.data(), size)) {
+                *source = env;
+                return data;
+            }
+        }
+    }
+    const unsigned char* bytes = jishi::font::embeddedFontData();
+    const std::size_t size = jishi::font::embeddedFontSize();
+    if (bytes && size > 0) {
+        *source = "embedded";
+        return std::vector<char>(bytes, bytes + size);
+    }
+    source->clear();
+    return {};
+}
+
+}  // namespace
+
+namespace jishi { namespace render {
+
+SubtitleRenderer::SubtitleRenderer() {
+    // 初始化所有指针为 nullptr
+    osd_bitmap_data_ = nullptr;
+    osd_bitmap_back_ = nullptr;
+    osd_bitmap_capacity_ = 0;
+    subtitle_texture_ = nullptr;
+    osd_texture_ = nullptr;
+    play_texture_ = nullptr;
+    pause_texture_ = nullptr;
+    mute_texture_ = nullptr;
+    time_texture_ = nullptr;
+    sdl_renderer_ = nullptr;
+    ass_library_ = nullptr;
+    ass_renderer_ = nullptr;
+    subtitle_track_ = nullptr;
+    osd_track_ = nullptr;
+    
+    // 初始化数组
+    for (int i = 0; i < MAX_VOLUME_LEVELS; i++) {
+        volume_textures_[i] = nullptr;
+    }
+}
+
+SubtitleRenderer::~SubtitleRenderer() {
+    // 异步预初始化可能还在跑：std::async 的 future 析构会等待，
+    // 但必须先显式等，避免 cleanup() 先释放它正在用的 libass 对象。
+    if (pre_init_future_.valid()) pre_init_future_.wait();
+    cleanup();
+}
+
+bool SubtitleRenderer::init(int width, int height) {
+    // 懒加载：仅记录尺寸。libass/FreeType 初始化与 OSD 预渲染
+    // （含 fontconfig 字体匹配，冷启耗时大头）延迟到首次真正需要时执行，
+    // 使 load() 路径不再阻塞，解码管线可更早启动（冷启到首帧受益）。
+    video_width_ = width;
+    video_height_ = height;
+    initialized_ = false;
+    return true;
+}
+
+// 懒加载：幂等的重初始化（load() 不再调用，首帧/首次用字幕时才跑）
+bool SubtitleRenderer::ensureInitialized() {
+    if (pre_init_future_.valid()) {
+        return pre_init_future_.get();   // 等异步预初始化（只取一次）
+    }
+    return doEnsureInitialized();
+}
+
+void SubtitleRenderer::preInitAsync() {
+    if (initialized_ || pre_init_future_.valid()) return;
+    pre_init_future_ = std::async(std::launch::async,
+                                  [this] { return doEnsureInitialized(); });
+}
+
+bool SubtitleRenderer::doEnsureInitialized() {
+    if (initialized_) {
+        return ass_renderer_ != nullptr;
+    }
+    // 【启动分段计时】字体栈初始化细分（一次性）
+    mnpStartupProbeTick("ass_init_enter");
+    
+    // 初始化 libass 库
+    ass_library_ = ass_library_init();
+    if (!ass_library_) {
+        MNP_LOGE_ERR("Subtitle", "ass.library_init_failed");
+        return false;
+    }
+    
+    // 设置消息回调（可选）
+    ass_set_message_cb(ass_library_, [](int level, const char* fmt, va_list args, void* data) {
+        // 可以在此处理 libass 日志
+    }, nullptr);
+    
+    // OSD 图标字体：内嵌的 DejaVu Serif 注入 libass 后，图标行用 {\fnDejaVu Serif}，
+    // 不再依赖平台字体回退（Windows 的 Segoe UI Symbol 字形与 Linux 不一致）。
+    // 系统字体仍在字幕/普通文本上优先——只有图标行显式点名这个字族。
+    std::string osd_font_source;
+    std::vector<char> osd_font_data = loadOsdFontBytes(&osd_font_source);
+    if (!osd_font_data.empty()) {
+        ass_add_font(ass_library_, "DejaVuSerif.ttf", osd_font_data.data(),
+                     static_cast<int>(osd_font_data.size()));
+        MNP_LOGD_STREAM_OUT("Subtitle", "OSD icon font: " << osd_font_source
+                            << " (" << osd_font_data.size() << " bytes)");
+    } else {
+        MNP_LOGW_ERR("Subtitle", "osd.font_missing reason=not_embedded action=system_font_fallback");
+    }
+    
+    // 初始化渲染器
+    ass_renderer_ = ass_renderer_init(ass_library_);
+    if (!ass_renderer_) {
+        MNP_LOGE_ERR("Subtitle", "ass.renderer_init_failed");
+        return false;
+    }
+    
+    // 配置渲染器
+    applySubtitleFrame();   /* 字幕坐标系与 OSD 的窗口坐标系分家，见 setSubtitleFrameSize */
+    ass_set_margins(ass_renderer_, 0, 0, 0, 0);
+    ass_set_use_margins(ass_renderer_, 0);
+    
+    // 【修复暂停字幕变亮】禁用 libass 缓存，防止重复渲染导致颜色累积
+    ass_set_cache_limits(ass_renderer_, 0, 0);
+    
+    // 启用字体回退（依赖 Fontconfig）
+    ass_set_fonts(ass_renderer_, nullptr, "Sans", 1, nullptr, 1);
+    // 字号缩放不再走 libass 渲染器级 ass_set_font_scale（默认 1.0）：
+    // 统一由 applyStyleOverrides 按 subtitle.font_scale 改字号。
+    
+    // 创建字幕轨道（初始为空，由 loadSubtitleFile 创建）
+    subtitle_track_ = nullptr;
+    
+    // 创建 OSD 轨道
+    // 【根因修复】OSD track 改由**解析器**创建（MPV 同款做法）。
+    // 实证（tests/test_libass_min.cpp 8 变体矩阵）：vcpkg/MSVC 构建的
+    // libass 0.17.5 对 `ass_new_track()` 裸 track + `ass_alloc_style/event`
+    // 的组合，`ass_render_frame` 恒返回**空 image 链表**（7 个用法变体
+    // 全 NULL，且 fontselect 正常、事件时间窗口正确）；而 `ass_read_memory`
+    // 解析出的 track + **编程更新事件**正常产出（唯一成功变体 H）。
+    // 差异特征：解析 track 的 track_type=1、style_format/event_format 就位；
+    // 裸 track 均为 0/NULL。Linux 的 libass 无此限制，故 WSL 下从未暴露。
+    // 模板即两个 OSD 样式的合法 ASS 文档（ScaleX/Y=100 为 ASS 百分比语义）。
+    static const char kOsdTrackAss[] =
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 640\n"
+        "PlayResY: 360\n"
+        "WrapStyle: 0\n"
+        "\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: OSD_Center,SimSun,28,&H00FFFFFF,&H00FFFFFF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,15,1\n"
+        "Style: OSD_Corner,SimSun,28,&H00FFFFFF,&H00FFFFFF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,1,30,0,30,1\n"
+        "\n"
+        "[Input] \n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+    osd_track_ = ass_read_memory(ass_library_, const_cast<char*>(kOsdTrackAss),
+                                 (int)sizeof(kOsdTrackAss) - 1, nullptr);
+    if (!osd_track_) {
+        MNP_LOGE_ERR("Subtitle", "osd.track_parse_failed");
+    }
+    
+    // 这里曾有 FT_Init_FreeType + 一张硬编码字体路径候选表（含遗留
+    // /usr/share/fonts/deepin/…）+ FT_New_Face/FT_Set_Char_Size，加载出 ft_face_。
+    // 全仓**没有任何绘制调用点用它**：OSD 与字幕文字实际都走 libass
+    // （renderTextToTexture → ass_render_frame → libass 自己的 fontconfig/FreeType
+    // 字体提供者）。它唯一的可观测效果是在冷启动关键路径上白付一次 FT 库初始化
+    // 与一串 open() 尝试，所以整块删除（给了成对 A/B 的实测毫秒数）。
+
+    MNP_LOGD_OUT("Subtitle", "libass initialized successfully (lazy)");
+    mnpStartupProbeTick("ass_lib_done");   // libass/字体栈 vs 静态层预渲染的分界
+
+    // 【动静分离架构】初始化后立即预渲染静态层
+    if (osd_track_ && ass_renderer_) {
+        preRenderOsdTextures();
+    }
+    mnpStartupProbeTick("ass_init_done");   // 【启动分段计时】含 FT face 加载 + 静态层预渲染
+
+    initialized_ = true;
+    return true;
+}
+
+// ===================================================================
+// 内置 SRT → ASS 转换器
+// 根因：早期捆绑的预编译 libass（0.17.3）未编译 SubRip 解析器（归档缺
+// subrip.o），任何 .srt 经 ass_read_memory 均解析失败（既有 bug，
+// 外挂 SRT 字幕一直不可用）。SRT 格式简单，自行解析转成最小 ASS
+// 后交由 libass 渲染，彻底绕开缺失的解析器。
+// ===================================================================
+namespace {
+
+// 去除 SRT 文本里的 HTML 标签（<i>/<b>/<font ...> 等），保留纯文本
+std::string stripSrtTags(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    bool in_tag = false;
+    for (char c : in) {
+        if (c == '<') {
+            in_tag = true;
+        } else if (c == '>') {
+            in_tag = false;
+        } else if (!in_tag) {
+            out += c;
+        }
+    }
+    return out;
+}
+
+// 去掉行首 BOM 与首尾空白
+std::string trimLine(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) {
+        ++a;
+    }
+    // UTF-8 BOM
+    if (a + 2 < s.size() &&
+        (unsigned char)s[a] == 0xEF && (unsigned char)s[a + 1] == 0xBB &&
+        (unsigned char)s[a + 2] == 0xBF) {
+        a += 3;
+    }
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) {
+        --b;
+    }
+    return s.substr(a, b - a);
+}
+
+// "00:00:01,000" → ASS 的 "0:00:01.00"（厘秒）
+std::string srtTimeToAss(const std::string& t) {
+    int h = 0, m = 0, s = 0, ms = 0;
+    if (sscanf(t.c_str(), "%d:%d:%d,%d", &h, &m, &s, &ms) >= 3 ||
+        sscanf(t.c_str(), "%d:%d:%d.%d", &h, &m, &s, &ms) >= 3) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d:%02d:%02d.%02d", h, m, s, ms / 10);
+        return buf;
+    }
+    return "0:00:00.00";
+}
+
+// 判断是否是 SRT 时间码行（含 "-->"）
+bool isSrtTimeLine(const std::string& line) {
+    return line.find("-->") != std::string::npos;
+}
+
+std::string srtToAss(const std::string& srt) {
+    std::istringstream ss(srt);
+    std::string line;
+    std::vector<std::string> lines;
+    while (std::getline(ss, line)) {
+        lines.push_back(line);
+    }
+
+    std::string events;
+    size_t i = 0;
+    int converted = 0;
+    while (i < lines.size()) {
+        std::string l = trimLine(lines[i]);
+        // 跳过序号行与空行，找时间码行
+        if (l.empty() || !isSrtTimeLine(l)) {
+            ++i;
+            continue;
+        }
+        // 解析 "start --> end"
+        size_t arrow = l.find("-->");
+        std::string start = trimLine(l.substr(0, arrow));
+        std::string end = trimLine(l.substr(arrow + 3));
+        ++i;
+        // 收集文本行（直到空行或下一条时间码）
+        std::vector<std::string> text_lines;
+        while (i < lines.size()) {
+            std::string t = trimLine(lines[i]);
+            if (t.empty() || isSrtTimeLine(t)) {
+                break;
+            }
+            text_lines.push_back(t);
+            ++i;
+        }
+        if (text_lines.empty()) {
+            continue;
+        }
+        // 合并多行文本：ASS 用 \N 表示换行
+        std::string text;
+        for (size_t k = 0; k < text_lines.size(); ++k) {
+            if (k > 0) {
+                text += "\\N";
+            }
+            text += stripSrtTags(text_lines[k]);
+        }
+        events += "Dialogue: 0," + srtTimeToAss(start) + "," + srtTimeToAss(end) +
+                  ",Default,,0,0,0,," + text + "\n";
+        ++converted;
+    }
+
+    if (converted == 0) {
+        return "";
+    }
+    // 最小 ASS 骨架（PlayRes 由渲染器帧尺寸覆盖前给 384x288 默认）
+    std::string ass;
+    ass += "[Script Info]\n";
+    ass += "ScriptType: v4.00+\n";
+    ass += "PlayResX: 384\n";
+    ass += "PlayResY: 288\n";
+    ass += "WrapStyle: 0\n";
+    ass += "ScaledBorderAndShadow: yes\n\n";
+    ass += "[V4+ Styles]\n";
+    ass += "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+           "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+           "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+           "MarginL, MarginR, MarginV, Encoding\n";
+    ass += "Style: Default,Sans,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+           "0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1\n\n";
+    // 事件段：ASS 的段名必须是 [Events]；旧写法 [Input] 不被 libass 识别，
+    // 转换结果会解析出 0 条事件（SRT 字幕因此完全不显示）。
+    // 段名拆成两段字面量：check_logs.py 会把以 [Tag] 开头的字面量当日志前缀
+    // 校验，整串写会被误判成未知子系统标签（编译期会拼回同一字符串）。
+    ass += "[" "Events]\n";
+    ass += "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+           "Effect, Text\n";
+    ass += events;
+    return ass;
+}
+
+// ---------------------------------------------------------------------------
+// 字幕样式覆盖
+// ---------------------------------------------------------------------------
+// 解析颜色："RRGGBB" → ASS &H00BBGGRR；"&HAABBGGRR" 原生透传。失败返回 false
+static bool parseSubtitleColor(const std::string& in, uint32_t& out) {
+    if (in.empty()) return false;
+    if (in[0] == '&' && in.size() >= 8) {  // 原生 ASS 透传（跳过 '&'）
+        unsigned v = 0;
+        if (sscanf(in.c_str() + 1, "%x", &v) == 1) {
+            out = v;
+            return true;
+        }
+        return false;
+    }
+    if (in.size() != 6) return false;
+    unsigned r = 0, g = 0, b = 0;
+    if (sscanf(in.c_str(), "%2x%2x%2x", &r, &g, &b) != 3) return false;
+    out = 0x00000000u | (b << 16) | (g << 8) | r;  // A=0（不透明）
+    return true;
+}
+
+}  // namespace
+
+// 字幕样式覆盖（成员；env 优先，config 兜底——对齐 频谱接线模式）
+void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
+    if (!track || track->n_styles <= 0) return;
+
+    auto envOrCfgStr = [](const char* env, const char* key) {
+        const char* e = getenv(env);
+        if (e && *e) return std::string(e);
+        auto& cfg = jishi::config::ConfigManager::getInstance();
+        if (cfg.isLoaded()) {
+            std::string s = cfg.getString(key, "");
+            if (!s.empty()) return s;
+        }
+        return std::string();
+    };
+
+    const std::string font = envOrCfgStr("MNP_SUB_FONT", "subtitle.font");
+    const std::string color = envOrCfgStr("MNP_SUB_COLOR", "subtitle.color");
+    // 【字幕缩放收敛】规范键 = subtitle.font_scale（字号级，与 mpv 的字号倍率 /
+    // VLC 的 --sub-text-scale 同语义：只放大文字，不连带缩放版式边距）。
+    // 旧的 subtitle_scale 曾走 libass 渲染器级 ass_set_font_scale（会把边距/描边
+    // 一起缩放，mpv 文档对该做法明确警告“可能破坏 ASS 排版”）——现降级为兼容
+    // 别名：仅当规范键缺省时生效，命中打弃用警告；两键不再相乘。
+    const char* fs_env = mnp_env("MNP_SUB_FONTSCALE");
+    double font_scale = 0.0;
+    bool legacy_alias = false;
+    if (fs_env && *fs_env) {
+        font_scale = atof(fs_env);
+    } else {
+        auto& cfg = jishi::config::ConfigManager::getInstance();
+        if (cfg.isLoaded()) {
+            const double canonical = cfg.getDouble("subtitle.font_scale", 0.0);
+            const double legacy = cfg.getDouble("subtitle_scale", 0.0);
+            if (canonical > 0.0) {
+                font_scale = canonical;
+                if (legacy > 0.0) {
+                    static bool warned_both = false;
+                    if (!warned_both) {
+                        warned_both = true;
+                        MNP_LOGW_ERR("Subtitle", "config.subtitle_scale_deprecated "
+                                     "precedence=subtitle.font_scale multiply=no");
+                    }
+                }
+            } else if (legacy > 0.0) {
+                font_scale = legacy;
+                legacy_alias = true;
+                static bool warned_alias = false;
+                if (!warned_alias) {
+                    warned_alias = true;
+                    MNP_LOGW_ERR("Subtitle", "config.subtitle_scale_deprecated "
+                                 "canonical=subtitle.font_scale alias=kept");
+                }
+            }
+        }
+    }
+    if (font_scale > 0.0 && legacy_alias) {
+        // 别名沿用历史范围 0.5~3.0（规范键是 0.1~5.0），避免旧配置行为突变
+        if (font_scale < 0.5) {
+            MNP_LOGW_ERR("Subtitle", "config.font_scale_clamped value=%f bound=0.5",
+                         font_scale);
+            font_scale = 0.5;
+        } else if (font_scale > 3.0) {
+            MNP_LOGW_ERR("Subtitle", "config.font_scale_clamped value=%f bound=3.0",
+                         font_scale);
+            font_scale = 3.0;
+        }
+    }
+    if (font_scale > 0.0 && (font_scale < 0.1 || font_scale > 5.0)) {
+        MNP_LOGW_ERR("Subtitle", "config.font_scale_out_of_range value=%f range=0.1,5.0 action=ignored",
+                     font_scale);
+        font_scale = 0.0;
+    }
+    const char* ol_env = mnp_env("MNP_SUB_OUTLINE");
+    double outline = 0.0;
+    bool has_outline = false;
+    if (ol_env && *ol_env) {
+        outline = atof(ol_env);
+        has_outline = true;
+    } else {
+        auto& cfg = jishi::config::ConfigManager::getInstance();
+        if (cfg.isLoaded() && cfg.getDouble("subtitle.outline", -1.0) >= 0.0) {
+            outline = cfg.getDouble("subtitle.outline", 2.0);
+            has_outline = true;
+        }
+    }
+
+    uint32_t color_ass = 0;
+    const bool has_font = !font.empty();
+    const bool has_color = !color.empty() && parseSubtitleColor(color, color_ass);
+    if (color.empty() == false && !has_color) {
+        MNP_LOGW_ERR("Subtitle", "invalid subtitle.color '%s' (want RRGGBB or &HAABBGGRR) "
+                     "action=ignored", color.c_str());
+    }
+    if (!has_font && !has_color && font_scale <= 0.0 && !has_outline) {
+        return;  // 无任何覆盖项，零开销
+    }
+
+    int changed = 0;
+    for (int i = 0; i < track->n_styles; i++) {
+        ASS_Style* st = &track->styles[i];
+        if (has_font && st->FontName) {
+            free(st->FontName);
+            st->FontName = strdup(font.c_str());
+        }
+        if (font_scale > 0.0) {
+            st->FontSize *= font_scale;
+        }
+        if (has_color) {
+            st->PrimaryColour = color_ass;
+        }
+        if (has_outline && outline >= 0.0) {
+            st->Outline = outline;
+            st->BorderStyle = 1;  // 描边+阴影模式（覆盖观感一致）
+        }
+        changed++;
+    }
+    // 多段拼接聚合成一行单次输出（AGENTS 规则 6）。
+    char line[512];
+    int n = snprintf(line, sizeof(line), "style overrides applied to %d styles", changed);
+    if (has_font && n > 0 && n < (int)sizeof(line))
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " font=%s", font.c_str());
+    if (font_scale > 0.0 && n > 0 && n < (int)sizeof(line))
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " scale=%f", font_scale);
+    if (has_color && n > 0 && n < (int)sizeof(line))
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " color=&%08X", color_ass);
+    if (has_outline && n > 0 && n < (int)sizeof(line))
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " outline=%f", outline);
+    if (n > 0) MNP_LOGI_ERR("Subtitle", "%s", line);
+}
+
+// 激活指定索引的外挂字幕（重建 ASS 轨道）
+bool SubtitleRenderer::activateSubtitleFile(size_t index) {
+    if (index >= subtitle_files_.size()) {
+        return false;
+    }
+    // 按需初始化 libass
+    if (!ensureInitialized()) {
+        return false;
+    }
+
+    const std::string& filepath = subtitle_files_[index];
+
+    // 读取字幕文件内容（外挂字幕来自用户路径：限制 32MB 上限，
+    // 超大/畸形文件不再整体读进内存把解析拖死）
+    constexpr std::streamoff kMaxSubtitleBytes = 32LL * 1024 * 1024;
+    std::ifstream file(filepath, std::ios::binary);
+    if (!file.is_open()) {
+        MNP_LOGE_ERR("Subtitle", "subtitle.file_open_failed path=%s", filepath.c_str());
+        return false;
+    }
+    file.seekg(0, std::ios::end);
+    const std::streamoff subtitle_size = file.tellg();
+    if (subtitle_size > kMaxSubtitleBytes) {
+        MNP_LOGW_ERR("Subtitle", "subtitle.file_too_large max_bytes=33554432 path=%s action=ignored",
+                     filepath.c_str());
+        return false;
+    }
+    file.seekg(0, std::ios::beg);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    std::string content = buffer.str();
+    file.close();
+
+    if (content.empty()) {
+        MNP_LOGW_ERR("Subtitle", "subtitle.file_empty path=%s", filepath.c_str());
+        return false;
+    }
+
+    // 释放旧的字幕轨道（如果存在）
+    if (subtitle_track_) {
+        ass_free_track(subtitle_track_);
+        subtitle_track_ = nullptr;
+    }
+
+    // 解析字幕内容（libass 自动检测格式：ASS/SSA；SRT 由内置转换器转 ASS）
+    subtitle_track_ = ass_read_memory(ass_library_,
+                                  const_cast<char*>(content.c_str()),
+                                  content.size(),
+                                  "UTF-8");  // 指定编码
+
+    if (!subtitle_track_) {
+        // SRT 回退：捆绑 libass 缺 SubRip 解析器（既有 bug），
+        // 自行转成最小 ASS 后重试
+        std::string converted = srtToAss(content);
+        if (!converted.empty()) {
+            MNP_LOGD_STREAM_OUT("Subtitle", "SRT detected, converted to ASS ("
+                      << converted.size() << " bytes)");
+            subtitle_track_ = ass_read_memory(ass_library_,
+                                          const_cast<char*>(converted.c_str()),
+                                          converted.size(),
+                                          "UTF-8");
+        }
+    }
+
+    if (!subtitle_track_) {
+        MNP_LOGE_ERR("Subtitle", "subtitle.parse_failed");
+        return false;
+    }
+
+    // 样式覆盖（config/env）：SRT 转换轨道与原生 ASS/SSA 轨道统一走此路径
+    applyStyleOverrides(subtitle_track_);
+
+    subtitle_active_ = index;
+    subtitle_active_valid_ = true;
+    subtitles_visible_ = true;
+    // 显示名： basename（无目录）
+    size_t slash = filepath.find_last_of("/\\");
+    subtitle_active_name_ = (slash == std::string::npos) ? filepath
+                                                         : filepath.substr(slash + 1);
+    MNP_LOGI_OUT("Subtitle", "Loaded %d subtitle events from: %s",
+                 (int)subtitle_track_->n_events, filepath.c_str());
+    return true;
+}
+
+bool SubtitleRenderer::addSubtitleFile(const std::string& filepath) {
+    // 去重（同路径不重复注册）
+    for (const auto& p : subtitle_files_) {
+        if (p == filepath) {
+            return true;
+        }
+    }
+    subtitle_files_.push_back(filepath);
+    MNP_LOGD_STREAM_OUT("Subtitle", "Registered subtitle: " << filepath
+              << " (" << subtitle_files_.size() << " total)");
+    return true;
+}
+
+bool SubtitleRenderer::loadSubtitleFile(const std::string& filepath) {
+    addSubtitleFile(filepath);
+    // 激活刚注册的（即最后一个）
+    return activateSubtitleFile(subtitle_files_.size() - 1);
+}
+
+// 循环切换外挂字幕（T 键）
+void SubtitleRenderer::nextSubtitleTrack() {
+    if (subtitle_files_.empty()) {
+        MNP_LOGI_OUT("Subtitle", "no external subtitle to switch");
+        return;
+    }
+    if (subtitle_files_.size() == 1) {
+        MNP_LOGI_OUT("Subtitle", "only one subtitle, nothing to switch");
+        return;
+    }
+    // 未激活（菜单选过"关闭"）时从第一条开始；否则循环
+    size_t next = subtitle_active_valid_
+                      ? (subtitle_active_ + 1) % subtitle_files_.size()
+                      : 0;
+    if (activateSubtitleFile(next)) {
+        MNP_LOGI_OUT("Subtitle", "switched to subtitle %zu/%zu: %s",
+                     next + 1, subtitle_files_.size(),
+                     subtitle_active_name_.c_str());
+    }
+}
+
+// 控制条：菜单项显示名（basename）
+std::string SubtitleRenderer::subtitleFileName(size_t index) const {
+    if (index >= subtitle_files_.size()) return std::string();
+    const std::string& p = subtitle_files_[index];
+    const size_t slash = p.find_last_of("/\\");
+    return (slash == std::string::npos) ? p : p.substr(slash + 1);
+}
+
+// 换源：清空外部字幕注册表与当前轨（同管线二次 load）
+void SubtitleRenderer::clearSubtitles() {
+    if (subtitle_track_) {
+        ass_free_track(subtitle_track_);
+        subtitle_track_ = nullptr;
+    }
+    subtitle_files_.clear();
+    subtitle_active_ = 0;
+    subtitle_active_valid_ = false;
+    subtitle_active_name_.clear();
+    current_ass_images_ = nullptr;
+    if (subtitle_texture_) {
+        SDL_DestroyTexture(subtitle_texture_);
+        subtitle_texture_ = nullptr;
+    }
+}
+
+// 控制条：关闭字幕（保留注册表，随时可在菜单里重新选）
+void SubtitleRenderer::disableSubtitle() {
+    if (subtitle_track_) {
+        ass_free_track(subtitle_track_);
+        subtitle_track_ = nullptr;
+    }
+    subtitle_active_valid_ = false;
+    subtitle_active_name_.clear();
+    current_ass_images_ = nullptr;
+    if (subtitle_texture_) {
+        SDL_DestroyTexture(subtitle_texture_);
+        subtitle_texture_ = nullptr;
+    }
+    MNP_LOGD_OUT("Subtitle", "subtitle disabled");
+}
+
+void SubtitleRenderer::setVideoSize(int width, int height) {
+    video_width_ = width;
+    video_height_ = height;
+
+    if (ass_renderer_) {
+        ass_set_frame_size(ass_renderer_, width, height);
+    }
+    // 窗口尺寸变了 ⇒ OSD 位图宽度/状态栏字号都跟着变，必须重合成，
+    // 否则旧尺寸的位图会被拉伸到新窗口上（最大化后 OSD 文字发糊/变形）。
+    osd_dirty_ = true;
+}
+
+// 字幕要的是**视频尺寸**，而上面那个字段实际是"窗口尺寸"（OSD 的
+// frame==PlayRes 那版修复依赖它）。实测证据：libass 给 pos=(213,324)（在它自己的
+// 640x360 帧里=底部居中），而 GL 算出 NDC=(-0.778,+0.339)——y 是正的，画在**上半屏**，
+// 因为除数用的是解码帧的 1920x1080。两个数不同源，字幕就整体朝左上缩 3 倍。
+void SubtitleRenderer::setSubtitleFrameSize(int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    if (sub_frame_w_ == width && sub_frame_h_ == height) return;
+    sub_frame_w_ = width;
+    sub_frame_h_ = height;
+    // 这一行会在开播早期打印，那时 init() 还没把窗口尺寸写进 video_width_，
+    // 所以**不要**在这里顺手打印 OSD 用的是多大——那个数当时刻的是默认值，
+    // 读到日志的人会以为字幕与 OSD 同源（正是这次要消除的误解）。
+    MNP_LOGD_OUT("Subtitle", "字幕坐标系=%dx%d", sub_frame_w_, sub_frame_h_);
+    if (ass_renderer_) applySubtitleFrame();
+}
+
+void SubtitleRenderer::applySubtitleFrame() {
+    if (!ass_renderer_) return;
+    ass_set_frame_size(ass_renderer_,
+                       sub_frame_w_ > 0 ? sub_frame_w_ : video_width_,
+                       sub_frame_h_ > 0 ? sub_frame_h_ : video_height_);
+}
+
+
+}}
