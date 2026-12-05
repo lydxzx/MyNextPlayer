@@ -24,6 +24,10 @@ namespace jishi { namespace platform {
 
 class X11EglBackend {
 public:
+    // 默认构造 + init(Display*) 是调用方的使用模式（window_x11.cpp 的
+    // createWindow/probeGl33 都是先空构造再 init 失败回落 GLX）。
+    X11EglBackend() = default;
+
     ~X11EglBackend();
 
     X11EglBackend(const X11EglBackend&) = delete;
