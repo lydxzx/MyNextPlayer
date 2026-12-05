@@ -21,13 +21,24 @@ VCPKG="C:/vcpkg/vcpkg.exe"
 TRIPLET=x64-windows-static-md
 STATIC_DEPS="$PROJECT/third_party/static-deps-win"
 
+# vcpkg 统一收口：WSL 经 cmd.exe interop（本机已验证）；GitHub runner 的
+# Git Bash 下 cmd.exe /c 的多层引号会被剥掉，导致 install 整段静默跳过
+# （cmd 打开横幅后直接返回），改为直接执行 vcpkg.exe。两种宿主都先 cd
+# 到 C 盘根目录，避免仓库 cwd 的 vcpkg.json 把调用切到 manifest 模式。
+run_vcpkg() {
+    if uname -r | grep -qi microsoft; then
+        cmd.exe /c "cd /d C:\\ && \"$VCPKG\" install $*"
+    else
+        ( cd /c/ 2>/dev/null || cd /mnt/c/ ) && "$VCPKG" install "$@"
+    fi
+}
+
 have_static_ffmpeg() {
     [ -f "$1/lib/avcodec.lib" ]
 }
 
 echo "=== [1/4] 运行时第三方库（vcpkg；已装会直接跳过）==="
-# 在 C:/ 下执行，避免 cwd 里的 vcpkg.json 把这次调用切到 manifest 模式。
-cmd.exe /c "cd /d C:\\ && \"$VCPKG\" install \
+run_vcpkg \
   sdl2:$TRIPLET \
   libass:$TRIPLET \
   freetype:$TRIPLET \
@@ -35,7 +46,7 @@ cmd.exe /c "cd /d C:\\ && \"$VCPKG\" install \
   harfbuzz:$TRIPLET \
   fribidi:$TRIPLET \
   vulkan-headers:$TRIPLET \
-  vulkan-loader:$TRIPLET"
+  vulkan-loader:$TRIPLET
 
 echo ""
 echo "=== [2/4] 静态 FFmpeg + OpenSSL（单文件 exe 必需）==="
@@ -49,8 +60,7 @@ else
         echo "预编译依赖包就绪：$STATIC_DEPS"
     else
         echo "预编译包不可用，回退到 vcpkg 现编（耗时较长）..."
-        cmd.exe /c "cd /d C:\\ && \"$VCPKG\" install \
-  ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3]:$TRIPLET"
+        run_vcpkg "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3]:$TRIPLET"
     fi
 fi
 

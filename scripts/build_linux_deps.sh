@@ -241,9 +241,12 @@ build_harfbuzz() {
 
 # ---------------------------------------------------------------- fontconfig
 build_fontconfig() {
-  local v="${MNP_FONTCONFIG_VERSION:-2.18.3}"
+  # 官方发行包在 freedesktop.org（fontconfig 的 GitHub 仓库不发 Releases，
+  # 走 github .../releases/download 一律 404）；版本可用性实测：
+  # 2.16.0/2.15.0 存在，2.17.0 起该目录暂无 tar.xz。
+  local v="${MNP_FONTCONFIG_VERSION:-2.16.0}"
   [ -n "$v" ] || { echo "fontconfig 版本解析失败" >&2; return 1; }
-  local d; d="$(fetch "https://github.com/fontconfig/fontconfig/releases/download/$v/fontconfig-$v.tar.xz" "fontconfig-$v" "${MNP_FONTCONFIG_SHA256:-e4d8cbff04b0b570275781e522717ab0a6c5303051d64d9fad9daa64a0b88ed5}")"
+  local d; d="$(fetch "https://www.freedesktop.org/software/fontconfig/release/fontconfig-$v.tar.xz" "fontconfig-$v" "${MNP_FONTCONFIG_SHA256:-6a33dc555cc9ba8b10caf7695878ef134eeb36d0af366041f639b1da9b6ed220}")"
   need meson
   # 强制 expat 后端：jammy 的 libxml2 2.9.13 历史 CVE 多，且不引入 glib
   meson version >/dev/null 2>&1 || true
