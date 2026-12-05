@@ -11,7 +11,12 @@
 //   POSIX  ：HOME。
 //
 // 返回 getenv 的静态存储指针（不分配、不释放）；未设置返回 NULL。
-// 注意：本函数内部是唯一允许出现裸 getenv("HOME")/getenv("USERPROFILE") 的地方。
+// 注意：裸 getenv("HOME")/getenv("USERPROFILE") 全仓只允许两处：
+//   1) 本函数——家目录判定的唯一语义收口（Windows USERPROFILE 优先，POSIX HOME）；
+//   2) include/util/log.h 的 defaultLogDir()（仅 POSIX 分支）——它是一条
+//      "XDG_STATE_HOME → $HOME/.local/state → current_path" 的三级回退链，
+//      helper 只能提供 HOME 一段，XDG 优先级与 ".local/state" 拼接仍须原地
+//      表达；引 helper 只省一行 getenv 反增 include 依赖。登记为例外，非遗漏。
 
 #include <stddef.h>
 #include <stdlib.h>

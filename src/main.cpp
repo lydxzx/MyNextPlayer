@@ -1,4 +1,5 @@
 #include "pipeline/async_pipeline.h"
+#include "util/detached_thread.h"      // 退出收尾读 detach 线程存活计数
 #include "core/config/mnp_env.h"
 #include "subtitle/osd_manager.h"
 #include "core/config/config.h"
@@ -1632,6 +1633,11 @@ int main(int argc, char* argv[]) {
     mnp_media_destroy(media_list);
     plugins.shutdown("app exit");  // 逆序卸载插件（引擎仍在，安全回调）
     SDL_Quit();
+    // DetachedThread 存活观测兑现（退出收尾读一次）：收尾时仍有 detach 线程
+    // 存活属设计内常态（DWM vblank 轮询、诊断 watchdog 等随进程退出），
+    // 不是可恢复异常 → 取证级 debug，不设 warn。
+    MNP_LOGD_OUT("Diag", "exit.detached_alive count=%d",
+                 jishi::util::DetachedThread::alive());
 
     return session_exit;   // 只有"回退后仍停摆"或"0 帧呈现的播完"会置非零
 }

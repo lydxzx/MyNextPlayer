@@ -8,11 +8,12 @@
 
 | 开关 | 取值 / 默认 | 作用 | 注入点 | 归属门禁 |
 |---|---|---|---|---|
-| `MNP_FAKE_AUDIO_LOST` | 非 0 | 第 30 次音频 write 伪造端点丢失 | `src/core/audio/WasapiAudioBackend.cpp:256`、`src/core/audio/PulseAudioBackend.cpp:451` | `tests/test_audio_device.cpp`；`bench/verify_audio_loss_win.sh`、`verify_audio_loss_linux.sh`；`bench/ci_gate_win.sh` |
-| `MNP_FAKE_AUDIO_LOST_ONCE` | 非 0 | 端点丢失注入只做一次（WASAPI，配 `MNP_FAKE_AUDIO_LOST=1`） | `src/core/audio/WasapiAudioBackend.cpp:263` | `bench/verify_audio_loss_win.sh` |
-| `MNP_FAKE_ACTIVATE_FAIL` | 非 0 | 强制 `IAudioClient::Activate` 失败，验证 open 在 enumerator/device 已持有时失败仍能完整回收 COM 资源 | `src/core/audio/WasapiAudioBackend.cpp:116` | 手工：设该变量重复启动/重开音频端点，确认句柄不增长、无 COM 泄漏 |
-| `MNP_FAKE_DEFAULT_DEV_CHANGE` | 非 0 | 第 30 个缓冲伪造"默认端点变化"通知（WASAPI，只触发一次） | `src/core/audio/WasapiAudioBackend.cpp:271` | `bench/verify_audio_loss_win.sh` |
-| `MNP_FAKE_RESET_NOT_STOPPED` | 非 0 | 首次 `Reset` 伪造 `0x88890005`（验证 Stop→Reset 兜底） | `src/core/audio/WasapiAudioBackend.cpp:402` | `bench/verify_audio_loss_win.sh` |
+| `MNP_FAKE_AUDIO_LOST` | 非 0 | 第 30 次音频 write 伪造端点丢失 | `src/core/audio/WasapiAudioBackend.cpp:310`、`src/core/audio/PulseAudioBackend.cpp:449` | `tests/test_audio_device.cpp`；`bench/verify_audio_loss_win.sh`、`verify_audio_loss_linux.sh`；`bench/ci_gate_win.sh` |
+| `MNP_FAKE_AUDIO_LOST_ONCE` | 非 0 | 端点丢失注入只做一次（WASAPI，配 `MNP_FAKE_AUDIO_LOST=1`） | `src/core/audio/WasapiAudioBackend.cpp:317` | `bench/verify_audio_loss_win.sh` |
+| `MNP_FAKE_ACTIVATE_FAIL` | 非 0 | 强制 `IAudioClient::Activate` 失败，验证 open 在 enumerator/device 已持有时失败仍能完整回收 COM 资源 | `src/core/audio/WasapiAudioBackend.cpp:152` | 手工：设该变量重复启动/重开音频端点，确认句柄不增长、无 COM 泄漏 |
+| `MNP_FAKE_COM_CROSS_THREAD` | 非 0 | `close()` 里把当前线程 id 加 1，模拟 close 落在非 init 线程：验证"跨线程跳过 CoUninitialize"告警路径（只验告警，不减真计数） | `src/core/audio/WasapiAudioBackend.cpp:68` | 手工冒烟：`MNP_FAKE_COM_CROSS_THREAD=1` 重开音频端点，日志须出现 `wasapi.com.uninit_cross_thread`；可与 `MNP_FAKE_ACTIVATE_FAIL=1` 同设验证回落 SDL |
+| `MNP_FAKE_DEFAULT_DEV_CHANGE` | 非 0 | 第 30 个缓冲伪造"默认端点变化"通知（WASAPI，只触发一次） | `src/core/audio/WasapiAudioBackend.cpp:325` | `bench/verify_audio_loss_win.sh` |
+| `MNP_FAKE_RESET_NOT_STOPPED` | 非 0 | 首次 `Reset` 伪造 `0x88890005`（验证 Stop→Reset 兜底） | `src/core/audio/WasapiAudioBackend.cpp:456` | `bench/verify_audio_loss_win.sh` |
 | `MNP_FAKE_GPU_FAULT` | 非 0 | 第 10 次 Present 伪造 `DXGI_ERROR_DEVICE_REMOVED` | `src/video/out/d3d11_renderer.cpp:205` | `bench/verify_gpu_fault_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_FAKE_VK_FAULT` | 正整数 N | 第 N 次 present 强制一次 `VK_ERROR_DEVICE_LOST`，验证会话内重建（`MNP_VK_RECOVER`） | `src/video/out/vk_renderer.c:1797` | ctest `test_vk_recover`（`CMakeLists.txt:749`，ENV 里注入 N=3） |
 | `MNP_FAKE_GL_LOST` | 非 0 | 第 10 次 render 伪造 `GL_CONTEXT_LOST` | `src/video/out/gl_video_pass.c:587` | `bench/verify_gl_lost_win.sh`；`bench/ci_gate_win.sh` |

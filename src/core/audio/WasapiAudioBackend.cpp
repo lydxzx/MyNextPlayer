@@ -41,7 +41,44 @@ struct WasapiAudioBackend::Impl {
     IMMNotificationClient* notify = nullptr;
     HANDLE               event      = nullptr;      // 缓冲就绪事件
     UINT32               buffer_frames = 0;         // 设备缓冲（帧）
-    bool                 com_inited = false;
+    DWORD                com_init_tid = 0;          // 首次成功 Init 所在线程（COM 套间是每线程状态）
+    int                  com_init_count = 0;        // 本对象自己成功 Init 的次数
+
+    // COM 套间记账（Impl 成员：Impl 是 private 嵌套类型，文件级函数无权命名）。
+    // 只认"本对象自己成功 Init 的次数 + init 所在线程"。RPC_E_CHANGED_MODE 的
+    // 语义是"线程已被别的组件以其他模式初始化、本次**没有增加引用计数**"——
+    // 把它记进来，close() 就会 CoUninitialize 减掉宿主（SDL 的 STA）的计数，
+    // 把套间拆掉；因此一律不计、不 Uninit。
+    void comRefInit() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(hr)) {
+            if (com_init_count == 0) com_init_tid = ::GetCurrentThreadId();
+            ++com_init_count;
+        }
+    }
+
+    // 只在当初 init 的线程上按实际次数配对释放。跨线程 CoUninitialize 减的
+    // 是别人的计数（或直接无效）：跳过并保留记账，让泄漏可见，而不是静默
+    // 拆掉宿主套间。本后端约定 open/close 同线程。
+    void comRefUninit() {
+        if (com_init_count <= 0) return;
+        DWORD tid = ::GetCurrentThreadId();
+        // 测试钩子：MNP_FAKE_COM_CROSS_THREAD=1 模拟 close() 落在别的线程，
+        // 复现"跨线程减计数"告警路径（验证告警本身，不减真计数）。
+        if (const char* s = mnp_env("MNP_FAKE_COM_CROSS_THREAD"); s && s[0] && s[0] != '0') {
+            tid += 1;
+        }
+        if (tid != com_init_tid) {
+            MNP_LOGW_ERR("Audio", "wasapi.com.uninit_cross_thread tid=%lu init_tid=%lu "
+                         "count=%d action=skip_uninit",
+                         (unsigned long)tid, (unsigned long)com_init_tid,
+                         com_init_count);
+            return;
+        }
+        for (int i = 0; i < com_init_count; ++i) CoUninitialize();
+        com_init_count = 0;
+        com_init_tid = 0;
+    }
 };
 
 WasapiAudioBackend::WasapiAudioBackend() : impl_(new Impl()) {}
@@ -59,12 +96,11 @@ bool WasapiAudioBackend::open(int sample_rate, int channels, int samples_per_buf
     lost_.store(false, std::memory_order_relaxed);
     loss_hr_.store(0, std::memory_order_relaxed);
 
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    impl_->com_inited = SUCCEEDED(hr) || (hr == RPC_E_CHANGED_MODE);
+    impl_->comRefInit();
 
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                          __uuidof(IMMDeviceEnumerator),
-                          reinterpret_cast<void**>(&impl_->enumerator));
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                  __uuidof(IMMDeviceEnumerator),
+                                  reinterpret_cast<void**>(&impl_->enumerator));
     if (FAILED(hr) || !impl_->enumerator) {
         MNP_LOGE_ERR("Audio", "wasapi.open.failed step=com_create hr=0x%08lx",
                      (unsigned long)hr);
@@ -454,11 +490,10 @@ void WasapiAudioBackend::flush() {
 std::vector<AudioDeviceInfo> WasapiAudioBackend::enumerateOutputDevices() {
     std::vector<AudioDeviceInfo> out;
     if (!impl_->enumerator) {
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        impl_->com_inited = SUCCEEDED(hr) || (hr == RPC_E_CHANGED_MODE);
-        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                              __uuidof(IMMDeviceEnumerator),
-                              reinterpret_cast<void**>(&impl_->enumerator));
+        impl_->comRefInit();
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator),
+                                      reinterpret_cast<void**>(&impl_->enumerator));
         if (FAILED(hr) || !impl_->enumerator) {
             MNP_LOGE_ERR("Audio", "wasapi.enum.failed step=com_create hr=0x%08lx",
                          (unsigned long)hr);
@@ -496,10 +531,7 @@ void WasapiAudioBackend::close() {
     impl_->buffer_frames = 0;
     pad_ema_.store(0.0, std::memory_order_relaxed);   // 换设备/重开后不许沿用上段的读数
 
-    if (impl_->com_inited) {
-        CoUninitialize();
-        impl_->com_inited = false;
-    }
+    impl_->comRefUninit();   // 按记账次数、且只在当初 init 的线程上配对释放
     initialized_ = false;
     actual_rate_ = 0;
     actual_channels_ = 0;

@@ -84,14 +84,21 @@ bool IpcServer::start(uint16_t port, const std::string& unix_path) {
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", unix_path.c_str());
-        if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0 ||
-            ::listen(fd, 8) != 0) {
+        // 权限时序：bind 出的 socket 权限取自进程 umask，umask 偏松时
+        // listen 到 chmod 之间存在同机其他用户可连接的窗口——先收紧 umask
+        // 再 bind，chmod 0600 只作兜底不是唯一防线；旧值 bind/listen 结束后
+        // 立即恢复，不影响进程后续创建的其他文件。
+        const mode_t old_umask = ::umask(0077);
+        const bool bound = ::bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0 &&
+                           ::listen(fd, 8) == 0;
+        ::umask(old_umask);
+        if (!bound) {
             closeFd(fd);
             return false;
         }
         // 仅属主可连接：Unix socket 的访问控制就看文件权限，而目录可能是 /tmp
-        // 这类共享位置（umask 不保证）。TCP 分支仍只绑 127.0.0.1，按
-        // "同用户本机进程"信任模型使用，不引入会破坏既有客户端的 token 握手。
+        // 这类共享位置。TCP 分支仍只绑 127.0.0.1，按"同用户本机进程"信任模型
+        // 使用，不引入会破坏既有客户端的 token 握手。
         ::chmod(unix_path.c_str(), 0600);
         setNonBlock(fd);
         listen_fd_ = fd;

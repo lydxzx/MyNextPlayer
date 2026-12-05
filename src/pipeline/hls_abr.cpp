@@ -27,19 +27,79 @@ std::string trim(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-// 相对 URI 解析：http(s) 开头为绝对；否则以 base 目录拼接。
-// base 常带查询串/片段（IPTV 把令牌放 query 是常态），目录提取前必须先
-// 裁掉 —— 否则 query 内的 '/' 会把目录截进查询串，拼出非法地址
+// 相对 URI 解析（RFC 3986 §5.2 的最小实现，不引入 URI 库），覆盖播放列表
+// 实际出现的四类引用：
+//   ① http(s):// 绝对值直通；
+//   ② 协议相对 //host/... 只继承 base 的 scheme；
+//   ③ 根相对 /path 取 base 的 scheme://host 前缀（base 自身路径不参与）；
+//   ④ 普通相对先拼 base 所在目录，再按 §5.2.4 归一 ./ ../（.. 不越过根）。
+// base 常带查询串/片段（IPTV 把令牌放 query 是常态）：base 的 query/fragment
+// 一律丢弃（相对地址不继承它们）；ref 自身的 query/fragment 不参与归一、
+// 原样接回。目录提取前不裁掉的话，query 内的 '/' 会把目录截进查询串
 // （如 base=.../m.m3u8?u=a/b 时 last '/' 落在 a/b 里）。
-// 丢弃 base 的 query/fragment 与 RFC 3986 相对解析一致：相对地址不继承它们。
+// §5.2.4 remove_dot_segments：按 '/' 分段入栈，"." 丢弃、".." 弹上一段
+// （栈空不再弹 = 不越过根）；路径总以 '/' 开头（scheme://host 前缀已剥离）。
+std::string removeDotSegments(const std::string& path) {
+    std::vector<std::string> segs;
+    size_t i = 1;  // 跳过开头的 '/'
+    for (;;) {
+        const size_t j = path.find('/', i);
+        const std::string seg =
+            path.substr(i, j == std::string::npos ? std::string::npos : j - i);
+        if (seg == "..") {
+            if (!segs.empty()) segs.pop_back();
+        } else if (seg != ".") {
+            segs.push_back(seg);
+        }
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    std::string out;
+    for (const auto& s : segs) {
+        out += '/';
+        out += s;
+    }
+    // 末段是 ".."/"." 被吃掉时按根收尾（如 /a/b/.. → /）
+    return out.empty() ? std::string("/") : out;
+}
+
 std::string resolveUrl(const std::string& uri, const std::string& base_url) {
     if (uri.rfind("http://", 0) == 0 || uri.rfind("https://", 0) == 0) {
         return uri;
     }
-    std::string base = base_url.substr(0, base_url.find_first_of("?#"));
-    size_t slash = base.find_last_of('/');
-    if (slash == std::string::npos) return uri;
-    return base.substr(0, slash + 1) + uri;
+    const std::string base = base_url.substr(0, base_url.find_first_of("?#"));
+    // scheme://host 前缀与 base 路径分开取：②③只用前缀，④只用路径。
+    // base 没有 "://" 时整条按路径处理（目录拼接不依赖 scheme 的旧口径）。
+    const size_t scheme_end = base.find("://");
+    const bool has_scheme = scheme_end != std::string::npos;
+    const size_t path_start =
+        has_scheme ? base.find('/', scheme_end + 3) : 0;
+    // substr(0, npos) = 整串：base 无路径（http://host）时前缀即整条 base
+    const std::string origin =
+        has_scheme ? base.substr(0, path_start) : std::string();
+    const std::string base_path =
+        path_start == std::string::npos ? std::string() : base.substr(path_start);
+
+    // ref 拆成 路径 + query/fragment 尾巴：尾巴不参与归一，原样接回
+    const size_t ref_cut = uri.find_first_of("?#");
+    const std::string ref_path =
+        ref_cut == std::string::npos ? uri : uri.substr(0, ref_cut);
+    const std::string ref_tail =
+        ref_cut == std::string::npos ? std::string() : uri.substr(ref_cut);
+
+    // ② 协议相对 //host/...：只继承 scheme，host 与路径全按 ref 原文
+    if (ref_path.rfind("//", 0) == 0) {
+        return has_scheme ? base.substr(0, scheme_end) + ":" + uri : uri;
+    }
+    // ③ 根相对 /path：origin + ref 路径（base 自身路径不参与）
+    if (!ref_path.empty() && ref_path[0] == '/') {
+        return origin + ref_path + ref_tail;
+    }
+    // ④ 普通相对：合并 base 所在目录后归一
+    const size_t slash = base_path.find_last_of('/');
+    const std::string dir =
+        slash == std::string::npos ? std::string("/") : base_path.substr(0, slash + 1);
+    return origin + removeDotSegments(dir + ref_path) + ref_tail;
 }
 
 // 从 EXT-X-STREAM-INF 属性串提取单个 NAME=VALUE（VALUE 可带引号）
