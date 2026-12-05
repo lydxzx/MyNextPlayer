@@ -1,0 +1,80 @@
+name: build-linux
+
+# 云端纯构建流水线：源码 → pinned 依赖（缓存）→ 构建 → 免安装包上传。
+# 不跑任何测试/门禁——测试与播放类验证在本机环境执行，云端只保证
+# main 可独立编译，并产出与该提交一一对应的可下载产物（deb + tar.gz，
+# 非基线库私有化进包内，目标机无需预装 FFmpeg/SDL2 等）。
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # ubuntu-22.04 = jammy = glibc 2.35 基线，与本机构建口径一致
+    runs-on: ubuntu-22.04
+    env:
+      MNP_DEPS_PREFIX: ${{ github.workspace }}/.ci-deps
+      MNP_GH_PROXY: ""
+      PKG_CONFIG_PATH: ${{ github.workspace }}/.ci-deps/lib/pkgconfig
+      LD_LIBRARY_PATH: ${{ github.workspace }}/.ci-deps/lib
+      MNP_ZLIB_VERSION: 1.4
+      MNP_LIBPNG_VERSION: 1.6.59
+      MNP_BROTLI_VERSION: 1.2.1
+      MNP_XZ_VERSION: 5.8.4
+      MNP_EXPAT_VERSION: 2.10.0
+      MNP_FREETYPE_VERSION: 2.15.0
+      MNP_FRIBIDI_VERSION: 1.0.18
+      MNP_HARFBUZZ_VERSION: 15.1.0
+      MNP_FONTCONFIG_VERSION: 2.18.3
+      MNP_LIBASS_VERSION: 0.17.5
+      MNP_SDL2_VERSION: 2.32.10
+      MNP_OPENSSL_VERSION: 3.5.9
+      MNP_DAV1D_VERSION: 1.5.4
+      MNP_LIBVA_VERSION: 2.22.0
+      MNP_FFNVCODEC_VERSION: n13.1.15.0
+      MNP_FFMPEG_VERSION: 9.0.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config nasm \
+            python3 python3-pip curl unzip file binutils dpkg-dev \
+            libdrm-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev libwayland-dev \
+            libdecor-0-dev libasound2-dev libpulse-dev libbz2-dev libssl-dev \
+            libva-dev libx11-xcb-dev
+          sudo pip3 install "meson>=1.11.0"
+      - name: Cache Linux dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ci-deps
+          key: mnp-deps-ubuntu22-${{ hashFiles('scripts/build_linux_deps.sh') }}
+      - name: Build pinned Linux dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build_linux_deps.sh
+      - name: Configure
+        # MNP_BUILD_TESTS 保持默认 OFF：远端无 tests/，交付构建不需要测试目标
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMNP_DEPS_PREFIX="$MNP_DEPS_PREFIX" \
+            -DCMAKE_PREFIX_PATH="$MNP_DEPS_PREFIX" -DCMAKE_SKIP_RPATH=ON
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+      - name: Package (deb + tar.gz)
+        run: |
+          bash scripts/make_linux_packages.sh \
+            --bin build/dist/player/jishi_player \
+            --sha "$(git rev-parse --short HEAD)" --formats deb,tar.gz
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mynextplayer-linux-${{ github.sha }}
+          path: dist-packages/*
+          if-no-files-found: error
