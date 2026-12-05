@@ -48,7 +48,8 @@ jobs:
             libdrm-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev libwayland-dev \
             libdecor-0-dev libasound2-dev libpulse-dev libbz2-dev libssl-dev \
-            libva-dev libx11-xcb-dev
+            libva-dev libx11-xcb-dev \
+            libxcb-dri3-dev libxcb-present-dev libxcb-xfixes0-dev libxcb-shm0-dev
           sudo pip3 install "meson>=1.11.0"
       - name: Cache Linux dependencies
         id: deps-cache
