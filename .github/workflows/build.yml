@@ -1,0 +1,143 @@
+name: build
+
+# 云端纯构建流水线（双平台）：Linux（deb/tar.gz）+ Windows（单文件 exe），
+# 双平台构建成功后把产物发布到 Releases 的 latest 页——每次推送自动刷新
+# 该页资产，产物与触发提交一一对应，下载后免安装直接运行。
+# 不跑任何测试/门禁——测试与播放类验证在本机环境执行。
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 重建 latest release 需要写权限
+
+jobs:
+  build-linux:
+    # ubuntu-22.04 = jammy = glibc 2.35 基线，与本机构建口径一致
+    runs-on: ubuntu-22.04
+    env:
+      MNP_DEPS_PREFIX: ${{ github.workspace }}/.ci-deps
+      MNP_GH_PROXY: ""
+      PKG_CONFIG_PATH: ${{ github.workspace }}/.ci-deps/lib/pkgconfig
+      LD_LIBRARY_PATH: ${{ github.workspace }}/.ci-deps/lib
+      MNP_ZLIB_VERSION: 1.4
+      MNP_LIBPNG_VERSION: 1.6.59
+      MNP_BROTLI_VERSION: 1.2.1
+      MNP_XZ_VERSION: 5.8.4
+      MNP_EXPAT_VERSION: 2.10.0
+      MNP_FREETYPE_VERSION: 2.15.0
+      MNP_FRIBIDI_VERSION: 1.0.18
+      MNP_HARFBUZZ_VERSION: 15.1.0
+      MNP_FONTCONFIG_VERSION: 2.18.3
+      MNP_LIBASS_VERSION: 0.17.5
+      MNP_SDL2_VERSION: 2.32.10
+      MNP_OPENSSL_VERSION: 3.5.9
+      MNP_DAV1D_VERSION: 1.5.4
+      MNP_LIBVA_VERSION: 2.22.0
+      MNP_FFNVCODEC_VERSION: n13.1.15.0
+      MNP_FFMPEG_VERSION: 9.0.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config nasm \
+            python3 python3-pip curl unzip file binutils dpkg-dev \
+            libdrm-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev libwayland-dev \
+            libdecor-0-dev libasound2-dev libpulse-dev libbz2-dev libssl-dev \
+            libva-dev libx11-xcb-dev
+          sudo pip3 install "meson>=1.11.0"
+      - name: Cache Linux dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ci-deps
+          key: mnp-deps-ubuntu22-${{ hashFiles('scripts/build_linux_deps.sh') }}
+      - name: Build pinned Linux dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build_linux_deps.sh
+      - name: Configure
+        # MNP_BUILD_TESTS 保持默认 OFF：远端无 tests/，交付构建不需要测试目标
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMNP_DEPS_PREFIX="$MNP_DEPS_PREFIX" \
+            -DCMAKE_PREFIX_PATH="$MNP_DEPS_PREFIX" -DCMAKE_SKIP_RPATH=ON
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+      - name: Package (deb + tar.gz)
+        run: |
+          bash scripts/make_linux_packages.sh \
+            --bin build/dist/player/jishi_player \
+            --sha "$(git rev-parse --short HEAD)" --formats deb,tar.gz
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mynextplayer-linux
+          path: dist-packages/*
+          if-no-files-found: error
+
+  build-windows:
+    # 依赖链复用 scripts/setup_windows_deps.sh：vcpkg（runner 预装 C:\vcpkg）
+    # 装运行时库；静态 FFmpeg+OpenSSL 优先取 Releases 预编译包（需发布资产并
+    # 设置 MNP_STATIC_DEPS_SHA256），未发布时回退 vcpkg 现编（首跑较慢，由
+    # binary cache 加速后续运行）。
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: mnp-vcpkg-win-${{ hashFiles('scripts/setup_windows_deps.sh') }}
+          restore-keys: mnp-vcpkg-win-
+      - name: Prepare dependencies (vcpkg / static ffmpeg)
+        shell: bash
+        run: bash scripts/setup_windows_deps.sh
+      - name: Configure (zero-arg; auto-detects C:/vcpkg toolchain)
+        shell: bash
+        run: cmake -B build-win -S .
+      - name: Build (single-file exe)
+        shell: bash
+        run: cmake --build build-win --config Release --target jishi_player jishi_player_console --parallel
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mynextplayer-windows
+          path: |
+            build-win/Release/jishi_player.exe
+            build-win/Release/jishi_player.com
+          if-no-files-found: error
+
+  release:
+    # 双平台构建成功后，把产物发布到 Releases 的 latest 页（滚动覆盖：
+    # 删旧 release+tag 后在本次提交重建，页面永远只有最新一份产物）。
+    needs: [ build-linux, build-windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mynextplayer-*
+          path: rel
+          merge-multiple: true
+      - name: Publish to Releases (latest, rolling)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA_SHORT: ${GITHUB_SHA::7}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          {
+            echo "自动构建 \`${SHA_SHORT}\`（${GITHUB_SHA}）"
+            echo
+            echo "触发时间：$(date -u '+%Y-%m-%d %H:%M UTC')；产物与该提交一一对应，免安装直接运行。"
+            echo
+            echo "| 产物 | 平台 | 说明 |"
+            echo "|---|---|---|"
+            echo "| *.tar.gz / *.deb | Linux | glibc ≥ 2.35，依赖库已私有化进包 |"
+            echo "| jishi_player.exe / .com | Windows | 单文件静态链接，字体已嵌入 |"
+          } > notes.md
+          gh release create latest rel/* --target "$GITHUB_SHA" \
+            --title "最新构建 ${SHA_SHORT}" --notes-file notes.md
