@@ -216,8 +216,8 @@ compare_benchmark.sh
 monitor_player.sh
 test_render_backends.sh
 test_subtitle.srt
-# .github 私有；例外：.github/workflows/build-linux.yml 入库
-# （云端纯构建流水线：构建+打包+产物上传，不含测试；ci.yml/regression.yml 仍私有）
+# .github 私有；例外：.github/workflows/build-linux.yml、build-windows.yml 入库
+# （云端纯构建流水线：构建+打包/产物上传，不含测试；ci.yml/regression.yml 仍私有）
 .github/*
 !.github/workflows/build-linux.yml
 

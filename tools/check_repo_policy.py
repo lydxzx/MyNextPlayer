@@ -15,6 +15,7 @@ ROOT_FILES = {
     "tools/check_test_hooks.py", "tools/log_baseline.txt",
     "tools/check_repo_policy.py",
     ".github/workflows/build-linux.yml",
+    ".github/workflows/build-windows.yml",
 }
 DOC_FILES = {
     "docs/API_GUIDE.md", "docs/KERNEL_API.md", "docs/SWITCHES.md",

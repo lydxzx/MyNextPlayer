@@ -38,6 +38,7 @@ test_subtitle.srt
 !.github/workflows/
 .github/workflows/*
 !.github/workflows/build-linux.yml
+!.github/workflows/build-windows.yml
 
 # ===== 日志/截图/dump =====
 log/
