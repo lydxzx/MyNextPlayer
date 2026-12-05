@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cerrno>
 #include <chrono>
+#include <thread>
 
 #ifdef _WIN32
     #include <windows.h>
@@ -60,6 +61,19 @@ int lastSockErr() {
 #else
     return errno;
 #endif
+}
+
+// avformat 错误码 → HTTP 状态码；非 HTTP 错误返回 0。
+// 用途：open 失败取证（http= 字段）与"仅 HTTP 状态错误才重试"的判定。
+int httpStatusFromAvError(int err) {
+    switch (err) {
+        case AVERROR_HTTP_BAD_REQUEST:       return 400;
+        case AVERROR_HTTP_UNAUTHORIZED:      return 401;
+        case AVERROR_HTTP_FORBIDDEN:         return 403;
+        case AVERROR_HTTP_NOT_FOUND:         return 404;
+        case AVERROR_HTTP_TOO_MANY_REQUESTS: return 429;
+        default:                             return 0;  // AVERROR_HTTP_OTHER 走 reason 字符串
+    }
 }
 
 // 超时不是连接被拒：两种故障必须分开报，否则日志无法判断是服务器关了
@@ -396,13 +410,35 @@ bool Demuxer::open(const std::string& path) {
         }
     }
     AVFormatContext* fc = nullptr;
+    const auto open_t0 = std::chrono::steady_clock::now();
     int ret = avformat_open_input(&fc, path.c_str(), nullptr,
                                   opts ? &opts : nullptr);
+    // open 首次失败若是 HTTP 状态错误（直播源对"旧流刚断 + 新请求立刻到"
+    // 反频回 403，实测 ~1s 后同 URL 重试即可成功），同 URL 短退避重试一次，
+    // 把瞬时 403 消化在 open 内部，避免每次切台都向播放列表循环抛 load 失败；
+    // 最终失败仍如实上报（http 状态码 + 总耗时 + 尝试次数）。
+    // 本地文件与连接类失败（无 HTTP 状态码）不重试，行为不变。
+    int attempts = 1;
+    if (ret < 0 && httpStatusFromAvError(ret) > 0) {
+        MNP_LOGD_OUT("Demuxer", "open.retry http=%d wait_ms=800",
+                     httpStatusFromAvError(ret));
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        fc = nullptr;
+        ret = avformat_open_input(&fc, path.c_str(), nullptr,
+                                  opts ? &opts : nullptr);
+        attempts = 2;
+    }
     av_dict_free(&opts);
     if (ret < 0) {
+        const int elapsed_ms = (int)std::chrono::duration_cast<
+            std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                       open_t0).count();
         char errbuf[256];
         av_strerror(ret, errbuf, sizeof(errbuf));
-        MNP_LOGE_ERR("Demuxer", "open.failed path=%s reason=%s", path.c_str(), errbuf);
+        MNP_LOGE_ERR("Demuxer", "open.failed path=%s reason=%s http=%d "
+                     "elapsed_ms=%d attempts=%d",
+                     path.c_str(), errbuf, httpStatusFromAvError(ret),
+                     elapsed_ms, attempts);
         return false;
     }
     // 新连接 = 新 Input；旧会话若仍有在途读，由那份引用续命。
