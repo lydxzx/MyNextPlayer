@@ -15,12 +15,25 @@
 
 #include <stdarg.h>
 
+// 编译期格式检查（与 include/util/log.h 的 MNP_LOG_PRINTF_ATTR 同义）：
+// GCC/Clang 在编译 .c 时就能抓出"格式串与参数不匹配"；MSVC 无等价属性，退化为空。
+// 原型名用保留拼写 __printf__：与 printf 等价，且不会触发裸输出门禁的误报。
+#ifndef MNP_LOG_PRINTF_ATTR
+#if defined(__GNUC__) || defined(__clang__)
+#define MNP_LOG_PRINTF_ATTR(fmt_idx, arg_idx) \
+    __attribute__((__format__(__printf__, fmt_idx, arg_idx)))
+#else
+#define MNP_LOG_PRINTF_ATTR(fmt_idx, arg_idx)
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* level: 0=error 1=warn 2=info 3=debug；sink: 0=stdout 1=stderr。
    实现在 src/util/log_c.cpp（编译进 player_core，与 C++ 同管线）。 */
+MNP_LOG_PRINTF_ATTR(4, 5)
 void mnp_log_emit_c(int level, int sink, const char* tag, const char* fmt, ...);
 
 #ifdef __cplusplus

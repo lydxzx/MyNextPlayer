@@ -25,6 +25,20 @@
 #include <unistd.h>
 #endif
 
+// 编译期格式检查：GCC/Clang 认 __attribute__((__format__))，能在编译期抓出
+// "格式串与参数不匹配"（C 侧 mnp_log_c.h 用同名宏，语义一致）。
+// 原型名用保留拼写 __printf__：与 printf 完全等价，但不会把裸输出门禁
+// （tools/check_logs.py 的 bare ratchet）误判成新增 printf 调用。
+// MSVC 没有等价的用户函数属性，这里退化为空——不影响功能，只是少了这道静态网。
+#ifndef MNP_LOG_PRINTF_ATTR
+#if defined(__GNUC__) || defined(__clang__)
+#define MNP_LOG_PRINTF_ATTR(fmt_idx, arg_idx) \
+    __attribute__((__format__(__printf__, fmt_idx, arg_idx)))
+#else
+#define MNP_LOG_PRINTF_ATTR(fmt_idx, arg_idx)
+#endif
+#endif
+
 namespace jishi::log {
 
 enum class Level : int { Error = 0, Warn = 1, Info = 2, Debug = 3 };
@@ -262,22 +276,37 @@ inline void emitText(Level lv, Sink sink, const char* tag, std::string text) noe
     if (lv == Level::Error) dumpRing("error");
 }
 
-inline void emit(Level lv, Sink sink, const char* tag, const char* fmt, ...) noexcept {
+// 格式化的公共实现（C 桥 mnp_log_emit_c 也走这里，避免两处各写一套）。
+// 先写栈缓冲：绝大多数日志一行就够，省掉"先量长度再分配"的第一遍 vsnprintf
+// 与那次堆分配；只有超长才回落到堆。终止符用 n+1 容量显式留出——
+// 旧实现给 std::string 只分配 n 字节、却让 vsnprintf 写 n+1 字节（越界 1 字节，
+// 属未定义行为，只是靠标准库实现兜着不炸）。
+MNP_LOG_PRINTF_ATTR(4, 5)
+inline void emitV(Level lv, Sink sink, const char* tag, const char* fmt,
+                  va_list ap) noexcept {
     init();
-    va_list ap;
-    va_start(ap, fmt);
+    char stackbuf[512];
     va_list ap2;
     va_copy(ap2, ap);
-    const int n = std::vsnprintf(nullptr, 0, fmt, ap);
-    va_end(ap);
-    if (n < 0) {
-        va_end(ap2);
+    const int n = std::vsnprintf(stackbuf, sizeof(stackbuf), fmt, ap2);
+    va_end(ap2);
+    if (n < 0) return;
+    if (static_cast<size_t>(n) < sizeof(stackbuf)) {
+        emitText(lv, sink, tag, std::string(stackbuf, static_cast<size_t>(n)));
         return;
     }
-    std::string body(static_cast<size_t>(n), '\0');
-    std::vsnprintf(body.data(), body.size() + 1, fmt, ap2);
-    va_end(ap2);
+    std::string body(static_cast<size_t>(n) + 1, '\0');   // +1 = 终止符
+    std::vsnprintf(body.data(), body.size(), fmt, ap);
+    body.resize(static_cast<size_t>(n));
     emitText(lv, sink, tag, std::move(body));
+}
+
+MNP_LOG_PRINTF_ATTR(4, 5)
+inline void emit(Level lv, Sink sink, const char* tag, const char* fmt, ...) noexcept {
+    va_list ap;
+    va_start(ap, fmt);
+    emitV(lv, sink, tag, fmt, ap);
+    va_end(ap);
 }
 
 inline void line(Level lv, Sink sink, const char* tag, const std::string& text) noexcept {
