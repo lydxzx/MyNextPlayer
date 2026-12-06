@@ -701,6 +701,7 @@ static int vk_recreate_swapchain(VkRendererPriv* priv) {
                 vkDestroyFramebuffer(priv->device, new_overlay_fbs[j], NULL);
             }
             free(new_overlay_fbs);
+            new_overlay_fbs = NULL;
             goto fail_new;
         }
     }
@@ -717,6 +718,7 @@ static int vk_recreate_swapchain(VkRendererPriv* priv) {
                 vkDestroySemaphore(priv->device, new_render_finished[j], NULL);
             }
             free(new_render_finished);
+            new_render_finished = NULL;
             goto fail_new;
         }
     }
@@ -773,8 +775,15 @@ fail_new:
     for (uint32_t i = 0; i < new_count; i++) {
         if (new_fbs[i]) vkDestroyFramebuffer(priv->device, new_fbs[i], NULL);
         if (new_views[i]) vkDestroyImageView(priv->device, new_views[i], NULL);
+        if (new_overlay_fbs && new_overlay_fbs[i]) {
+            vkDestroyFramebuffer(priv->device, new_overlay_fbs[i], NULL);
+        }
+        if (new_render_finished && new_render_finished[i]) {
+            vkDestroySemaphore(priv->device, new_render_finished[i], NULL);
+        }
     }
     free(new_images); free(new_views); free(new_fbs);
+    free(new_overlay_fbs); free(new_render_finished);
     vkDestroySwapchainKHR(priv->device, new_chain, NULL);
     MNP_LOGE_ERR("VK", "vk.swapchain_recreate_failed step=rebuild_resources action=keep_old");
     return -1;
