@@ -232,19 +232,53 @@ if(WIN32)
     # vk_renderer.c 是**直接调用** Vulkan API（非 dlopen），故必须链接
     # vulkan-1.lib（vcpkg vulkan-loader 提供）。仅 vk_video_probe 走 dlopen。
     set(MNP_VULKAN_LIB   vulkan-1)
-    # vcpkg 静态库的传递依赖（库名对应 installed/<triplet>/lib/*.lib）：
-    #   libexpatMD — fontconfig 的 XML 解析
-    #   zs         — zlib（freetype 的 gzip 支持）
-    #   bz2        — bzip2（freetype 的 bzip2 支持）
-    #   libpng16   — libpng（freetype 的 PNG embedded bitmap）
-    #   brotlidec + brotlicommon — brotli（freetype 的 WOFF2 支持）
+    # vcpkg 静态库的传递依赖（freetype 的 gzip/bzip2/PNG/WOFF2 支持、
+    # fontconfig 的 XML 解析）。这六个库是**间接依赖**：我们的代码不直接
+    # 调用它们，但静态链 freetype/fontconfig 时符号要在这里解析。
+    #
+    # 必须按「真实文件名」解析后链接，不能写裸库名：裸名要求库文件恰好
+    # 叫这个名字，而 vcpkg 的产物名随版本/基线变化——zlib 1.4 在开发机上是
+    # zs.lib，在干净的 CI runner 上就是别的名字，于是链接期报
+    #   LNK1181: cannot open input file 'zs.lib'
+    # （与 292 行 pulse 裸名那次是同一个坑，只是藏得更深：本机有文件，
+    #  云端没有，本地永远复现不出来）。
+    # 这里在 vcpkg 库目录里按候选名解析，找不到就在 Configure 阶段报错——
+    # 问题提前到能看懂的地方，而不是留给链接器猜。
+    if(VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET)
+        set(_mnp_vcpkg_libdir "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib")
+    else()
+        set(_mnp_vcpkg_libdir "")
+    endif()
+    # zlib：产物名随 vcpkg 版本在 zs.lib / zlib.lib 之间变化，两种都认
+    find_library(MNP_LIB_ZLIB      NAMES zlib zs      PATHS "${_mnp_vcpkg_libdir}" NO_DEFAULT_PATH)
+    find_library(MNP_LIB_BZ2       NAMES bz2          PATHS "${_mnp_vcpkg_libdir}" NO_DEFAULT_PATH)
+    find_library(MNP_LIB_PNG       NAMES libpng16 png16 PATHS "${_mnp_vcpkg_libdir}" NO_DEFAULT_PATH)
+    find_library(MNP_LIB_BROTLIDEC NAMES brotlidec    PATHS "${_mnp_vcpkg_libdir}" NO_DEFAULT_PATH)
+    find_library(MNP_LIB_BROTLICOMMON NAMES brotlicommon PATHS "${_mnp_vcpkg_libdir}" NO_DEFAULT_PATH)
+    # expat：vcpkg 静态多线程运行库版本叫 libexpatMD，普通版本叫 expat
+    find_library(MNP_LIB_EXPAT     NAMES expat libexpatMD expatMD libexpat
+                                   PATHS "${_mnp_vcpkg_libdir}" NO_DEFAULT_PATH)
+
     set(MNP_EXTRA_SYS_LIBS
-        libexpatMD
-        zs
-        bz2
-        libpng16
-        brotlidec
-        brotlicommon)
+        ${MNP_LIB_EXPAT}
+        ${MNP_LIB_ZLIB}
+        ${MNP_LIB_BZ2}
+        ${MNP_LIB_PNG}
+        ${MNP_LIB_BROTLIDEC}
+        ${MNP_LIB_BROTLICOMMON})
+
+    foreach(_mnp_libvar
+            MNP_LIB_EXPAT MNP_LIB_ZLIB MNP_LIB_BZ2
+            MNP_LIB_PNG MNP_LIB_BROTLIDEC MNP_LIB_BROTLICOMMON)
+        if(NOT ${_mnp_libvar})
+            message(FATAL_ERROR
+                "${_mnp_libvar} 未找到：vcpkg 库目录为 '${_mnp_vcpkg_libdir}'。\n"
+                "freetype/fontconfig 的静态依赖（expat / zlib / bz2 / libpng / brotli）\n"
+                "必须能在该目录解析到。请确认 vcpkg 已安装 "
+                "freetype[brotli,bzip2,core,png,zlib] 与 fontconfig，"
+                "或检查 VCPKG_INSTALLED_DIR / VCPKG_TARGET_TRIPLET 是否正确。")
+        endif()
+    endforeach()
 else()
     set(MNP_PLATFORM_LIBS pthread dl m)
     set(MNP_VULKAN_LIB   vulkan)

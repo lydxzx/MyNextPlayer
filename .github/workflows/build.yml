@@ -49,7 +49,14 @@ jobs:
             libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev libwayland-dev \
             libdecor-0-dev libasound2-dev libpulse-dev libbz2-dev libssl-dev \
             libva-dev libx11-xcb-dev \
-            libxcb-dri3-dev libxcb-present-dev libxcb-xfixes0-dev libxcb-shm0-dev
+            libxcb-dri3-dev libxcb-present-dev libxcb-xfixes0-dev libxcb-shm0-dev \
+            libglvnd-dev libgl1-mesa-dev libglu1-mesa-dev
+          # GL 开发包：CMakeLists 的 find_package(OpenGL REQUIRED) 需要
+          # libGL.so + libGLX.so + libOpenGL.so 与 GL/gl.h。libglvnd-dev 提供
+          # GLVND 分发库的 .so 与头文件，libgl1-mesa-dev/libglu1-mesa-dev 提供
+          # GL/GLU。缺任一个都会在 Configure 阶段 FATAL（2026-12-06 实测：
+          # "Could NOT find OpenGL (missing OPENGL_opengl_LIBRARY ...)"）。
+          # 本机装了 mesa 开发包所以编得过——runner 是干净镜像，不装就没有。
           sudo pip3 install "meson>=1.11.0"
       - name: Cache Linux dependencies
         id: deps-cache
