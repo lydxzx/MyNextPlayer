@@ -79,9 +79,14 @@ jobs:
       - name: Build
         run: cmake --build build --parallel "$(nproc)"
       - name: Package (deb + tar.gz)
+        # 打包脚本只需要一个可执行文件（库从 $MNP_DEPS_PREFIX/lib 私有化拷贝），
+        # 所以直接给它 Build 步骤实际产出的 build/jishi_player。
+        # 不要写 build/dist/player/jishi_player：dist 是独立的 custom target，
+        # 不在 ALL 里，只跑默认目标不会生成它——2026-12-06 实测就是在这里报
+        # "binary not found: build/dist/player/jishi_player" 而整轮失败。
         run: |
           bash scripts/make_linux_packages.sh \
-            --bin build/dist/player/jishi_player \
+            --bin build/jishi_player \
             --sha "$(git rev-parse --short HEAD)" --formats deb,tar.gz
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
