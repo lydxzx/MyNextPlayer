@@ -281,7 +281,11 @@ inline void emitText(Level lv, Sink sink, const char* tag, std::string text) noe
 // 与那次堆分配；只有超长才回落到堆。终止符用 n+1 容量显式留出——
 // 旧实现给 std::string 只分配 n 字节、却让 vsnprintf 写 n+1 字节（越界 1 字节，
 // 属未定义行为，只是靠标准库实现兜着不炸）。
-MNP_LOG_PRINTF_ATTR(4, 5)
+// 注意第二个属性参数：这个重载的最后一个形参是 va_list，不是 ...。
+// GCC/Clang 的 __format__ 规定「va_list 版本第三个参数必须写 0」，写首个可变
+// 参的序号会被判为 "does not refer to a variable argument list" 直接编译失败
+// （MSVC 上该属性宏为空，本机永远看不到这个错，只有 Linux/CI 会炸）。
+MNP_LOG_PRINTF_ATTR(4, 0)
 inline void emitV(Level lv, Sink sink, const char* tag, const char* fmt,
                   va_list ap) noexcept {
     init();
