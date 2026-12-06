@@ -13,9 +13,10 @@ extern "C" {
    D3D11 backend uses: DwmGetCompositionTimingInfo's rational rateRefresh. */
 long long mnp_win_vsync_ns(void* ctx);
 
-/* Call immediately after SwapBuffers returns. First call prints
-   [MNPPRESCFG] and starts the [MNPVBLK] observer (DXGI desktop output);
-   every call then prints [MNPPRES] seq= q=. No-op unless MNP_PRESENT_TRACE. */
+/* Call immediately after SwapBuffers returns. First call starts the
+   [MNPVBLK] observer (DXGI desktop output) and prints the qpc_freq /
+   observer-start lines; later calls print the seq= q= present line.
+   No-op unless MNP_PRESENT_TRACE / MNP_AVDISP / MNP_PACE_PHASE_LOCK. */
 void mnp_win_present_trace_mark(void);
 
 #ifdef __cplusplus

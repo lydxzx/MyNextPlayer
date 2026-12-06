@@ -14,7 +14,8 @@ typedef struct {
 } GpuRenderer;
 
 // 初始化 GPU 渲染器
-// backend: "gl" 或 "vk"；gl_host = MnpGlHost*（src/platform/mnp_gl_host.h）
+// backend: "gl"/"opengl"、"vk"/"vulkan"、"d3d11"/"direct3d11"；
+// gl_host = MnpGlHost*（src/platform/mnp_gl_host.h，D3D11 后端不使用该宿主包）
 int gpu_renderer_init(GpuRenderer* renderer, const char* backend,
                       void* gl_host, int width, int height);
 
