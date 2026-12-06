@@ -88,6 +88,21 @@ jobs:
           bash scripts/make_linux_packages.sh \
             --bin build/jishi_player \
             --sha "$(git rev-parse --short HEAD)" --formats deb,tar.gz
+      - name: Package (AppImage 单文件)
+        # scripts/make_appimage_linux.sh 仓库里本来就有（旧的 snapshot 里的
+        # AppImage 就是它产的），此前只是没被流水线调用，所以下载页只有
+        # deb/tar.gz。两个前置条件：
+        #  1) MNP_APPIMAGETOOL_SHA256 必填——脚本拒绝无校验和下载；
+        #     取值为 appimagetool continuous 资产的官方 digest
+        #     （release published 2026-11-06，2026-12-06 经 API 查得）。
+        #  2) appimagetool 自身还要再取一次 runtime-x86_64，runner 有网可用；
+        #     离线环境才需要 MNP_APPIMAGE_RUNTIME。
+        # 脚本用 --appimage-extract 解包后调用，不依赖 FUSE。
+        env:
+          MNP_APPIMAGETOOL_SHA256: e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03
+        run: |
+          bash scripts/make_appimage_linux.sh build/jishi_player \
+            "dist-packages/MyNextPlayer-$(git rev-parse --short HEAD)-x86_64.AppImage"
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
