@@ -142,8 +142,15 @@ jobs:
       - name: Publish to Releases (latest, rolling)
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA_SHORT: ${GITHUB_SHA::7}
+          # 本作业没有 checkout，工作目录不是 git 仓库；不给 GH_REPO 的话
+          # gh 会去找 remote 推断仓库，直接失败：
+          #   failed to run git: fatal: not a git repository (parent directories)
+          # 用 GH_REPO 显式指定，比加一步 checkout 更轻。
+          GH_REPO: ${{ github.repository }}
         run: |
+          # 短 sha 必须在 bash 里算：env 段不会展开 ${GITHUB_SHA::7}，
+          # 写在那里会把字面量 "${GITHUB_SHA::7}" 当成标题发出去。
+          SHA_SHORT="${GITHUB_SHA::7}"
           gh release delete latest --yes --cleanup-tag || true
           {
             echo "自动构建 \`${SHA_SHORT}\`（${GITHUB_SHA}）"
