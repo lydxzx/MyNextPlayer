@@ -282,11 +282,23 @@ static std::mutex g_slot_mutex;
 static std::condition_variable g_slot_cv;
 static std::atomic<bool> g_pinned_shutdown{false};
 static std::atomic<bool> g_pinned_failed{false};
+// 槽位内存/DtoH 拷贝的运行期降级标志（WSLg 等环境）；按场复位，见 init_pinned_slots。
+static bool g_malloc_ring = false;
+static bool g_use_sync_memcpy = false;   // WSLg dxg 可能仅实现同步 DtoH
+static bool g_use_ffmpeg_transfer = false;  // 裸 memcpy2D 完全不可用：用 FFmpeg 内建 DtoH 写槽位
+static int g_ff_fail_count = 0;
 
 static bool init_pinned_slots(int width, int height, AVPixelFormat sw_format) {
     // 新的一轮初始化：清掉上一场留下的关闭/失败闩，否则一次失败会让后续每场都走同步回读。
     g_pinned_shutdown = false;
     g_pinned_failed = false;
+    // 降级路径标志同样按场复位：否则上一场 WSLg 锁页 DMA 不可用留下的
+    // g_malloc_ring 会让新场用 cuMemHostAlloc 取得的锁页内存在释放时走错
+    // free 路径（分配/释放不配对）；g_use_* 残留也会让新场永久停在降级拷贝。
+    g_malloc_ring = false;
+    g_use_sync_memcpy = false;
+    g_use_ffmpeg_transfer = false;
+    g_ff_fail_count = 0;
     // 打包布局：stride = width × bpp 字节。
     // NV12: Y 每行 width 字节，UV 每行 width/2×2 = width 字节；
     // P010: Y 每行 width×2 字节，UV 每行 width/2 纹素×4 = width×2 字节。
@@ -371,10 +383,6 @@ static void pinned_slot_release(void* opaque, uint8_t* /*data*/) {
 }
 
 // ── 槽位内存：默认锁页；WSLg 锁页 DMA 不可用时降级为普通内存环 ──
-static bool g_malloc_ring = false;
-static bool g_use_sync_memcpy = false;   // WSLg dxg 可能仅实现同步 DtoH
-static bool g_use_ffmpeg_transfer = false;  // 裸 memcpy2D 完全不可用：用 FFmpeg 内建 DtoH 写槽位
-static int g_ff_fail_count = 0;
 static void* g_scratch = nullptr;        // 一次性诊断缓冲（普通内存）
 
 static void* alloc_slot_mem(size_t size) {
@@ -1048,6 +1056,12 @@ bool cuda_gfx_release_session() {
     g_last_gl_interop_reason = "none";
     g_pinned_shutdown = false;
     g_pinned_failed = false;
+    // 锁页环/拷贝降级标志随会话一并复位（与 init_pinned_slots 双保险），
+    // 避免下一场按上一场的降级口径分配或释放内存。
+    g_malloc_ring = false;
+    g_use_sync_memcpy = false;
+    g_use_ffmpeg_transfer = false;
+    g_ff_fail_count = 0;
     g_slot_w = g_slot_h = 0;
     return true;
 }
