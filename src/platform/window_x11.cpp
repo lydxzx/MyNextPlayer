@@ -17,6 +17,7 @@
 #if !defined(_WIN32)
 
 #include "core/embedded_font.h"
+#include "core/config/mnp_env.h"   // 开关统一入口（MNP_X11_GL）
 #include "platform/platform_window.h"
 #include "platform/window_common.h"
 #include "platform/window_icon.h"
@@ -378,7 +379,7 @@ public:
         // ---- GL 后端：Linux 默认 EGL；EGL 初始化/上下文/表面失败才回落 GLX ----
         // 选路必须与 probeGl33 同一套判据，否则探测与实际渲染会建出不同后端。
         if (cfg.gl) {
-            const char* glenv = std::getenv("MNP_X11_GL");
+            const char* glenv = mnp_env("MNP_X11_GL");
             const bool force_glx = glenv && std::strcmp(glenv, "glx") == 0;
             if (!force_glx) {
                 egl_.reset(new X11EglBackend());
@@ -1213,7 +1214,7 @@ public:
         Display* dpy = XOpenDisplay(nullptr);
         if (!dpy) return false;
 
-        const char* glenv = std::getenv("MNP_X11_GL");
+        const char* glenv = mnp_env("MNP_X11_GL");
         const bool force_glx = glenv && std::strcmp(glenv, "glx") == 0;
         if (!force_glx) {
             X11EglBackend egl;

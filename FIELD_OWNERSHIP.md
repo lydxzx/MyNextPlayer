@@ -17,8 +17,10 @@
      —— 会话收尾；受 `MNP_NO_CONFIG_SAVE` 门控（测试/门禁进程禁止写用户配置，
      见 `tests/TEST_HOOKS.md`）。
   2. `recordHistory()`（`src/main.cpp` 宿主匿名命名空间）—— 每次开始播放记
-     历史后立即落盘；**不查 `MNP_NO_CONFIG_SAVE`**，靠 ctest 环境的 HOME 隔离兜底
-     （`mnp_test_env` 把 HOME 指向沙箱，写入落在沙箱内不污染真实配置）。
+     历史后立即落盘；同样受 `MNP_NO_CONFIG_SAVE` 门控（开关置位时整个函数
+     直接返回，不写内存也不落盘）。媒体层历史
+     `mnp_media_history_set`（`src/media/mnp_media.cpp`）规则一致：置位时
+     只更新内存、跳过写盘，进程内 `get` 语义不变。
 
 ## 2. 运行期写入的字段（有代码写入路径）
 

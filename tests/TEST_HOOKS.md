@@ -20,7 +20,7 @@
 | `MNP_FAKE_PKT_ALLOC_FAIL` | 非 0 | 模拟 `AVPacket` 分配失败（OOM 路径） | `src/pipeline/pipeline_setup.cpp:81` | `bench/verify_oom_path_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_INJECT_RENDER_FAIL` | 非 0 | `render()` 恒回报"没上屏"（EOF/收尾路径） | `src/render/renderer.cpp:88` | `bench/verify_eof_teardown.sh` |
 | `MNP_IO_PARK_MS` | 毫秒；默认 2000 | seek 前 IO worker 停车握手超时注入（确定性命中 abandon 分支） | `src/pipeline/demux_supply.cpp:873` | `bench/verify_ioworker_slow_win.sh`；`bench/ci_gate_win.sh` |
-| `MNP_NO_CONFIG_SAVE` | 非 0 | 退出时不写用户配置（防 e2e 的 2x/0.5x 污染下一条真实播放） | `src/pipeline/playback_lifecycle.cpp:24` | 全部 ctest（`ctest_win.sh` / `ctest_linux.sh` 统一设置） |
+| `MNP_NO_CONFIG_SAVE` | 非 0 | 不写用户配置（防 e2e 的 2x/0.5x 污染下一条真实播放）；同时挡住宿主 `recordHistory` 与媒体层 `mnp_media_history_set` 的历史落盘（后者只更内存） | `src/pipeline/playback_lifecycle.cpp:24`、`src/main.cpp:306`、`src/media/mnp_media.cpp:799` | 全部 ctest（`ctest_win.sh` / `ctest_linux.sh` 统一设置） |
 | `MNP_FILL_BURN` | 帧数 N | 重复遍历到离屏 FBO 制造填充压力 | `src/video/out/gl_video_pass.c:701` | P4.1 填充门禁（`bench/verify_p4_1*.sh`） |
 | `MNP_DUMP_FRAME` | 帧序号 N | 把第 N 个渲染帧写为 PPM | `src/render/renderer.cpp:182`、`:863` | 像素比色/后端平价门禁 |
 | `MNP_DUMP_PTS` | 相对媒体秒 T | 把首个 `rel>=T` 的帧写为 PPM | `src/render/renderer.cpp:185`、`:865` | 跨后端同帧比色门禁 |

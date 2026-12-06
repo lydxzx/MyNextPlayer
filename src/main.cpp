@@ -307,6 +307,12 @@ void recordHistory(const std::string& path) {
     if (path.empty()) {
         return;
     }
+    // 测试/门禁进程禁止写用户配置：e2e 每开一条片源都会把带查询串的完整
+    // 地址写进真实 ~/.jishi_player.conf（ctest 靠 HOME 沙箱兜底，但直接跑
+    // build 里的 exe 时没有那层兜底）。
+    if (mnp_env("MNP_NO_CONFIG_SAVE")) {
+        return;
+    }
     auto& cfg = jishi::config::ConfigManager::getInstance();
     std::vector<std::string> items;
     for (int i = 0; i < HISTORY_MAX; i++) {
@@ -805,7 +811,7 @@ int main(int argc, char* argv[]) {
         }
         mnp_setenv("RENDER_BACKEND", backend);
 #ifdef _WIN32
-    } else if (!getenv("RENDER_BACKEND")) {
+    } else if (!mnp_env("RENDER_BACKEND")) {
         // 【转默认】Windows 默认走 D3D11（解码与渲染同一个 API）。
         // 依据（同轮配对，Intel HD 630）：CPU 0.42~0.51 倍、RSS 168→123 / 330→279 /
         // 1047→950MB、4K 与 10bit/HDR 逐像素平价（verify_r_d3d11 **75/0**，含 ⑭ 色彩矩阵
@@ -1270,8 +1276,9 @@ int main(int argc, char* argv[]) {
                 MNP_LOGI_OUT("Pipeline",
                              "session.retry reason=renderer_init_failed attempt=1 "
                              "max=1 backend=gl");
+                const char* backend_env = mnp_env("RENDER_BACKEND");
                 fprintf(stderr, "[Pipeline] %s 渲染器初始化失败 => 本条媒体改用 gl 重开\n",
-                        getenv("RENDER_BACKEND") ? getenv("RENDER_BACKEND") : "-");
+                        backend_env ? backend_env : "-");
                 fflush(stderr);
                 ffwd_notice = "默认后端不可用：已自动改用 gl";
                 mnp_setenv("RENDER_BACKEND", "gl");

@@ -4,6 +4,8 @@
 // =====================================================================
 #include "media/mnp_media.h"
 
+#include "core/config/mnp_env.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -794,6 +796,10 @@ int mnp_media_history_set(MnpMediaHistory* h, const char* url,
         im->pos = pos;
         path = im->path;
     }
+    // 测试/门禁进程禁止落盘（与 stopSessionRuntime 的开关同义）：历史存的是
+    // 带查询串的完整地址，e2e 每开一个流就会把它写进真实历史文件。内存态
+    // 照旧更新，进程内 get 语义不变，只有"跨进程重开"看不到。
+    if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
     // 写盘在锁外：原子写是磁盘 I/O，持 mu 会把并发的 history_get
     // 卡到写完为止（磁盘慢时表现为整段卡顿）。快照 pos/url 后写。
     const bool ok = writeFileAtomically(path, [&](std::ostream& f) {

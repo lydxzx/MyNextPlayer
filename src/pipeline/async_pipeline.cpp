@@ -2,6 +2,9 @@
 #include "core/config/mnp_env.h"
 #include "pipeline/live_start_align.h"
 #include "util/log.h"
+#ifdef _WIN32
+#include "util/mnp_home.h"            // 临时目录唯一入口（stall 转储落点，仅 Windows 侧）
+#endif
 #include "pipeline/startup_probe.h"
 #include "subtitle/osd_manager.h"
 
@@ -525,11 +528,9 @@ void AsyncPipeline::stallWatchdogLoop() {
                     (int)is_seeking_.load(), (int)eof_reached_.load());
             jishi::log::dumpRing("stall");
 #ifdef _WIN32
-            const char* tmp = getenv("TEMP");
-            if (!tmp || !*tmp) tmp = ".";
             char path[512];
-            snprintf(path, sizeof(path), "%s/mnp_stall_%lu.dmp", tmp,
-                     (unsigned long)GetCurrentProcessId());
+            snprintf(path, sizeof(path), "%s/mnp_stall_%lu.dmp",
+                     mnp_temp_dir(), (unsigned long)GetCurrentProcessId());
             const bool ok = mnp_write_stall_dump(path);
             // 写盘成功/失败是不同结局：分开两条，不给确定原因留合并空间
             if (ok) {

@@ -383,7 +383,7 @@ void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
     if (!track || track->n_styles <= 0) return;
 
     auto envOrCfgStr = [](const char* env, const char* key) {
-        const char* e = getenv(env);
+        const char* e = mnp_env(env);
         if (e && *e) return std::string(e);
         auto& cfg = jishi::config::ConfigManager::getInstance();
         if (cfg.isLoaded()) {

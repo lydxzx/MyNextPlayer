@@ -15,6 +15,13 @@
  * reference）。各文件均已调用本函数，无 unused-static 告警之虞。
  * 收益：单点可发现（docs/SWITCHES.md 的开关从此有唯一入口可查）、
  * 后续加缓存/去重告警/解析辅助只改这一个头文件。
+ *
+ * 登记在外的三处例外（都是外部约定的系统变量，不是本项目的开关，语义必须
+ * 与第三方一致，收进来只会多一层间接）：
+ *   1) src/main.cpp 的 LC_ALL/LC_MESSAGES/LANG——libc 区域设置取值的三级回退；
+ *   2) src/main.cpp 的 FONTCONFIG_FILE——libfontconfig 自己的变量，我们只写不读语义；
+ *   3) include/util/log.h 的 XDG_STATE_HOME/HOME 链（见 mnp_home.h 头注释）。
+ * 临时目录同理走 mnp_home.h 的 mnp_temp_dir()，不在这里另开一个入口。
  */
 #include <stdlib.h>   /* getenv：C/C++ 两侧都取全局命名空间声明 */
 
