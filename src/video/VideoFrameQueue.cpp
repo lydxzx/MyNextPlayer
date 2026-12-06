@@ -79,13 +79,15 @@ AVFrame* VideoFrameQueue::pop(uint64_t* epoch, uint64_t* landing_gen) {
             landing_gen_.pop_front();
             if (landing_gen) *landing_gen = g;
         }
-    }
-    if (age_ms >= 0.0) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++age_n_;
-        age_sum_ms_ += age_ms;
-        if (age_ms > age_max_ms_) age_max_ms_ = age_ms;
-        if (age_samples_.size() < kAgeSamples) age_samples_.push_back(age_ms);
+        // 驻留统计就地入账：原来在出临界区后为它再拿一次锁、再算一次时间，
+        // 等于每帧两次 lock/unlock 加两次 notify。统计量只在持锁时读写，
+        // 语义与挪进来之前完全一致。
+        if (age_ms >= 0.0) {
+            ++age_n_;
+            age_sum_ms_ += age_ms;
+            if (age_ms > age_max_ms_) age_max_ms_ = age_ms;
+            if (age_samples_.size() < kAgeSamples) age_samples_.push_back(age_ms);
+        }
     }
     // 腾出一个空位 → 唤醒可能阻塞在 push 的生产者
     cv_not_full_.notify_one();

@@ -31,6 +31,25 @@ static const char* mnp_home_dir(void) {
     return (h && *h) ? h : NULL;
 }
 
+// 临时目录判定的唯一入口（与家目录同口径，C/C++ 两栖、header-only）。
+//
+// 为什么需要它：帧转储 / 截图 / vk 与此相关的三处代码各自写了一遍
+// "Windows 取 TEMP、缺失退回当前目录；POSIX 硬编码 /tmp"，且都是在**运行期
+// 每次调用**重新 getenv。语义收口后：
+//   Windows：TEMP → TMP → "."（GETENV 静态存储指针，不分配）；
+//   POSIX  ："/tmp"（与旧行为逐字一致，不引入 TMPDIR，避免 chroot 内行为漂移）。
+// 返回值可直接拼 "文件名"，**不带**结尾分隔符。
+static const char* mnp_temp_dir(void) {
+#ifdef _WIN32
+    const char* t = getenv("TEMP");
+    if (!t || !*t) t = getenv("TMP");
+    if (!t || !*t) return ".";
+    return t;
+#else
+    return "/tmp";
+#endif
+}
+
 #ifdef __cplusplus
 #include <string>
 namespace jishi {
@@ -38,6 +57,10 @@ namespace util {
 inline std::string homeDir() {
     const char* h = mnp_home_dir();
     return h ? std::string(h) : std::string();
+}
+inline std::string tempDir() {
+    const char* t = mnp_temp_dir();
+    return t ? std::string(t) : std::string();
 }
 }  // namespace util
 }  // namespace jishi

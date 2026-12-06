@@ -8,6 +8,7 @@
 #include "pipeline/startup_probe.h"
 #include "pipeline/sync_decision.h"
 #include "pipeline/sync_diag.h"
+#include "pipeline/sync_windows.h"
 #include "util/log.h"
 
 #include <algorithm>
@@ -112,7 +113,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
             clock_gettime(CLOCK_MONOTONIC, &ts_now);
             const long long now_ms17 = ts_now.tv_sec * 1000LL + ts_now.tv_nsec / 1000000LL;
             const bool pair_fresh =
-                pair_age_ms > 0 && (now_ms17 - pair_age_ms) < 30000;
+                pair_age_ms > 0 && (now_ms17 - pair_age_ms) < sync_window::kPairFreshMs;
             if (!audio_output_.audioClockValid() || anchor_before <= 0.0 ||
                 audio_at_jump < 0.0 || !pair_fresh) {
                 // 时钟不可用/配对偏移过期（极端：欠载、重连、长时间未对齐）：
@@ -167,7 +168,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         aclk_was_valid_ = aclk_valid_now;
         const bool aclk_just_valid =
             aclk_valid_now && aclk_valid_since_ms_ > 0 &&
-            (mnpUiNowMs() - aclk_valid_since_ms_) < 300;
+            (mnpUiNowMs() - aclk_valid_since_ms_) < sync_window::kAclkValidSettleMs;
         const double clock_step =
             last_sync_audio_clock_ >= 0.0 ? audio_time - last_sync_audio_clock_ : 1.0;
         last_sync_audio_clock_ = audio_time;
@@ -190,7 +191,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         // 音频锚点 0.3s，起播后由一次等待吸收。
         const long long pin_arm_ms = audio_gate_.armed_since_ms.load(std::memory_order_relaxed);
         const bool pin_expired =
-            pin_arm_ms > 0 && (mnpUiNowMs() - pin_arm_ms) > 300;
+            pin_arm_ms > 0 && (mnpUiNowMs() - pin_arm_ms) > sync_window::kGatePinExpireMs;
         if (!is_seek_landing && !pause_.paused_ && !pin_expired && audioGateHolding()) {
             const double gate_anchor =
                 audio_gate_.first_pts.load(std::memory_order_relaxed);
@@ -200,11 +201,11 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
                 bool hold_ok = true;
                 if (audio_gate_.present_pending.load(std::memory_order_relaxed)) {
                     const long long since = audioGatePendingSinceMs();
-                    if (since > 0 && mnpUiNowMs() - since > 1600) {
+                    if (since > 0 && mnpUiNowMs() - since > sync_window::kGatePendingCapMs) {
                         hold_ok = false;
                     }
                 }
-                if (hold_ok && (double)frame_pts * tb_hold > gate_anchor + 0.10) {
+                if (hold_ok && (double)frame_pts * tb_hold > gate_anchor + sync_window::kGatePinAdvanceS) {
                     if (audio_gate_.present_pending.load(std::memory_order_relaxed)) {
                         requestAudioGateReleaseAfterPresent();
                     }
@@ -244,7 +245,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         last_sync_diff_.store(diff, std::memory_order_relaxed);
         // 维护"已对齐呈现"的内容配对偏移（直播跳变快进的目标基准）。
         // 只有 |diff|≤0.15s（在同步容差内）才更新，解码断档/抖动不污染。
-        if (audio_stream && std::fabs(diff) <= 0.15 &&
+        if (audio_stream && std::fabs(diff) <= sync_window::kPairToleranceS &&
             audio_output_.audioClockValid()) {
             sync_pair_offset_.store(
                 audio_output_.anchorPts() + audio_time - frame_pts * av_q2d(time_base_),

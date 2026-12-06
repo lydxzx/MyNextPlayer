@@ -81,12 +81,26 @@ __pycache__/
 *.pyc
 
 # ===== 第三方获取目录/脚手架 =====
-third_party/ffmpeg/
+# 不带尾部斜杠：Linux 侧 third_party/ffmpeg 是符号链接，带斜杠的模式匹配不到
+third_party/ffmpeg
 third_party/ffmpeg-win/
 third_party/static-deps-win/
 third_party/.static-deps-win.zip
 third_party/**/tmp/
 third_party/**/src/*-stamp/
+
+# ===== 本地截图 / 说明图（不入库）=====
+# win.png / linux.png 是发布说明用的界面截图，不是产品资产
+linux.png
+win.png
+
+# ===== 本地私有构建脚本（不入库，见 REPO_POLICY 私有清单）=====
+# rebuild_dist_win.bat 是双击重建 Windows dist 的本机脚本，路径与 vcpkg 前缀
+# 都是本机事实，公开镜像不该带
+scripts/rebuild_dist_win.bat
+
+# ===== 本地评审/变更历史草稿（不入库）=====
+docs/history/
 
 # ===== 临时文件 =====
 *.tmp

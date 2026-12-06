@@ -1,6 +1,7 @@
 #include "renderer.h"
 #include "core/config/mnp_env.h"
 #include "util/log.h"
+#include "util/mnp_home.h"   // mnp_temp_dir()：帧转储临时目录的唯一入口
 
 #include <chrono>
 #include <cstdio>
@@ -952,13 +953,9 @@ void Renderer::dumpFrameIfNeeded(double frame_pts, double frame_rel) {
         // 与 D3D11 同约定：后端自己在 swap 之前回读当前后备图像
         //（vk 路径没有 GL 上下文，不能落到下面的 glReadPixels）。
         char vpath[256];
-#ifdef _WIN32
-        const char* vtmp = getenv("TEMP");
-        if (!vtmp || !*vtmp) vtmp = ".";
-        snprintf(vpath, sizeof(vpath), "%s/mnp_frame_%d.ppm", vtmp, dump_tag);
-#else
-        snprintf(vpath, sizeof(vpath), "/tmp/mnp_frame_%d.ppm", dump_tag);
-#endif
+        // 临时目录统一走 mnp_temp_dir()：原先三处各自 getenv("TEMP") 且
+        // Windows/POSIX 分支各写一遍，运行期每次转储都要重新读环境变量。
+        snprintf(vpath, sizeof(vpath), "%s/mnp_frame_%d.ppm", mnp_temp_dir(), dump_tag);
         if (gpu_renderer_save_screenshot(&gpu_renderer_, vpath, w, h) != 0) {
             MNP_LOGE_ERR("Renderer", "dump.readback_failed backend=vk path=%s action=no_dump", vpath);
             return;
@@ -977,13 +974,7 @@ void Renderer::dumpFrameIfNeeded(double frame_pts, double frame_rel) {
         // 与下面 GL 路径逐行翻转后的 PPM 同口径）。文件名与日志行格式完全复用，
         // 比色门禁不必区分两条路。
         char dpath[256];
-#ifdef _WIN32
-        const char* dtmp = getenv("TEMP");
-        if (!dtmp || !*dtmp) dtmp = ".";
-        snprintf(dpath, sizeof(dpath), "%s/mnp_frame_%d.ppm", dtmp, dump_tag);
-#else
-        snprintf(dpath, sizeof(dpath), "/tmp/mnp_frame_%d.ppm", dump_tag);
-#endif
+        snprintf(dpath, sizeof(dpath), "%s/mnp_frame_%d.ppm", mnp_temp_dir(), dump_tag);
         if (gpu_renderer_save_screenshot(&gpu_renderer_, dpath, w, h) != 0) {
             MNP_LOGE_ERR("Renderer", "dump.readback_failed backend=d3d11 path=%s action=no_dump",
                          dpath);
@@ -1006,16 +997,10 @@ void Renderer::dumpFrameIfNeeded(double frame_pts, double frame_rel) {
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     
     char path[256];
-#ifdef _WIN32
     // 【Windows 适配】原路径硬编码 /tmp/，在 Windows 下 fopen 必失败 →
     // dump 文件永不生成（表现为"帧转储功能在 Windows 上失效"）。
-    // 改用 %TEMP%（回退当前目录）。
-    const char* tmpdir = getenv("TEMP");
-    if (!tmpdir || !*tmpdir) tmpdir = ".";
-    snprintf(path, sizeof(path), "%s/mnp_frame_%d.ppm", tmpdir, dump_tag);
-#else
-    snprintf(path, sizeof(path), "/tmp/mnp_frame_%d.ppm", dump_tag);
-#endif
+    // 现统一由 mnp_temp_dir() 决定（Windows TEMP/TMP→"."，POSIX /tmp）。
+    snprintf(path, sizeof(path), "%s/mnp_frame_%d.ppm", mnp_temp_dir(), dump_tag);
     FILE* f = fopen(path, "wb");
     if (!f) {
         MNP_LOGE_ERR("Renderer", "dump.open_failed path=%s", path);

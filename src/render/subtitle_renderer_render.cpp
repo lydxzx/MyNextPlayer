@@ -141,14 +141,16 @@ void SubtitleRenderer::processAssImages(ASS_Image* img_list, SDL_Texture*& textu
 
     // 如果需要保存像素，转换为RGBA并保存
     if (out_pixels != nullptr) {
-        out_pixels->resize(width * height * 4);
-        for (int i = 0; i < width * height; ++i) {
-            int src_idx = i * 4;
-            int dst_idx = i * 4;
-            (*out_pixels)[dst_idx + 0] = bgra_buffer[src_idx + 2];  // R
-            (*out_pixels)[dst_idx + 1] = bgra_buffer[src_idx + 1];  // G
-            (*out_pixels)[dst_idx + 2] = bgra_buffer[src_idx + 0];  // B
-            (*out_pixels)[dst_idx + 3] = bgra_buffer[src_idx + 3];  // A
+        // 与上方合成缓冲同一口径：先转 size_t 再相乘。int 相乘在 8K 以上
+        // 字幕画布（7680×4320×4 = 132M 仍在范围内）之后会翻负，属隐患。
+        const size_t px_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+        out_pixels->resize(px_count * 4);
+        for (size_t i = 0; i < px_count; ++i) {
+            const size_t idx = i * 4;
+            (*out_pixels)[idx + 0] = bgra_buffer[idx + 2];  // R
+            (*out_pixels)[idx + 1] = bgra_buffer[idx + 1];  // G
+            (*out_pixels)[idx + 2] = bgra_buffer[idx + 0];  // B
+            (*out_pixels)[idx + 3] = bgra_buffer[idx + 3];  // A
         }
     }
 

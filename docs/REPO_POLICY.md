@@ -46,6 +46,8 @@
 | 播放源/媒体 | 任何 `.m3u`、`.m3u8`、`.ts`、`.m4s`、`.mp4`、`.mkv`、`.mpd`、抓包、截图样本 | **敏感 + 体积** |
 | 一次性脚本 | `auto_verify.sh`、`compare_benchmark.sh`、`monitor_player.sh`、`test_render_backends.sh`、压测/探针脚本 | 私有测试资产 |
 | 本地启动 | `play_hls.sh/.bat`、`mnp_win_play.bat`、`run_linux_player.bat`、`.jishi_player.conf(.example)` | 只服务本机 |
+| 本机构建脚本 | `scripts/rebuild_dist_win.bat` | 双击重建 Windows `dist` 用；内含本机 vcpkg 前缀与盘符，公开镜像不适用 |
+| 评审/变更历史草稿 | `docs/history/`、`linux.png`、`win.png` | 本机草稿与界面截图，非产品资产 |
 | 字节码 | `*.pyc`、`__pycache__/` | 可再生成 |
 | 脚手架 | `third_party/**/tmp/**`、`third_party/**/src/*-stamp/**` | FetchContent 中间态 |
 | 凭据 | `gh_token.txt`、`.env`、`*.pem`、`*.key` | 安全红线 |

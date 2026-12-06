@@ -952,6 +952,14 @@ bool AsyncPipeline::initRendererWithDecoder(AVCodecParameters* codecpar,
     std::thread dec_thr([this, fmt_ctx, &dec_init_ok]() {
         dec_init_ok = video_decoder_.init(video_stream_index_, fmt_ctx);
     });
+    // 异常安全守卫：joinable 的 std::thread 一旦在 unwind 中析构就直接
+    // std::terminate。当前 initRenderer 只返回 bool 不抛，但这条路径上
+    // 任何未来新增的 throw（std::stoi / std::string 分配失败等）都会变成
+    // 整进程静默终止。守卫在正常路径下与显式 join 互为兜底（判 joinable）。
+    struct DecThreadJoiner {
+        std::thread& t;
+        ~DecThreadJoiner() { if (t.joinable()) t.join(); }
+    } dec_join_guard{dec_thr};
 
     // 【渲染 API】头less 模式：无窗口/GL 上下文——跳过 renderer 初始化
     //（视频帧走 HW SYNC-CPU 或 SW 路径到 CPU，显示帧快照交外部上下文）
