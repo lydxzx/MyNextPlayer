@@ -264,6 +264,7 @@ static GLuint compile_shader(GLenum type, const char* src) {
         char info_log[512];
         glGetShaderInfoLog(shader, 512, NULL, info_log);
         MNP_LOGE_ERR("GL", "gl.shader_compile_failed log=%s", info_log);
+        glDeleteShader(shader);
         return 0;
     }
     return shader;
@@ -794,6 +795,8 @@ int gl_ensure_nv12_resolved(GlRendererPriv* priv) {
         char info_log[512];
         glGetProgramInfoLog(priv->shader_program_nv12, 512, NULL, info_log);
         MNP_LOGE_ERR("GL", "gl.nv12_program_link_failed stage=resolve log=%s", info_log);
+        glDeleteProgram(priv->shader_program_nv12);
+        priv->shader_program_nv12 = 0;
         priv->nv12_prog_failed = 1;
         return -1;
     }
@@ -914,8 +917,10 @@ static void upload_plane(GlRendererPriv* priv, int plane, GLuint tex,
         }
     }
 
-    // 同步直接上传（用 stride 跳过 padding）
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, src_stride);
+    // 同步直接上传（用 stride 跳过 padding）。GL_UNPACK_ROW_LENGTH 的单位是
+    // 纹素（像素）而非字节，每行纹素数 = 字节 stride / bpp（与 mnp_render.cpp
+    // 上传口径一致）；直接传字节 stride 在 16-bit 平面上会把行间距放大 bpp 倍。
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, bpp > 0 ? src_stride / bpp : 0);
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex_w, tex_h, data_fmt, data_type, src);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -1480,6 +1485,8 @@ static int gl_init_build_nv12_program(GlRendererPriv* priv) {
                 char info_log[512];
                 glGetProgramInfoLog(priv->shader_program_nv12, 512, NULL, info_log);
                 MNP_LOGE_ERR("GL", "gl.nv12_program_link_failed stage=init log=%s", info_log);
+                glDeleteProgram(priv->shader_program_nv12);
+                priv->shader_program_nv12 = 0;
                 return -1;
             }
             gl_bind_nv12_uniforms(priv);
