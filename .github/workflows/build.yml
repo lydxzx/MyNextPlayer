@@ -101,8 +101,11 @@ jobs:
         env:
           MNP_APPIMAGETOOL_SHA256: e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03
         run: |
+          # 输出路径必须给绝对路径：脚本末尾会 cd 到临时目录再执行 $OUT 做
+          # --appimage-extract 自检，相对路径换个工作目录就找不到文件
+          # （2026-12-06 实测：打包 Success 之后 exit 127）。
           bash scripts/make_appimage_linux.sh build/jishi_player \
-            "dist-packages/MyNextPlayer-$(git rev-parse --short HEAD)-x86_64.AppImage"
+            "$PWD/dist-packages/MyNextPlayer-$(git rev-parse --short HEAD)-x86_64.AppImage"
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
