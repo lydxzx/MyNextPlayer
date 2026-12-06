@@ -106,6 +106,13 @@ jobs:
           # （2026-12-06 实测：打包 Success 之后 exit 127）。
           bash scripts/make_appimage_linux.sh build/jishi_player \
             "$PWD/dist-packages/MyNextPlayer-$(git rev-parse --short HEAD)-x86_64.AppImage"
+      - name: Stage licenses into artifact
+        # release 作业没有 checkout（为了省一步），拿不到仓库根目录的 LICENSE，
+        # 所以在构建侧把它们塞进 dist-packages/，跟着 artifact 一起流到发布页。
+        # 缺这两个文件的话对外分发不符合 FFmpeg(LGPL) 与 DejaVu 字体的署名要求。
+        run: |
+          cp LICENSE THIRD_PARTY_NOTICES.md dist-packages/
+          ls -l dist-packages/
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -157,6 +164,14 @@ jobs:
           pattern: mynextplayer-*
           path: rel
           merge-multiple: true
+      - name: Generate SHA256SUMS
+        # 只对二进制出校验和：先把文件清单固定下来，避免 shell 先建出空的
+        # SHA256SUMS.txt 又把自己算进去（`sha256sum * > SHA256SUMS.txt` 的坑）。
+        run: |
+          cd rel
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort > /tmp/filelist
+          xargs -a /tmp/filelist sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Publish to Releases (latest, rolling)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,6 +194,8 @@ jobs:
             echo "|---|---|---|"
             echo "| *.tar.gz / *.deb | Linux | glibc ≥ 2.35，依赖库已私有化进包 |"
             echo "| jishi_player.exe / .com | Windows | 单文件静态链接，字体已嵌入 |"
+            echo "| SHA256SUMS.txt | 通用 | 下载后在该目录执行 \`sha256sum -c SHA256SUMS.txt\` 校验 |"
+            echo "| LICENSE / THIRD_PARTY_NOTICES.md | 通用 | 许可证与第三方依赖声明 |"
           } > notes.md
           gh release create latest rel/* --target "$GITHUB_SHA" \
             --title "最新构建 ${SHA_SHORT}" --notes-file notes.md
