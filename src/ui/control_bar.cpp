@@ -560,26 +560,24 @@ void ControlBar::drawMenu() {
                  22, 22, 22, 245);
         fillRect(menu_rect_.x, menu_rect_.y + header_h_ - 1, menu_rect_.w, 1,
                  90, 90, 90, 235);
-        const int total = (int)playlist_.titles.size();
-        const int cur = playlist_.current;
-        char title[64];
-        std::snprintf(title, sizeof(title), "PLAYLIST  %d/%d",
-                      cur >= 0 ? cur + 1 : 0, total);
-        drawString(title, menu_rect_.x + menu_pad_,
-                   menu_rect_.y + header_h_ / 2, textPx());
+        // 标题与可见范围文本在 layoutCanvas 里算好；标题裁到范围/叉左侧，
+        // 保证两串数字在窄窗口下也不会互相覆盖。
+        const int range_w = header_range_.empty()
+                                ? 0
+                                : stringWidth(header_range_, textPx());
+        const int range_x = close_rect_.x - menu_pad_ - range_w;
+        const int title_clip = header_range_.empty() ? close_rect_.x - menu_pad_
+                                                     : range_x - menu_pad_;
+        drawString(header_text_, menu_rect_.x + menu_pad_,
+                   menu_rect_.y + header_h_ / 2, textPx(), title_clip);
         if (hover_close_) {
             blendRect(close_rect_.x, close_rect_.y, close_rect_.w,
                       close_rect_.h, 255, 255, 255, 40);
         }
         // 可见范围提示：100+ 频道时告诉用户现在看到的是哪一段
-        if (!sb_track_.empty()) {
-            const int rows = (int)menu_rows_.size();
-            char rng[48];
-            std::snprintf(rng, sizeof(rng), "%d-%d", playlist_scroll_ + 1,
-                          playlist_scroll_ + rows);
-            const int rw = stringWidth(rng, textPx());
-            drawString(rng, close_rect_.x - menu_pad_ - rw,
-                       menu_rect_.y + header_h_ / 2, textPx());
+        if (!header_range_.empty()) {
+            drawString(header_range_, range_x, menu_rect_.y + header_h_ / 2,
+                       textPx());
         }
         const int t = std::max(2, close_rect_.w / 10);
         for (int i = 0; i < close_rect_.w; ++i) {

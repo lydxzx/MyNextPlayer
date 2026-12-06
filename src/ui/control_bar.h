@@ -240,6 +240,8 @@ private:
     bool sb_drag_ = false;          // 正在拖滚动条
     int sb_drag_dy_ = 0;            // 按下点相对拇指顶的偏移
     int header_h_ = 0;              // 列表面板标题栏高
+    std::string header_text_;       // 标题栏左侧文本（"PLAYLIST  i/n"）
+    std::string header_range_;      // 标题栏右侧可见范围（空=放不下，不画）
     bool hover_close_ = false;
     int logged_menu_ = -2;          // 几何自证日志去重
     int logged_rows_ = -1;

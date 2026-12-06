@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace jishi {
 namespace ui {
@@ -212,6 +213,8 @@ void ControlBar::layoutCanvas() {
     sb_track_ = {};
     sb_thumb_ = {};
     header_h_ = 0;
+    header_text_.clear();
+    header_range_.clear();
     if (menu_ != kMenuPlaylist) sb_drag_ = false;
 
     const double s = ui_scale_;
@@ -237,7 +240,32 @@ void ControlBar::layoutCanvas() {
         int mw = std::max(px(280), playlist_text_w_ + 2 * menu_pad_ + px(20) +
                                       scrollbar_space);
         mw = std::min(mw, std::max(px(240), win_w_ * 3 / 5));
-        mw = std::min(mw, std::max(px(120), win_w_ - 2 * px(12)));
+
+        // 标题栏宽度预算：左边距 + 标题 + 间距 + 可见范围 + 间距 + 关闭叉 + 右边距。
+        // mw 原先只按行标题定宽，短标题会停在 280 的地板上；而范围提示是右对齐
+        // 画到叉左边的，窄窗口下两串数字就会叠在一起。窗口放大时地板与字号的比例
+        // 变了（地板按 ui_scale 线性放大，字号只从 20 涨到 24），所以全屏反而正常。
+        // 先让面板宽度容下标题栏；窗口实在放不下时丢掉范围提示，标题优先。
+        char title[64];
+        std::snprintf(title, sizeof(title), "PLAYLIST  %d/%d",
+                      playlist_.current >= 0 ? playlist_.current + 1 : 0, n);
+        header_text_ = title;
+        if (n > max_rows) {
+            char rng[48];
+            std::snprintf(rng, sizeof(rng), "%d-%d", playlist_scroll_ + 1,
+                          playlist_scroll_ + (int)menu_rows_.size());
+            header_range_ = rng;
+        }
+        const int close_w = px(18);
+        const int title_w = stringWidth(header_text_, textPx());
+        const int range_w = header_range_.empty()
+                                ? 0
+                                : stringWidth(header_range_, textPx());
+        int need = 2 * menu_pad_ + title_w + menu_pad_ + close_w;
+        if (range_w > 0) need += range_w + menu_pad_;
+        const int mw_cap = std::max(px(120), win_w_ - 2 * px(12));
+        mw = std::min(std::max(mw, std::min(need, mw_cap)), mw_cap);
+        if (need > mw) header_range_.clear();   // 窄窗口：范围提示让位给标题
         int mh = header_h_ + (int)menu_rows_.size() * menu_row_h_ + 2 * menu_pad_;
         if (mh > win_h_ - px(24)) mh = win_h_ - px(24);
         canvas_h_ = win_h_;
