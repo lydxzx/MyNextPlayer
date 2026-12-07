@@ -25,6 +25,13 @@ set(ADVANCED_PLAYBACK_SOURCES
     predict/DecodePredictor.cpp
 )
 
+# X11 探测提前到源表组装前：找不到 X11 开发头时不编入两个 X11 TU
+# （它们无条件 #include <X11/Xlib.h>，缺头直接编译失败）；工厂运行期回落 SDL。
+# 下方 player_core 块复用同一 X11_FOUND 结果补宏/头目录/链接库。
+if(NOT WIN32)
+    find_package(X11 QUIET)
+endif()
+
 # 平台原生化窗口层：SDL 兜底 + 工厂常驻；原生实现按平台编译
 set(PLATFORM_SOURCES
     ../platform/window_sdl.cpp
@@ -45,8 +52,10 @@ if(WIN32)
     # 每帧显示时刻误差：提交 QPC ↔ vblank QPC 配对（Windows）
     list(APPEND PLATFORM_SOURCES ../video/out/present_sync.cpp)
 else()
-    list(APPEND PLATFORM_SOURCES ../platform/window_x11.cpp
-        ../platform/window_x11_egl.cpp)   # Linux 默认呈现后端（EGL 入口即 Dlopen，缺库回落 GLX）
+    if(X11_FOUND)
+        list(APPEND PLATFORM_SOURCES ../platform/window_x11.cpp
+            ../platform/window_x11_egl.cpp)   # Linux 默认呈现后端（EGL 入口即 Dlopen，缺库回落 GLX）
+    endif()
     # 【VAAPI 零拷贝】DRM_PRIME → EGLImage → GL 纹理（Linux 专用，入口点运行期解析）
     list(APPEND PLATFORM_SOURCES ../video/out/vaapi_egl.c)
 endif()

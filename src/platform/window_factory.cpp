@@ -107,7 +107,7 @@ void offerWindowSystem(IWindowSystem* ws) {
 bool platformCanRenderCjk(const char* sample_utf8) {
     if (!sample_utf8 || !*sample_utf8) return false;
 #if defined(_WIN32)
-    // Win32 引导文字走 STATIC 子窗口（GDI 字体回退覆盖中文）；SDL 后端只写
+    // Win32 引导文字由 win32_hint 走 GDI 自绘（字体回退覆盖中文）；SDL 后端只写
     // 标题栏，字体由系统负责。两者都不会出现方块。
     return true;
 #else

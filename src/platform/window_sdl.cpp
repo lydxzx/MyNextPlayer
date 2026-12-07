@@ -101,6 +101,10 @@ bool translateSdlEvent(const SDL_Event& ev, MnpEvent& out) {
                 case SDL_WINDOWEVENT_FOCUS_LOST:
                     out.type = MnpEventType::FocusLost;
                     return true;
+                case SDL_WINDOWEVENT_CLOSE:
+                    // WM_DELETE_WINDOW / WM_CLOSE 的 SDL 对应：窗口管理器请求关窗。
+                    out.type = MnpEventType::Quit;
+                    return true;
                 default:
                     return false;
             }
@@ -114,10 +118,18 @@ bool translateSdlEvent(const SDL_Event& ev, MnpEvent& out) {
             return true;
         }
         case SDL_MOUSEBUTTONDOWN:
+            // 等价 Win32 SetCapture / X11 ButtonPress 隐式抓取：按住拖出窗口后
+            // 松手的 ButtonUp 仍回送本窗，避免拖拽态卡死（U1 第三实例）。
+            // 平台不支持时 SDL_CaptureMouse 返回 -1，静默降级回无捕获旧行为。
+            SDL_CaptureMouse(SDL_TRUE);
+            out.type = MnpEventType::MouseButtonDown;
+            out.mouse_button = ev.button.button;
+            out.mouse_x = (float)ev.button.x;
+            out.mouse_y = (float)ev.button.y;
+            return true;
         case SDL_MOUSEBUTTONUP:
-            out.type = (ev.type == SDL_MOUSEBUTTONDOWN)
-                           ? MnpEventType::MouseButtonDown
-                           : MnpEventType::MouseButtonUp;
+            SDL_CaptureMouse(SDL_FALSE);
+            out.type = MnpEventType::MouseButtonUp;
             out.mouse_button = ev.button.button;
             out.mouse_x = (float)ev.button.x;
             out.mouse_y = (float)ev.button.y;
@@ -127,13 +139,18 @@ bool translateSdlEvent(const SDL_Event& ev, MnpEvent& out) {
             out.mouse_x = (float)ev.motion.x;
             out.mouse_y = (float)ev.motion.y;
             return true;
-        case SDL_MOUSEWHEEL:
+        case SDL_MOUSEWHEEL: {
             out.type = MnpEventType::MouseWheel;
             out.wheel_y = ev.wheel.y;
             out.wheel_x = ev.wheel.x;   // 【复检】水平轴（与 Win32/X11 翻译对齐）
-            out.mouse_x = (float)ev.wheel.x;
-            out.mouse_y = (float)ev.wheel.y;
+            // wheel.x/y 是滚动增量而非光标坐标；取真实指针位置，对齐 X11 口径，
+            // 避免把 ±1 的增量写进命中测试用的 mouse_x/y。
+            int wx = 0, wy = 0;
+            SDL_GetMouseState(&wx, &wy);
+            out.mouse_x = (float)wx;
+            out.mouse_y = (float)wy;
             return true;
+        }
         default:
             return false;
     }
@@ -320,6 +337,13 @@ public:
         if (!window_) return;
         SDL_SetWindowFullscreen(window_,
                                 fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    }
+
+    // 【复检】窗口实际全屏状态：管线 F 键 toggle 以此为准（对照 Win32/X11 覆盖），
+    // 基类默认 false 会导致全屏后无法再退出。
+    bool isFullscreen() const override {
+        return window_ &&
+               (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
     }
 
     // 【全屏光标自动隐藏】SDL 兜底路径同语义；SDL 内部自带状态缓存
