@@ -430,6 +430,14 @@ bool ControlBar::handleMouseButtonUp(long long now_ms, ControlBarAction* out,
     return false;
 }
 
+void ControlBar::resetInteraction() {
+    const bool was_active = dragging_ || sb_drag_;
+    dragging_ = false;
+    sb_drag_ = false;
+    sb_drag_dy_ = 0;
+    if (was_active) dirty_ = true;
+}
+
 bool ControlBar::handleMouseWheel(const jishi::platform::MnpEvent& ev,
                                   double pos, double dur, int volume,
                                   long long now_ms, ControlBarAction* out) {
@@ -484,6 +492,14 @@ bool ControlBar::handleEvent(const jishi::platform::MnpEvent& ev, int win_w,
     if (out) *out = ControlBarAction{};
 
     if (ev.type == MnpEventType::KeyDown) return handleKeyDown(ev, out);
+
+    // 失焦后松手事件可能不再到达（SDL 不做鼠标捕获；Win32 捕获被系统
+    // 收回时也可能丢 WM_LBUTTONUP）：拖拽态在此兜底清掉，否则控制条常驻、
+    // 预览被持续请求、进度条冻结在拖动目标。菜单保持打开，不在此关闭。
+    if (ev.type == MnpEventType::FocusLost) {
+        resetInteraction();
+        return false;
+    }
 
     const bool is_mouse = ev.type == MnpEventType::MouseMove ||
                           ev.type == MnpEventType::MouseButtonDown ||

@@ -80,6 +80,10 @@ public:
 
     void show(long long now_ms, long long hold_ms = 3000);
 
+    // 半途中断兜底复位：失焦/换源等"松手事件到不了控制条"的路径调用，
+    // 清掉进度条拖动与列表面板滚动条拖拽态；不关闭已打开的菜单。
+    void resetInteraction();
+
     // seek 目标先行：让缩略条/时间文本立刻顶到目标值（不等落地），
     // 由 update() 的收敛判据（|pos-pending|<0.6）切回真实位置。
     // 原先只有鼠标拖动路径（handleEvent 内部）会调；键盘 seek 走管线的

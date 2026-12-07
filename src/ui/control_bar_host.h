@@ -70,6 +70,8 @@ public:
     // ---- 会话复位（load/换台：新片清预览、节流窗口重开）----
     void sessionReset() {
         control_bar_.clearPreview();
+        // 换源兜底：上一场若留有未正常松手的拖动/滚动条拖拽态，不带进新片。
+        control_bar_.resetInteraction();
         preview_was_dragging_ = false;
         track_push_ms_ = 0;
         playlist_push_ms_ = 0;
