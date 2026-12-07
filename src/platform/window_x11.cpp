@@ -883,7 +883,14 @@ public:
                 }
                 case SelectionNotify: {
                     // 【任务3】拖放选区数据到达 → 解码 URI 列表 → DropFile 事件
-                    if (ev.xselection.property == a_xdnd_selection_) {
+                    if (ev.xselection.property != a_xdnd_selection_) {
+                        // 目标被拒 / 选区转换失败（property=None）：仍按协议回
+                        // XdndFinished(false) 并复位，避免源窗口挂等 Finished。
+                        xdndSendFinished(false);
+                        xdndReset();
+                        break;
+                    }
+                    {
                         Atom type = 0;
                         int fmt = 0;
                         unsigned long n = 0, bytes = 0;
@@ -912,13 +919,13 @@ public:
                                          ev_pending_.size());
                         }
                         if (data) XFree(data);
-                        xdndSendFinished(!ev_pending_.empty());
-                        xdndReset();
-                        if (!ev_pending_.empty()) {
-                            out = ev_pending_.front();
-                            ev_pending_.erase(ev_pending_.begin());
-                            return true;
-                        }
+                    }
+                    xdndSendFinished(!ev_pending_.empty());
+                    xdndReset();
+                    if (!ev_pending_.empty()) {
+                        out = ev_pending_.front();
+                        ev_pending_.erase(ev_pending_.begin());
+                        return true;
                     }
                     break;
                 }
@@ -963,6 +970,11 @@ public:
                 case FocusOut:
                     out.type = MnpEventType::FocusLost;
                     return true;
+                case MappingNotify:
+                    // 键盘映射（布局/键位）运行期变更后必须刷新 Xlib 内部表，
+                    // 否则 XLookupKeysym 一直按旧映射翻译键码。
+                    XRefreshKeyboardMapping(&ev.xmapping);
+                    break;
                 case KeyPress:
                 case KeyRelease: {
                     KeySym ks = XLookupKeysym(&ev.xkey, 0);
