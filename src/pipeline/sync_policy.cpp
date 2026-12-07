@@ -85,65 +85,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         // |step|≤1s 不进本分支：走 classify 的 Wait（画面冻 ≤1s 等音频，内容
         // 不丢）。evalJump 仍作时钟侧渐进发散兜底。
         const double tb_jump = av_q2d(time_base_);
-        const int64_t prev_frame_pts =
-            last_sync_frame_pts_.load(std::memory_order_relaxed);
-        if (is_live_stream_ && tb_jump > 0.0 &&
-            FrameScheduler::isPtsStepDiscontinuity(
-                prev_frame_pts, frame_pts, tb_jump, fsched_.config())) {
-            const double step_s = (double)(frame_pts - prev_frame_pts) * tb_jump;
-            fsched_.resetJump();
-            last_sync_frame_pts_.store(frame_pts, std::memory_order_relaxed);
-            if (step_s < 0.0) {
-                MNP_LOGW_STREAM_ERR("Sync", "live PTS discontinuity step="
-                                    << step_s << "s -> drop stale frames to clock");
-                video_queue_->releaseFrame(queued_frame);
-                return false;   // 不重锚：BatchDrop 把陈旧帧追平到音频时钟
-            }
-            // 正向：把音频快进到新帧内容。目标 = 新帧内容 PTS + 最近一次
-            // 对齐呈现时的配对偏移 δ_synced。不能用"当前可闻位置+step"：
-            // 跳变前若刚发生过解码断档（画面冻结、音频继续走），可闻位置
-            // 已领先冻结画面，把 step 加上去会把断档漂移一并固化（实测
-            // 音频反超前 2.85s）。δ_synced 取自最后一块 |diff|≤0.15s 的
-            // 呈现帧，断档漂移不影响它；被跳过的音频恰是丢失 GOP 的配音，
-            // 内容自洽。
-            const double audio_at_jump = mediaClock();
-            const double anchor_before = audio_output_.anchorPts();
-            long long pair_age_ms = sync_pair_ms_.load(std::memory_order_relaxed);
-            struct timespec ts_now;
-            clock_gettime(CLOCK_MONOTONIC, &ts_now);
-            const long long now_ms17 = ts_now.tv_sec * 1000LL + ts_now.tv_nsec / 1000000LL;
-            const bool pair_fresh =
-                pair_age_ms > 0 && (now_ms17 - pair_age_ms) < sync_window::kPairFreshMs;
-            if (!audio_output_.audioClockValid() || anchor_before <= 0.0 ||
-                audio_at_jump < 0.0 || !pair_fresh) {
-                // 时钟不可用/配对偏移过期（极端：欠载、重连、长时间未对齐）：
-                // 退回就地重锚，宁可画面领先一个跳变量也不能拿垃圾值裁音频。
-                first_video_pts_ = frame_pts - (int64_t)(audio_at_jump / tb_jump);
-                MNP_LOGW_STREAM_ERR("Sync", "live PTS discontinuity step="
-                                    << step_s << "s -> re-baseline (clock/pair invalid)");
-                video_queue_->releaseFrame(queued_frame);
-                return false;
-            }
-            const double target_pts =
-                frame_pts * tb_jump + sync_pair_offset_.load(std::memory_order_relaxed);
-            double kept_pts = AV_NOPTS_VALUE;
-            if (audio_queue_) {
-                audio_queue_->dropBefore(target_pts, &kept_pts);
-            }
-            audio_output_.anchorAudioClock(target_pts);
-            synchronizer_.setAudioStartPts(target_pts);
-            first_video_pts_ = frame_pts;
-            // 时钟阶跃后的一致性：pacer 锚点按旧媒体时间外推会全错，置 0 让
-            // 下一帧重新锚定；clock_step 参考读数同步归零，避免单帧误判停滞。
-            pace_anchor_wall_ns_ = 0;
-            pace_anchor_locked_ = false;
-            last_sync_audio_clock_ = 0.0;
-            MNP_LOGW_STREAM_ERR("Sync", "live PTS discontinuity step="
-                                << step_s << "s -> audio skipped to content "
-                                << target_pts << "s (was " << anchor_before
-                                << "s, dropped=" << (kept_pts == AV_NOPTS_VALUE ? 0 : 1)
-                                << ")");
-            video_queue_->releaseFrame(queued_frame);
+        if (handleLivePtsJump(queued_frame, frame_pts, tb_jump)) {
             return false;
         }
         last_sync_frame_pts_.store(frame_pts, std::memory_order_relaxed);
@@ -192,43 +134,9 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         const long long pin_arm_ms = audio_gate_.armed_since_ms.load(std::memory_order_relaxed);
         const bool pin_expired =
             pin_arm_ms > 0 && (mnpUiNowMs() - pin_arm_ms) > sync_window::kGatePinExpireMs;
-        if (!is_seek_landing && !pause_.paused_ && !pin_expired && audioGateHolding()) {
-            const double gate_anchor =
-                audio_gate_.first_pts.load(std::memory_order_relaxed);
-            const double tb_hold = av_q2d(time_base_);
-            if (gate_anchor != AV_NOPTS_VALUE && gate_anchor > 0.0 &&
-                frame_pts != AV_NOPTS_VALUE && tb_hold > 0.0) {
-                bool hold_ok = true;
-                if (audio_gate_.present_pending.load(std::memory_order_relaxed)) {
-                    const long long since = audioGatePendingSinceMs();
-                    if (since > 0 && mnpUiNowMs() - since > sync_window::kGatePendingCapMs) {
-                        hold_ok = false;
-                    }
-                }
-                if (hold_ok && (double)frame_pts * tb_hold > gate_anchor + sync_window::kGatePinAdvanceS) {
-                    if (audio_gate_.present_pending.load(std::memory_order_relaxed)) {
-                        requestAudioGateReleaseAfterPresent();
-                    }
-                    if (seektrace::enabled()) {
-                        static long long last_pin_ms = 0;
-                        const long long n = mnpUiNowMs();
-                        if (n - last_pin_ms > 100) {
-                            last_pin_ms = n;
-                            char extra[192];
-                            snprintf(extra, sizeof(extra),
-                                     "kind=gate_pin pts=%.3f anchor=%.3f pending=%d",
-                                     frame_pts * tb_hold, gate_anchor,
-                                     audio_gate_.present_pending.load() ? 1 : 0);
-                            seektrace::log("gate.pin",
-                                           seek_coord_.seek_gen_.load(std::memory_order_relaxed),
-                                           seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
-                                           extra);
-                        }
-                    }
-                    video_queue_->pushFront(queued_frame, pop_epoch, landing_gen);
-                    return false;   // 帧已处置：等设备起播后重判
-                }
-            }
+        if (pinGateFrameIfHolding(queued_frame, pop_epoch, landing_gen, frame_pts,
+                                  is_seek_landing, pin_expired)) {
+            return false;
         }
         // 【解冻结·判据第三条】diff>1s 只可能出现在"时钟不走了、画面在往前推"
         // 的欠载自锁里（健康播放的队列前导恒 ≤0.2s，seek 有代数守卫）。
@@ -243,18 +151,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
             audio_stream, audio_output_.audioClockValid(),
             audio_output_.audioClockUnderrun(), clock_step, diff);
         last_sync_diff_.store(diff, std::memory_order_relaxed);
-        // 维护"已对齐呈现"的内容配对偏移（直播跳变快进的目标基准）。
-        // 只有 |diff|≤0.15s（在同步容差内）才更新，解码断档/抖动不污染。
-        if (audio_stream && std::fabs(diff) <= sync_window::kPairToleranceS &&
-            audio_output_.audioClockValid()) {
-            sync_pair_offset_.store(
-                audio_output_.anchorPts() + audio_time - frame_pts * av_q2d(time_base_),
-                std::memory_order_relaxed);
-            struct timespec ts_pair;
-            clock_gettime(CLOCK_MONOTONIC, &ts_pair);
-            sync_pair_ms_.store(ts_pair.tv_sec * 1000LL + ts_pair.tv_nsec / 1000000LL,
-                                std::memory_order_relaxed);
-        }
+        maintainSyncPairOffset(audio_stream, diff, audio_time, frame_pts);
 
         // HLS 直播 PTS 跳跃处理：重设基线而非 flush 解码器
         // 【架构债抽取】持续跳变计数与触发判定委托 FrameScheduler::evalJump
@@ -321,12 +218,12 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
             // 中位 48ms，恰为一帧 41.7ms + 采样相位）。观众看到的偏差是睡完、
             // 交 GPU 时的残余，看同帧配对的 [AVRES] after 与 swap 之后的
             // [AVSWAP] post_swap（同一轮实测中位 +9.5ms / +6.7ms）。
-            double video_time = (frame_pts - first_video_pts_) * av_q2d(time_base_);
+            double video_time_log = (frame_pts - first_video_pts_) * av_q2d(time_base_);
             // 【修复】日志与调整用统一参考时钟口径
-            double audio_time = mediaClock();
-            MNP_LOGD_STREAM_OUT("Sync", "video_time=" << video_time
-                            << " audio_time=" << audio_time
-                            << " diff=" << (video_time - audio_time));
+            double audio_time_log = mediaClock();
+            MNP_LOGD_STREAM_OUT("Sync", "video_time=" << video_time_log
+                            << " audio_time=" << audio_time_log
+                            << " diff=" << (video_time_log - audio_time_log));
             // 【音频时钟诊断】纪元三要素分开打印：rel=相对锚点已播秒（进 diff 的那一侧）、
             // off=clock_offset_（seek 落点/续播原点）、anchor=锚点绝对 PTS（仅诊断，不进时钟）。
             // 定界"恒定偏移"在音频侧（rel 慢/丢帧）还是视频侧（显示超前）；
@@ -411,47 +308,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         // 禁止把回退改成墙钟：2026-10-27 记录的"暂停中变速位置跳 +8.8s"
         // （1.mkv 实测 4.63→17.13s）正是回退墙钟造成的，本函数口径必须保持。
         if (cls == jishi::pipeline::FrameScheduler::Action::Wait) {
-            double last_audio = audio_time;
-            int stall_ticks = 0;
-            // 代数守卫：executeSeek 的 resetAudioClock 会把音频时钟
-            // 归零（audio_started_=false）——若渲染线程恰逢本等待（比较的是
-            // 旧坐标系 video_time），归零后循环退化为"等新时钟爬回旧播放
-            // 位置"（卡顿时长=旧位置秒数，实测 seek@4s 卡 4.1s、seek@8.3s
-            // 卡 8.3s），期间 demux 全速解码 + 队列满丢最旧 → seek 关键帧被
-            // 挤掉（落点漂移 +4~16.5s、黑屏）。代数变化 = 坐标系已更换，
-            // 立即放弃本帧等待。（is_seeking_ 窗口仅 1-2ms，10ms tick 大概率
-            // 错过——代数计数无竞态）
-            uint64_t gen0 = seek_coord_.seek_gen_.load(std::memory_order_relaxed);
-            while (running_ && !pause_.paused_ &&
-                   seek_coord_.seek_gen_.load(std::memory_order_relaxed) == gen0) {
-                // 【复检·输入延迟】事件到达立即跳出（本帧交统一收口压回队首，
-                // 循环顶 handleEvents 优先处理输入）：stall 的 80×10ms 兜底
-                // 是给音频时钟的，不是给用户输入的。
-                if (renderer_.hasPendingWindowEvents()) {
-                    render_sleep_interrupted_ = true;
-                    break;
-                }
-                // 【冻结修复 2026-11】循环**首拍**就判冻结：欠载/时钟无效/**时钟停滞**
-                // 时立即放弃等待（下方 Delay 分支同样跳过睡眠），不再消耗 80 tick。
-                // 停滞判据见 applySyncPolicy 顶部：只看 underrun 位会被"PCM 偶有补齐"
-                // 骗过（实测 2x 供数被钉在 40fps，正是这条漏网）。
-                if (clock_stalled) {
-                    break;
-                }
-                // 【修复】等待比较用统一参考时钟口径
-                audio_time = mediaClock();
-                if (video_time - audio_time <= 0.1) break;
-                if (audio_time == last_audio) {
-                    // 音频时钟 ~0.8s 无推进（underrun/EOF）：放弃等待直接渲染
-                    if (++stall_ticks > 80) break;
-                } else {
-                    stall_ticks = 0;
-                    last_audio = audio_time;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            diff = video_time - audio_time;  // 等待后刷新 diff
-            cls = fsched_.classify(diff);    // 等待后重新分类（供下方丢帧分支）
+            waitForLeadingFrame(video_time, clock_stalled, cls, diff, audio_time);
         }
         // 小差值：延迟后正常展示。
         // 这里**不能**是 else-if：Wait 轮询只把 >ahead_wait_s(100ms) 的超前
@@ -517,32 +374,11 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         // D 被钳制在 [-SYNC_TOLERANCE, +0.1] 区间；渲染不慢时（D≈0）零丢弃。
         // （落后容差 50ms：渲染慢于实时时逐帧丢；实测原生 4K 稳态 -0.13~-0.15s）
         if (cls == jishi::pipeline::FrameScheduler::Action::BatchDrop) {
-            video_queue_->releaseFrame(queued_frame);
-            int dropped = 0;
-            // 90 帧 ≈ 3.75s@24fps 安全上限；判停 = 追到音频时钟位置
-            while (video_queue_->size() > 1 && dropped < fsched_.config().batch_drop_cap) {
-                AVFrame* dropped_frame = video_queue_->pop();
-                if (!dropped_frame) break;
-                int64_t dropped_pts = dropped_frame->pts;
-                video_queue_->releaseFrame(dropped_frame);
-                dropped++;
-                if (dropped_pts == AV_NOPTS_VALUE) continue;
-                double dropped_time = (dropped_pts - first_video_pts_) * av_q2d(time_base_);
-                if (jishi::pipeline::FrameScheduler::batchDropReached(dropped_time,
-                                                                      audio_time))
-                    break;  // 追到音频位置，立即停手（杜绝过冲的核心语义）
-            }
-            if (dropped > 0) {
-                MNP_LOGI_STREAM_OUT("Sync", "video behind audio by " << -diff
-                                    << "s -> dropped " << dropped << " frames to re-align");
-                // 【常开自诊断】视频侧丢帧（数据被丢这一环）
-                jishi::pipeline::diag::record(jishi::pipeline::diag::kVideoDropped,
-                                              dropped + 1, 0, -diff, audio_time, 0.0);
-            }
             // 批量追帧也是丢帧：诊断计数器必须覆盖这条路径，否则
             // 对打门禁只看到 DropOne，BatchDrop 的几十帧会被当成"没丢"。
-            g_dbg_drops += dropped + 1;   // +1 = 触发本次追帧的当前帧
-            return false;   // 本帧已释放（丢帧追赶）
+            if (dropBatchBehindFrame(queued_frame, diff, audio_time)) {
+                return false;   // 本帧已释放（丢帧追赶）
+            }
         } else if (cls == jishi::pipeline::FrameScheduler::Action::DropOne) {
             // 落后即丢（渲染瓶颈时丢帧率自动适配，钳制 D 在容差内）
             g_dbg_drops++;
@@ -553,6 +389,217 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         }
     }
     return true;   // 到期且未丢：交回调用方渲染
+}
+
+// applySyncPolicy 分段 ①：直播 PTS 阶跃处置（原 L87-148，原样迁出）。
+// 命中阶跃的三条出路（负向丢陈旧帧 / 时钟或配对无效重锚 / 正向裁音频快进）
+// 都已在本函数内 releaseFrame，返回 true ⇒ 调用方 return false；未命中返回 false。
+bool AsyncPipeline::handleLivePtsJump(AVFrame*& queued_frame, int64_t frame_pts,
+                                       double tb_jump) {
+    const int64_t prev_frame_pts =
+        last_sync_frame_pts_.load(std::memory_order_relaxed);
+    if (is_live_stream_ && tb_jump > 0.0 &&
+        FrameScheduler::isPtsStepDiscontinuity(
+            prev_frame_pts, frame_pts, tb_jump, fsched_.config())) {
+        const double step_s = (double)(frame_pts - prev_frame_pts) * tb_jump;
+        fsched_.resetJump();
+        last_sync_frame_pts_.store(frame_pts, std::memory_order_relaxed);
+        if (step_s < 0.0) {
+            MNP_LOGW_STREAM_ERR("Sync", "live PTS discontinuity step="
+                                << step_s << "s -> drop stale frames to clock");
+            video_queue_->releaseFrame(queued_frame);
+            return true;   // 不重锚：BatchDrop 把陈旧帧追平到音频时钟
+        }
+        // 正向：把音频快进到新帧内容。目标 = 新帧内容 PTS + 最近一次
+        // 对齐呈现时的配对偏移 δ_synced。不能用"当前可闻位置+step"：
+        // 跳变前若刚发生过解码断档（画面冻结、音频继续走），可闻位置
+        // 已领先冻结画面，把 step 加上去会把断档漂移一并固化（实测
+        // 音频反超前 2.85s）。δ_synced 取自最后一块 |diff|≤0.15s 的
+        // 呈现帧，断档漂移不影响它；被跳过的音频恰是丢失 GOP 的配音，
+        // 内容自洽。
+        const double audio_at_jump = mediaClock();
+        const double anchor_before = audio_output_.anchorPts();
+        long long pair_age_ms = sync_pair_ms_.load(std::memory_order_relaxed);
+        struct timespec ts_now;
+        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+        const long long now_ms17 = ts_now.tv_sec * 1000LL + ts_now.tv_nsec / 1000000LL;
+        const bool pair_fresh =
+            pair_age_ms > 0 && (now_ms17 - pair_age_ms) < sync_window::kPairFreshMs;
+        if (!audio_output_.audioClockValid() || anchor_before <= 0.0 ||
+            audio_at_jump < 0.0 || !pair_fresh) {
+            // 时钟不可用/配对偏移过期（极端：欠载、重连、长时间未对齐）：
+            // 退回就地重锚，宁可画面领先一个跳变量也不能拿垃圾值裁音频。
+            first_video_pts_ = frame_pts - (int64_t)(audio_at_jump / tb_jump);
+            MNP_LOGW_STREAM_ERR("Sync", "live PTS discontinuity step="
+                                << step_s << "s -> re-baseline (clock/pair invalid)");
+            video_queue_->releaseFrame(queued_frame);
+            return true;
+        }
+        const double target_pts =
+            frame_pts * tb_jump + sync_pair_offset_.load(std::memory_order_relaxed);
+        double kept_pts = AV_NOPTS_VALUE;
+        if (audio_queue_) {
+            audio_queue_->dropBefore(target_pts, &kept_pts);
+        }
+        audio_output_.anchorAudioClock(target_pts);
+        synchronizer_.setAudioStartPts(target_pts);
+        first_video_pts_ = frame_pts;
+        // 时钟阶跃后的一致性：pacer 锚点按旧媒体时间外推会全错，置 0 让
+        // 下一帧重新锚定；clock_step 参考读数同步归零，避免单帧误判停滞。
+        pace_anchor_wall_ns_ = 0;
+        pace_anchor_locked_ = false;
+        last_sync_audio_clock_ = 0.0;
+        MNP_LOGW_STREAM_ERR("Sync", "live PTS discontinuity step="
+                            << step_s << "s -> audio skipped to content "
+                            << target_pts << "s (was " << anchor_before
+                            << "s, dropped=" << (kept_pts == AV_NOPTS_VALUE ? 0 : 1)
+                            << ")");
+        video_queue_->releaseFrame(queued_frame);
+        return true;
+    }
+    return false;
+}
+
+// applySyncPolicy 分段 ②：门控期画面钉锚点（原 L195-232，原样迁出）。
+// 越过锚点的普通帧压回队首等起播（不丢内容）；返回 true ⇒ 调用方 return false。
+bool AsyncPipeline::pinGateFrameIfHolding(AVFrame*& queued_frame, uint64_t pop_epoch,
+                                          uint64_t landing_gen, int64_t frame_pts,
+                                          bool is_seek_landing, bool pin_expired) {
+    if (!is_seek_landing && !pause_.paused_ && !pin_expired && audioGateHolding()) {
+        const double gate_anchor =
+            audio_gate_.first_pts.load(std::memory_order_relaxed);
+        const double tb_hold = av_q2d(time_base_);
+        if (gate_anchor != AV_NOPTS_VALUE && gate_anchor > 0.0 &&
+            frame_pts != AV_NOPTS_VALUE && tb_hold > 0.0) {
+            bool hold_ok = true;
+            if (audio_gate_.present_pending.load(std::memory_order_relaxed)) {
+                const long long since = audioGatePendingSinceMs();
+                if (since > 0 && mnpUiNowMs() - since > sync_window::kGatePendingCapMs) {
+                    hold_ok = false;
+                }
+            }
+            if (hold_ok && (double)frame_pts * tb_hold > gate_anchor + sync_window::kGatePinAdvanceS) {
+                if (audio_gate_.present_pending.load(std::memory_order_relaxed)) {
+                    requestAudioGateReleaseAfterPresent();
+                }
+                if (seektrace::enabled()) {
+                    static long long last_pin_ms = 0;
+                    const long long n = mnpUiNowMs();
+                    if (n - last_pin_ms > 100) {
+                        last_pin_ms = n;
+                        char extra[192];
+                        snprintf(extra, sizeof(extra),
+                                 "kind=gate_pin pts=%.3f anchor=%.3f pending=%d",
+                                 frame_pts * tb_hold, gate_anchor,
+                                 audio_gate_.present_pending.load() ? 1 : 0);
+                        seektrace::log("gate.pin",
+                                       seek_coord_.seek_gen_.load(std::memory_order_relaxed),
+                                       seek_coord_.diag_consumed_seq_.load(std::memory_order_relaxed),
+                                       extra);
+                    }
+                }
+                video_queue_->pushFront(queued_frame, pop_epoch, landing_gen);
+                return true;   // 帧已处置：等设备起播后重判
+            }
+        }
+    }
+    return false;
+}
+
+// applySyncPolicy 分段 ③：维护"已对齐呈现"的内容配对偏移（原 L248-257，原样迁出）。
+// 只有 |diff|≤容差（在同步容差内）才更新，解码断档/抖动不污染。
+void AsyncPipeline::maintainSyncPairOffset(bool audio_stream, double diff,
+                                            double audio_time, int64_t frame_pts) {
+    if (audio_stream && std::fabs(diff) <= sync_window::kPairToleranceS &&
+        audio_output_.audioClockValid()) {
+        sync_pair_offset_.store(
+            audio_output_.anchorPts() + audio_time - frame_pts * av_q2d(time_base_),
+            std::memory_order_relaxed);
+        struct timespec ts_pair;
+        clock_gettime(CLOCK_MONOTONIC, &ts_pair);
+        sync_pair_ms_.store(ts_pair.tv_sec * 1000LL + ts_pair.tv_nsec / 1000000LL,
+                            std::memory_order_relaxed);
+    }
+}
+
+// applySyncPolicy 分段 ④：Wait 等待循环（原 L413-455，原样迁出）。
+// 超前帧轮询到到期/stall/打断/世代变化；跳出后刷新 diff 并重分类，经引用写回调用方。
+void AsyncPipeline::waitForLeadingFrame(double video_time, bool clock_stalled,
+                                        FrameScheduler::Action& cls, double& diff,
+                                        double& audio_time) {
+    double last_audio = audio_time;
+    int stall_ticks = 0;
+    // 代数守卫：executeSeek 的 resetAudioClock 会把音频时钟
+    // 归零（audio_started_=false）——若渲染线程恰逢本等待（比较的是
+    // 旧坐标系 video_time），归零后循环退化为"等新时钟爬回旧播放
+    // 位置"（卡顿时长=旧位置秒数，实测 seek@4s 卡 4.1s、seek@8.3s
+    // 卡 8.3s），期间 demux 全速解码 + 队列满丢最旧 → seek 关键帧被
+    // 挤掉（落点漂移 +4~16.5s、黑屏）。代数变化 = 坐标系已更换，
+    // 立即放弃本帧等待。（is_seeking_ 窗口仅 1-2ms，10ms tick 大概率
+    // 错过——代数计数无竞态）
+    uint64_t gen0 = seek_coord_.seek_gen_.load(std::memory_order_relaxed);
+    while (running_ && !pause_.paused_ &&
+           seek_coord_.seek_gen_.load(std::memory_order_relaxed) == gen0) {
+        // 【复检·输入延迟】事件到达立即跳出（本帧交统一收口压回队首，
+        // 循环顶 handleEvents 优先处理输入）：stall 的 80×10ms 兜底
+        // 是给音频时钟的，不是给用户输入的。
+        if (renderer_.hasPendingWindowEvents()) {
+            render_sleep_interrupted_ = true;
+            break;
+        }
+        // 【冻结修复 2026-11】循环**首拍**就判冻结：欠载/时钟无效/**时钟停滞**
+        // 时立即放弃等待（下方 Delay 分支同样跳过睡眠），不再消耗 80 tick。
+        // 停滞判据见 applySyncPolicy 顶部：只看 underrun 位会被"PCM 偶有补齐"
+        // 骗过（实测 2x 供数被钉在 40fps，正是这条漏网）。
+        if (clock_stalled) {
+            break;
+        }
+        // 【修复】等待比较用统一参考时钟口径
+        audio_time = mediaClock();
+        // 阈值与 classify 的 Wait 入口（diff > ahead_wait_s）同口径，取调度器配置。
+        if (video_time - audio_time <= fsched_.config().ahead_wait_s) break;
+        if (audio_time == last_audio) {
+            // 音频时钟 ~0.8s 无推进（underrun/EOF）：放弃等待直接渲染
+            if (++stall_ticks > 80) break;
+        } else {
+            stall_ticks = 0;
+            last_audio = audio_time;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    diff = video_time - audio_time;  // 等待后刷新 diff
+    cls = fsched_.classify(diff);    // 等待后重新分类（供下方丢帧分支）
+}
+
+// applySyncPolicy 分段 ⑤：BatchDrop 批量追帧循环（原 L519-545，原样迁出）。
+// 逐帧弹出直到追到音频时钟位置；本帧已释放，返回 true ⇒ 调用方 return false。
+bool AsyncPipeline::dropBatchBehindFrame(AVFrame*& queued_frame, double diff,
+                                         double audio_time) {
+    video_queue_->releaseFrame(queued_frame);
+    int dropped = 0;
+    // 90 帧 ≈ 3.75s@24fps 安全上限；判停 = 追到音频时钟位置
+    while (video_queue_->size() > 1 && dropped < fsched_.config().batch_drop_cap) {
+        AVFrame* dropped_frame = video_queue_->pop();
+        if (!dropped_frame) break;
+        int64_t dropped_pts = dropped_frame->pts;
+        video_queue_->releaseFrame(dropped_frame);
+        dropped++;
+        if (dropped_pts == AV_NOPTS_VALUE) continue;
+        double dropped_time = (dropped_pts - first_video_pts_) * av_q2d(time_base_);
+        if (FrameScheduler::batchDropReached(dropped_time, audio_time))
+            break;  // 追到音频位置，立即停手（杜绝过冲的核心语义）
+    }
+    if (dropped > 0) {
+        MNP_LOGI_STREAM_OUT("Sync", "video behind audio by " << -diff
+                            << "s -> dropped " << dropped << " frames to re-align");
+        // 【常开自诊断】视频侧丢帧（数据被丢这一环）
+        jishi::pipeline::diag::record(jishi::pipeline::diag::kVideoDropped,
+                                      dropped + 1, 0, -diff, audio_time, 0.0);
+    }
+    // 批量追帧也是丢帧：诊断计数器必须覆盖这条路径，否则
+    // 对打门禁只看到 DropOne，BatchDrop 的几十帧会被当成"没丢"。
+    g_dbg_drops += dropped + 1;   // +1 = 触发本次追帧的当前帧
+    return true;
 }
 
 // 设备时钟停走守卫：欠载/起播瞬态/纪元跳变时按墙钟外推。
@@ -648,9 +695,7 @@ bool AsyncPipeline::prepareBaselineGateRelease(uint64_t landing_gen) {
             }
         }
     }
-    if (cross_gen) {
-        return cross_gen;   // 不建基线、不消费锚定令牌（见上方注释）
-    }
+    // 不建基线、不消费锚定令牌（见上方注释）：两个分支返回值相同，收口为一处。
     return cross_gen;
 }
 

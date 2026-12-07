@@ -642,6 +642,22 @@ private:
     void establishFirstVideoBaseline(int64_t frame_pts);
     bool applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
                          uint64_t landing_gen);
+    // applySyncPolicy 的分段（sync_policy.cpp，原样迁出，纯搬移 + 参数化）。
+    // true = 本帧已处置（释放/压回队首），调用方直接 return false；false = 未处置，继续。
+    bool handleLivePtsJump(AVFrame*& queued_frame, int64_t frame_pts, double tb_jump);
+    // 门控钉帧：越过锚点的普通帧压回队首等起播。true = 已钉帧，调用方 return false。
+    bool pinGateFrameIfHolding(AVFrame*& queued_frame, uint64_t pop_epoch,
+                               uint64_t landing_gen, int64_t frame_pts,
+                               bool is_seek_landing, bool pin_expired);
+    // 维护"已对齐呈现"的配对偏移（|diff|≤容差才更新）。
+    void maintainSyncPairOffset(bool audio_stream, double diff, double audio_time,
+                                int64_t frame_pts);
+    // Wait 等待循环：超前帧轮询到到期/stall/打断/世代变化；跳出后刷新 diff 并重分类。
+    void waitForLeadingFrame(double video_time, bool clock_stalled,
+                             jishi::pipeline::FrameScheduler::Action& cls,
+                             double& diff, double& audio_time);
+    // BatchDrop 批量追帧：逐帧弹出直到追到音频时钟位置。true = 本帧已释放，调用方 return false。
+    bool dropBatchBehindFrame(AVFrame*& queued_frame, double diff, double audio_time);
     // false=本帧不画（内部已释放/丢弃/**压回队首**：睡眠被输入事件打断时）
     bool downgradeBrokenInterop(AVFrame*& queued_frame);  // false=本帧不画
     // downgradeBrokenInterop 的降级动作（render_frame_present.cpp，原样迁出）
