@@ -1863,9 +1863,11 @@ bool AsyncPipeline::handleEvents() {
             if (bar_quit) return true;
             continue;
         }
-        controller_->handleInput(event);
-        if (controller_->shouldQuit()) {
-            return true;
+        if (controller_) {
+            controller_->handleInput(event);
+            if (controller_->shouldQuit()) {
+                return true;
+            }
         }
     }
 

@@ -708,6 +708,11 @@ void AsyncPipeline::resetSessionForLoad() {
     if (renderer_ready_) {
         if (video_queue_) video_queue_->reopen();
         if (audio_packet_queue_) audio_packet_queue_->reopen();
+        // 【C3 接线】换源复位解码预测器 EWMA/帧率历史：否则 4K→轻量源后开头
+        // 十余帧平均解码耗时仍背着旧源高值（α=0.3，十余帧才收敛），解码等级偏
+        // 保守。reset() 内部持 mutex_；此刻旧会话解码/渲染线程已在 start() 返回
+        // 前 join，无并发喂样。复位后首条样本按 avg==0 直接锚定，无需补喂冷启动值。
+        if (decode_predictor_) decode_predictor_->reset();
         // 【切台·会话级调优复位】4K 收紧过的队列容量/高级优化标志不能带进
         // 新频道：从 4K HEVC(8 帧/5 帧) 切到 1080p 后仍按 4K 的上限调优，
         // 队列偏浅会让 demux 预取不足（音频包同样被节流）；反向从 1080p

@@ -26,6 +26,10 @@ static bool dragPreviewKeyframes() { return seekEnvEquals("MNP_DRAG_PREVIEW", "k
 bool AsyncPipeline::handleControlBarEvent(const jishi::platform::MnpEvent& event,
                                           bool* quit) {
     *quit = false;
+    // 【U1 防御】controller_ 是 unique_ptr（构造即创建、随管线析构），正常路径
+    // 不会为空；UI 生命周期长于播放器的异常时序下，空指针静默跳过全部动作，
+    // 不执行动作、不返回错误码，调用方分支不变。
+    if (!controller_) return false;
         // 控制条先做命中测试：点在条上就消费，避免同时触发底层行为
         {
             jishi::ui::ControlBarAction act;
@@ -119,6 +123,9 @@ bool AsyncPipeline::handleControlBarEvent(const jishi::platform::MnpEvent& event
 
 // 插件命令 + C ABI 控制命令排空。true = 需要退出渲染循环。
 bool AsyncPipeline::drainExternalCommands() {
+    // 【U1 防御】同 handleControlBarEvent：controller_ 为空时静默跳过命令，
+    // 不执行动作；返回 false（不请求退出），调用方分支不变。
+    if (!controller_) return false;
     // 插件命令（原 SDL 自定义事件 → 内部队列；
     // 仍在渲染线程执行 controller 命令，时序契约不变）
     if (plugins_) {
