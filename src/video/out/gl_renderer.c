@@ -2019,6 +2019,32 @@ void gl_set_progress_upload(int dirty) {
     if (g_mnp_gl_priv) g_mnp_gl_priv->progress_upload_dirty_ = dirty;
 }
 
+// 统一覆盖层合成入口（GpuApi::draw_overlay_layer 的 GL 实现）：
+// 纯搬移——只按 slot 分派到既有的 osd/progress/spectrum 三个实现体，
+// 不改动混合公式、绘制顺序、几何与脏区语义；入参原样透传。
+// slot: 0=OSD 顶栏 1=进度条 2=频谱（与 draw_rgba_layer 同族编号）。
+static void gl_draw_overlay_layer(void* ctx, int slot, const unsigned char* bitmap,
+                                  int bitmap_w, int bitmap_h, int video_w, int video_h,
+                                  int dirty) {
+    switch (slot) {
+    case 0:
+        gl_set_osd_upload(dirty);
+        gl_render_osd(ctx, (unsigned char*)bitmap, bitmap_w, bitmap_h, video_w, video_h);
+        break;
+    case 1:
+        gl_set_progress_upload(dirty);
+        gl_render_progress(ctx, (unsigned char*)bitmap, bitmap_w, bitmap_h,
+                           video_w, video_h);
+        break;
+    case 2:
+        gl_render_spectrum(ctx, (unsigned char*)bitmap, bitmap_w, bitmap_h,
+                           video_w, video_h);
+        break;
+    default:
+        break;
+    }
+}
+
 static int gl_take_fault(void* ctx, char* buf, int n) {
     GlRendererPriv* p = (GlRendererPriv*)ctx;
     if (!p || !p->device_lost) return 0;
@@ -2060,6 +2086,7 @@ GpuApi* gpu_api_create_gl(void) {    // calloc 而不是 malloc：上层到处�
 #endif
     api->swap = NULL;   // GL 的 present 在窗口系统（WGL SwapBuffers），不走后端
     api->draw_rgba_layer = NULL;  // GL 的覆盖层仍走 gl_render_osd/progress/spectrum
+    api->draw_overlay_layer = gl_draw_overlay_layer;  // 覆盖层合成统一入口（GL 分派到既有三体）
     api->interop_present = NULL;  // 非 Windows 没有这条路径（表本身已 calloc 零初始化，#92）
 #ifdef _WIN32
     api->interop_present = gl_interop_present;          // D3D11VA 零拷贝

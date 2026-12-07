@@ -217,6 +217,18 @@ void gpu_renderer_draw_rgba_layer(GpuRenderer* renderer, const unsigned char* rg
     renderer->api->draw_rgba_layer(renderer->api->priv, rgba, w, h, x, y, rw, rh, dirty, slot);
 }
 
+// 覆盖层图层合成（OSD/进度条/频谱，几何归后端）。后端没这一槽 ⇒ 什么都不做
+void gpu_renderer_draw_overlay_layer(GpuRenderer* renderer, int slot,
+                                    const unsigned char* bitmap, int bitmap_w, int bitmap_h,
+                                    int video_w, int video_h, int dirty) {
+    if (!renderer || !renderer->initialized || !renderer->api ||
+        !renderer->api->draw_overlay_layer) {
+        return;
+    }
+    renderer->api->draw_overlay_layer(renderer->api->priv, slot, bitmap, bitmap_w,
+                                     bitmap_h, video_w, video_h, dirty);
+}
+
 // 渲染侧适配器名（管线"解码卡即渲染卡"校验要两端可比）；拿不到返回空串，**不给 NULL**
 const char* gpu_renderer_adapter_name(GpuRenderer* renderer) {
     if (!renderer || !renderer->initialized || !renderer->api ||

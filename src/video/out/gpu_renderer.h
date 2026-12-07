@@ -68,6 +68,13 @@ void gpu_renderer_draw_rgba_layer(GpuRenderer* renderer, const unsigned char* rg
                                   int w, int h, float x, float y, float rw, float rh,
                                   int dirty, int slot);
 
+// 覆盖层图层合成（OSD 顶栏 / 进度条 / 频谱）：几何口径归后端，调用方只给位图与
+// 窗口客户区尺寸。slot 0=OSD 1=进度条 2=频谱；dirty=0 可跳过位图重上传。
+// 后端没实现这个槽 ⇒ 什么都不做。
+void gpu_renderer_draw_overlay_layer(GpuRenderer* renderer, int slot,
+                                    const unsigned char* bitmap, int bitmap_w, int bitmap_h,
+                                    int video_w, int video_h, int dirty);
+
 int gpu_renderer_interop_present(GpuRenderer* renderer, void* d3d11_texture,
                                  int slice_index, int w, int h, int ten_bit);
 

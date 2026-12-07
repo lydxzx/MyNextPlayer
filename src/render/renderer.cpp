@@ -413,9 +413,9 @@ bool Renderer::drawOsd(unsigned char* bitmap, int bitmap_w, int bitmap_h, bool d
     if (!gr || !gr->api || !gr->api->priv) return false;
     // D3D11 后端：同一张位图交给后端自己的 alpha 混合层（几何见 layerRect）
     if (use_d3d11_ || use_vk_) return drawLayerD3D(bitmap, bitmap_w, bitmap_h, kLayerTop, dirty);
-    // 【性能对打】位图未变则跳过纹理重新上传
-    gl_set_osd_upload(dirty ? 1 : 0);
-    gl_render_osd(gr->api->priv, bitmap, bitmap_w, bitmap_h, width_, height_);
+    // 【性能对打】位图未变则跳过纹理重新上传；覆盖层合成走统一 C 接口（GL 分派到既有实现体）
+    gpu_renderer_draw_overlay_layer(&gpu_renderer_, 0, bitmap, bitmap_w, bitmap_h,
+                                   width_, height_, dirty ? 1 : 0);
     return true;
 }
 
@@ -425,8 +425,9 @@ bool Renderer::drawProgress(unsigned char* bitmap, int bitmap_w, int bitmap_h, b
     if (!bitmap || bitmap_w <= 0 || bitmap_h <= 0) return false;
     if (!gr || !gr->api || !gr->api->priv) return false;
     if (use_d3d11_ || use_vk_) return drawLayerD3D(bitmap, bitmap_w, bitmap_h, kLayerBottom, dirty);
-    gl_set_progress_upload(dirty ? 1 : 0);
-    gl_render_progress(gr->api->priv, bitmap, bitmap_w, bitmap_h, width_, height_);
+    // 覆盖层合成走统一 C 接口（进度条槽位，脏区语义同上）
+    gpu_renderer_draw_overlay_layer(&gpu_renderer_, 1, bitmap, bitmap_w, bitmap_h,
+                                   width_, height_, dirty ? 1 : 0);
     return true;
 }
 
@@ -436,7 +437,9 @@ bool Renderer::drawSpectrum(unsigned char* bitmap, int bitmap_w, int bitmap_h) {
     if (!bitmap || bitmap_w <= 0 || bitmap_h <= 0) return false;
     if (!gr || !gr->api || !gr->api->priv) return false;
     if (use_d3d11_ || use_vk_) return drawLayerD3D(bitmap, bitmap_w, bitmap_h, kLayerBottomLeft, true);
-    gl_render_spectrum(gr->api->priv, bitmap, bitmap_w, bitmap_h, width_, height_);
+    // 频谱槽位：既有实现体每帧重传位图，dirty 恒 1（与搬之前一致）
+    gpu_renderer_draw_overlay_layer(&gpu_renderer_, 2, bitmap, bitmap_w, bitmap_h,
+                                   width_, height_, 1);
     return true;
 }
 
