@@ -468,7 +468,15 @@ int d3d_present_hw_frame(void* vctx, void* vframe) {
     AVFrame* f = (AVFrame*)vframe;
     if (!b || !f) return -1;
     if (attach_decoder_device(b, f) != 0) return -1;
+    {   // 【启动分段计时】设备复用/资源+着色器构建完成，与 bind_frame 定界
+        static bool t_attach = false;
+        if (!t_attach) { t_attach = true; mnpStartupProbeTick("hw_attach_done"); }
+    }
     if (bind_frame(b, f) != 0) return -1;
+    {   // 【启动分段计时】首帧 SRV 绑定完成，draw_current 入口之前的最后一段
+        static bool t_bind = false;
+        if (!t_bind) { t_bind = true; mnpStartupProbeTick("hw_bind_done"); }
+    }
     return draw_current(b);
 }
 

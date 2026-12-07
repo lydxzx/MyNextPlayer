@@ -4,6 +4,7 @@
 
 #include "d3d11_renderer_internal.h"
 #include "core/config/mnp_env.h"
+#include "pipeline/startup_probe.h"
 #include "util/log.h"
 #include "video/out/win_vsync_trace.h"
 
@@ -348,6 +349,10 @@ int attach_decoder_device(D3D11Backend* b, AVFrame* f) {
     b->ten_bit = (swf == AV_PIX_FMT_P010LE || swf == AV_PIX_FMT_P010BE);
     b->uv_swap = (swf == AV_PIX_FMT_NV21);
     if (dh->unlock) dh->unlock(dh->lock_ctx);
+    {   // 【启动分段计时】解码器设备链接完成（锁/AddRef/QI/上下文/多线程保护），与 build_resources 定界
+        static bool t_link = false;
+        if (!t_link) { t_link = true; mnpStartupProbeTick("hw_dev_linked"); }
+    }
     if (build_resources(b) != 0) { b->failed = true; return -1; }
     query_adapter(b);
     MNP_LOGD_OUT("D3D11", "后端就绪：复用解码器设备，sw_format=%s ten_bit=%d pool=%d",

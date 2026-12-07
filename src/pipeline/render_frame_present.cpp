@@ -185,6 +185,11 @@ bool AsyncPipeline::holdOrDropFrameBeforePresent(AVFrame* queued_frame,
 // 渲染/合成/送显/上屏记账（原 renderFrameFromQueue 尾段，按原顺序）。
 // 返回 true = 帧已在本函数内释放（headless），false = 调用方负责释放。
 bool AsyncPipeline::presentAndAccountFrame(AVFrame* queued_frame) {
+    // 【启动分段计时】account 入口：与 present_dispatch_enter 配对，核对两入口间无插入段
+    {
+        static bool t_account = false;
+        if (!t_account) { t_account = true; mnpStartupProbeTick("account_enter"); }
+    }
     // 渲染耗时计量（predictor 的 render_fps 输入：理论最大帧率取
     // min(解码, 渲染)，仅录解码会让渲染瓶颈不可见）
     auto render_start = std::chrono::steady_clock::now();
@@ -218,7 +223,15 @@ bool AsyncPipeline::presentAndAccountFrame(AVFrame* queued_frame) {
     seg.pre_swap = seg.pop;   // 【W-⑫】SDL 路径不动这条分界，给个合法初值
 
     const long long trace_render_t0 = seektrace::nowMs();
+    {
+        static bool t_render_in = false;
+        if (!t_render_in) { t_render_in = true; mnpStartupProbeTick("render_enter"); }
+    }
     const bool drawn = renderer_.render(queued_frame);
+    {
+        static bool t_render_out = false;
+        if (!t_render_out) { t_render_out = true; mnpStartupProbeTick("render_done"); }
+    }
     if (seektrace::enabled()) {
         const long long el = seektrace::nowMs() - trace_render_t0;
         if (el >= 20) {
@@ -370,8 +383,16 @@ bool AsyncPipeline::prepareFrameForPresent(AVFrame*& queued_frame, uint64_t pop_
     }
     establishClockBaseline(queued_frame->pts, landing_gen);
 
+    {
+        static bool t_sync_in = false;
+        if (!t_sync_in) { t_sync_in = true; mnpStartupProbeTick("sync_policy_enter"); }
+    }
     if (!applySyncPolicy(queued_frame, pop_epoch, landing_gen)) {
         return true;   // 等待/丢帧/重锚/事件打断已在内部处理，帧也已处置（不能再释放一次）
+    }
+    {
+        static bool t_sync_out = false;
+        if (!t_sync_out) { t_sync_out = true; mnpStartupProbeTick("sync_policy_done"); }
     }
     if (seektrace::enabled()) {
         const int64_t fp = queued_frame->pts;

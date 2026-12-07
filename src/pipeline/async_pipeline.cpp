@@ -3006,6 +3006,13 @@ bool AsyncPipeline::renderFrameFromQueue() {
         return true;
     }
 
+    // 【启动分段计时】prepareFrameForPresent 放行后、presentAndAccountFrame 之前；
+    // 仅 MNP_STARTUP_PROFILE 开启时打印（mnpStartupProbeTick 内部已门控，未开零开销）。
+    {
+        static bool t_dispatch = false;
+        if (!t_dispatch) { t_dispatch = true; mnpStartupProbeTick("present_dispatch_enter"); }
+    }
+
     // 渲染/合成/送显/上屏记账（headless 帧在本函数内释放）。
     if (presentAndAccountFrame(queued_frame)) {
         return true;
