@@ -1352,7 +1352,15 @@ bool Renderer::swapWindow() {
     if (use_vk_) {
         // present 与绘制分离：与 D3D11 同契约，dump/截图在 swap 之前取。
         // 这里不能落到 WGL 的 swapBuffers（vk 窗口没有 GL 上下文）。
-        return gpu_renderer_swap(&gpu_renderer_) == 0;
+        const bool ok = gpu_renderer_swap(&gpu_renderer_) == 0;
+#ifdef _WIN32
+        // 与 GL 支路对称：mark 内部按三开关（MNP_PRESENT_TRACE / MNP_AVDISP /
+        // MNP_PACE_PHASE_LOCK，默认开）门控，并在首次调用时一次性启动共享
+        // DXGI vblank 观察线程。此前 VK 在 return 前跳过这里 ⇒ 观察线程从未
+        // 启动，present_sync 的最近 vblank 恒 0，phase-lock 拿不到栅格锚点。
+        mnp_win_present_trace_mark();
+#endif
+        return ok;
     }
     if (use_gpu_ && ws_) {
         ws_->swapBuffers();

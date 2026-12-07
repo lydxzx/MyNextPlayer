@@ -382,6 +382,15 @@ void SubtitleRenderer::cleanup() {
     status_width_ = 0;
     status_height_ = 0;
 
+    // 性能统计文本纹理（与 status/time 同属动态层，此前漏销毁 ⇒ 退出时泄漏一张 SDL 纹理）
+    if (stats_texture_) {
+        SDL_DestroyTexture(stats_texture_);
+        stats_texture_ = nullptr;
+    }
+    stats_texture_pixels_.clear();
+    stats_width_ = 0;
+    stats_height_ = 0;
+
     // 销毁字幕纹理
     if (subtitle_texture_) {
         SDL_DestroyTexture(subtitle_texture_);
