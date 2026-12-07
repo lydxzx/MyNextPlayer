@@ -116,6 +116,9 @@ namespace jishi { namespace control {
         // 音量状态
         int volume_ = 100;  // 0-100
         bool muted_ = false;
+        // 字幕显示镜像（随本控制器/会话存活；不能用函数内 static，否则管线
+        // 重建后新会话默认显示，镜像仍记隐藏，T 键首按语义反）
+        bool subtitle_show_ = true;
         
         // SEEK 步长（秒）
         static constexpr double SEEK_STEP = 5.0;

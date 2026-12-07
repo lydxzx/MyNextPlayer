@@ -406,10 +406,10 @@ void PlayerController::unmute() {
 }
 
 void PlayerController::toggleSubtitle() {
-    // 切换字幕显示/隐藏
-    static bool subtitle_show = true;
-    subtitle_show = !subtitle_show;
-    pipeline_->toggleSubtitle(subtitle_show);
+    // 切换字幕显示/隐藏（镜像状态随本控制器存活，见头文件 subtitle_show_）
+    if (!pipeline_) return;
+    subtitle_show_ = !subtitle_show_;
+    pipeline_->toggleSubtitle(subtitle_show_);
 }
 
 void PlayerController::nextSubtitleTrack() {

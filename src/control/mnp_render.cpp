@@ -875,6 +875,10 @@ void dx_cleanup(RenderImpl* im) {
     }
     dx.available = false;
     dx.failed = false;
+    // 与 cuda_cleanup 对齐：清理后旧失败计数必须复位，否则上下文切换/重开
+    // 后的新 D3D11 设备会从残留的 1/2 继续数，更早触达 3 次降级（M1 同族：
+    // 重建/清理时上一次的错误计数没清）。
+    dx.failures = 0;
 }
 
 // 运行期注册/锁定失败：先重试（seek 后首帧可能瞬时锁不上），连续 3 次才
@@ -1181,9 +1185,16 @@ static int mnp_render_gl_start_url_impl(const char* url) {
 
     // start() 在引擎线程运行（阻塞式渲染循环；headless 分支只做帧决策）
     auto* pipeline_raw = im->pipeline.get();
-    im->loop_thread = std::thread([pipeline_raw]() {
-        pipeline_raw->start();
-    });
+    try {
+        im->loop_thread = std::thread([pipeline_raw]() {
+            pipeline_raw->start();
+        });
+    } catch (...) {
+        // 线程创建失败（资源耗尽等）：im 尚未登记进 g_impl，属未登记临时对象，
+        // 必须在这里随 pipeline 一起回收，不能交给外层 catch（那里拿不到 im）。
+        delete im;
+        return -3;
+    }
     im->running = true;
     g_impl = im;
     MNP_LOGI_ERR("Renderer", "engine.started headless=1 url=%s", url);
