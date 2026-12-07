@@ -765,6 +765,20 @@ private:
                 // 事故的回归点，必须独立通道）。
                 if (self) self->quit_pending_.store(true, std::memory_order_release);
                 return 0;  // 拦截默认 DestroyWindow（优雅退出由引擎驱动）
+            case WM_ACTIVATE: {
+                // 焦点翻译（对齐 X11 FocusIn/FocusOut、SDL FOCUS_GAINED/LOST）：
+                // 失焦上抛 FocusLost——控制条拖拽态在 Alt-Tab / 点走等半途中断
+                // 时据此兜底复位；获焦上抛 FocusGained——回窗后请求重绘。
+                // WA_ACTIVE / WA_CLICKACTIVE 均为激活；WA_INACTIVE 为失焦。
+                if (self) {
+                    MnpEvent ev;
+                    ev.type = (LOWORD(wp) == WA_INACTIVE)
+                                  ? MnpEventType::FocusLost
+                                  : MnpEventType::FocusGained;
+                    self->pushEvent(ev);
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             case WM_SIZE:
                 if (self && wp != SIZE_MINIMIZED) {
                     self->client_w_.store(LOWORD(lp), std::memory_order_relaxed);
