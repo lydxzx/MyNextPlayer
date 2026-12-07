@@ -47,6 +47,10 @@ constexpr double kStaleAnchorAheadS = 3.0;
 constexpr long long kGateReleaseTimeoutMs = 300;    // 普通路径门控兜底
 constexpr long long kGateExactPendingMs = 1500;     // 精确 seek 在途预算
 constexpr long long kGateHeadlessTimeoutMs = 10000; // 无头（无视频流）路径门控超时
+// 解码/渲染线程看门狗强制起播预算：门控武装后超过该时长仍未释放，强制按落点起播。
+// 与 kGateExactPendingMs 同值 1500ms，但适用全部武装态（不只精确 seek 在途），
+// 是独立的兜底预算，不要与 exact 预算互相改名复用。
+constexpr long long kGateWatchdogForceMs = 1500;
 // 音频领先等待封顶（毫秒）：门控等待音频追平锚点时的最长停顿预算。
 constexpr long long kGateLeadWaitCapMs = 1000;
 

@@ -9,14 +9,15 @@ namespace pipeline {
 // 直播起播对齐决策（纯函数，单测固化边界）：
 // delta = 首个音频帧 PTS - 首帧视频 PTS（同纪元下即内容时间差）
 //   |delta| < 50ms      → None（已在容差内，不动）
+//   |delta| >= 5s       → EpochMismatch（IPTV 转封装流 A/V 纪元可能差数万秒，
+//                          不能按内容时间对齐，保持原有相对对齐；此门控先判）
 //   delta < 0           → TrimAudio（音频内容更早 ⇒ 裁掉视频基线之前的 PCM；
-//                          无幅度上限——裁的是"读前"的已解出 PCM，不丢内容；
+//                          不受 2s SkipVideo 上限约束——裁的是"读前"的已解出
+//                          PCM，不丢内容；但 |δ|≥5s 已被上面的 EpochMismatch 截走；
 //                          队列里没有基线后 PCM 时由调用方回退视频基线等音频）
 //   delta > 0, ≤2s      → SkipVideo（音频内容更晚 ⇒ 视频基线后移 delta）
 //   delta > 2s          → OutOfRange（音频更晚且超出有界修正范围：SkipVideo
 //                          要一次性砍掉数秒画面，不能跟着音频差走）
-//   |delta| >= 5s       → EpochMismatch（IPTV 转封装流 A/V 纪元可能差数万秒，
-//                          不能按内容时间对齐，保持原有相对对齐）
 //
 // 【切台 4K】修正窗从 1s 放宽到 2s：实测 4K 频道首个音频帧比首帧视频早
 // 0.7~1.03s（TS 转封装把音频读前了一段），旧边界把 1.0~1.03s 判成

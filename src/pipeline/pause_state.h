@@ -24,8 +24,9 @@ namespace pipeline {
 //     paused_bar_drawn_
 //   ③ pause()/resume() 编排线程的私有快照（388 判定：渲染线程私有，
 //     含 EOF 分支与暂停态 seek 落点两处旁路写点，保持裸字段口径）：
-//     pause_wall_start_、paused_media_time_、paused_audio_elapsed_、
-//     paused_audio_elapsed_valid_、paused_clock_epoch_
+//     pause_wall_start_、paused_audio_elapsed_、paused_audio_elapsed_valid_、
+//     paused_clock_epoch_；例外：paused_media_time_ 跨线程被 IPC/控制/渲染
+//     查位置，声明为原子（见下方该字段注释），不在裸字段口径内。
 // =====================================================================
 struct PlaybackPauseState {
     // ===== ① 跨线程原子 =====

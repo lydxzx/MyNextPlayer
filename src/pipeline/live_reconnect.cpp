@@ -52,7 +52,7 @@ bool AsyncPipeline::reconnectProbeGate(bool can_reparse_hls, bool reparse_hls,
                               << " elapsed_ms=" << pr.elapsed_ms
                               << " probe_fail=" << rlog_.probe_fail
                               << " suppressed=" << suppressed
-                              << " next_retry_ms=2000");
+                              << " next_probe_ms=" << probe_interval_ms);
                 } else {
                     ++rlog_.suppressed;
                 }

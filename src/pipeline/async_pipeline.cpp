@@ -6,6 +6,7 @@
 #include "util/mnp_home.h"            // 临时目录唯一入口（stall 转储落点，仅 Windows 侧）
 #endif
 #include "pipeline/startup_probe.h"
+#include "pipeline/sync_windows.h"
 #include "subtitle/osd_manager.h"
 
 // 【启动分段计时】C 编译单元（gl_renderer.c）的打点入口，与 C++ 侧共享原点
@@ -3533,8 +3534,8 @@ void AsyncPipeline::maybeForceAudioGateStart() {
         audio_gate_.arm_ms.store(now, std::memory_order_relaxed);
         return;
     }
-    if (now - arm < 1500) {
-        return;   // 与音频线程门控超时同参数（exact 预算 1500ms）
+    if (now - arm < sync_window::kGateWatchdogForceMs) {
+        return;   // 看门狗强制起播预算（与 exact 在途预算同值，独立常量，见 sync_windows.h）
     }
     // 抢占释放权：渲染线程同一时刻也可能在放行门控，CAS 保证只有一方动设备。
     bool expected = true;

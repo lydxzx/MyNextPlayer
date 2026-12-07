@@ -545,7 +545,8 @@ bool AsyncPipeline::startWatchdogAudio(double anchor, double landing,
         // 重建失败会让音频永久无声（而这正是原始现场"再也起不来"的形态）。
         pause_.audio_start_gate_.store(true, std::memory_order_release);
         audio_gate_.arm_ms.store(now, std::memory_order_relaxed);
-        MNP_LOGW_ERR("Audio", "gate.watchdog_start_failed action=rearm retry_ms=1500");
+        MNP_LOGW_STREAM_ERR("Audio", "gate.watchdog_start_failed action=rearm retry_ms="
+                  << sync_window::kGateWatchdogForceMs);
         return false;
     }
     checkAudioAnchor(anchor, videoContentClock(), "watchdog");
