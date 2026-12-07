@@ -1380,6 +1380,44 @@ static void vk_draw_rgba_layer(void* ctx, const unsigned char* rgba, int w, int 
     vkCmdEndRenderPass(cmd);
 }
 
+// 统一覆盖层合成入口（GpuApi::draw_overlay_layer 的 VK 实现）：
+// 纯搬移——按 slot 把既有像素式叠加层矩形（与 renderer.cpp::layerRect 逐式相同）
+// 算好后转发到既有 vk_draw_rgba_layer；混合公式 / 绘制顺序 / 几何 / 值域 /
+// 脏区语义一律不动。slot: 0=OSD 顶栏 1=进度条 2=频谱（与 draw_rgba_layer 同族编号）。
+static void vk_draw_overlay_layer(void* ctx, int slot, const unsigned char* bitmap,
+                                  int bitmap_w, int bitmap_h, int video_w, int video_h,
+                                  int dirty) {
+    VkRendererPriv* priv = (VkRendererPriv*)ctx;
+    if (!priv || !bitmap || bitmap_w <= 0 || bitmap_h <= 0 ||
+        video_w <= 0 || video_h <= 0) return;
+    int dw = (int)priv->swapchain_extent.width;
+    int dh = (int)priv->swapchain_extent.height;
+    if (dw < 2 || dh < 2) return;
+
+    // 像素式矩形（drawable 像素、左上原点）：宽 = drawable_w * bw / 窗口宽，
+    // 高 = drawable_h * bh / 窗口高。VK 沿用自身像素口径，不与 GL 的 NDC 数学合并。
+    const float w_px = (float)dw * (float)bitmap_w / (float)video_w;
+    const float h_px = (float)dh * (float)bitmap_h / (float)video_h;
+    float x = 0.0f, y = 0.0f, rw = w_px, rh = h_px;
+    switch (slot) {
+    case 0:  // kLayerTop：OSD 顶栏贴顶
+        y = 0.0f;
+        break;
+    case 1:  // kLayerBottom：进度条满宽贴底
+        rw = (float)dw;
+        y = (float)dh - h_px;
+        break;
+    case 2:  // kLayerBottomLeft：频谱贴左下，进度条(10)+间隙(4) 上方 14px
+        y = (float)dh - h_px - (float)dh * (14.0f / (float)video_h);
+        break;
+    default:
+        return;
+    }
+    // 频谱槽既有实现每帧重传位图（dirty 恒 1），与搬之前一致。
+    const int layer_dirty = (slot == 2) ? 1 : dirty;
+    vk_draw_rgba_layer(ctx, bitmap, bitmap_w, bitmap_h, x, y, rw, rh, layer_dirty, slot);
+}
+
 // =====================================================================
 // ASS 字幕层：与 D3D11 同口径（碎片坐标按**解码帧尺寸**归一，再乘
 // drawable），先在 CPU 合成一张直通 alpha 的 RGBA 画布，再交给叠加层 slot 3。
@@ -1893,6 +1931,7 @@ GpuApi* gpu_api_create_vk(void) {
     api->take_fault = vk_take_fault;     // 设备丢失/提交失败明确上报
     api->vsync_ns = vk_vsync_ns;         // 0 = 本后端不知道（契约允许）
     api->draw_rgba_layer = vk_draw_rgba_layer;   // 叠加层 alpha 混合
+    api->draw_overlay_layer = vk_draw_overlay_layer;  // 覆盖层合成统一入口（VK 分派到既有叠加层）
     api->render_subtitles = vk_render_subtitles; // ASS 字幕层（CPU 合成 → slot 3）
     api->priv = priv;
     
