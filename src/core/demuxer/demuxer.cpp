@@ -523,6 +523,11 @@ bool Demuxer::open(const std::string& path) {
         }
 
         if (video_stream_index_ == -1) {
+            // 与 find_stream_info 失败路径（上方 close()）口径一致：放弃旧会话
+            // 引用。新连接由局部 in 析构关闭；不复位会让上一场的
+            // AVFormatContext 残留到下次 open/析构，与同函数其它失败路径不一致。
+            input_.reset();
+            format_ctx_ = nullptr;
             return false;
         }
 

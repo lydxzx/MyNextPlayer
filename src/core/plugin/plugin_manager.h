@@ -77,6 +77,7 @@ private:
     static const char* apiQueryTrampoline(void* ud, const char* key,
                                           char* buf, uint32_t buf_size);
     int postCommand(const std::string& cmd);  // 内部队列投递（渲染线程 popCommand 消费）
+    void drainCommands();  // 排空残留命令队列（shutdown/析构时释放未消费的 malloc 串）
 
     MnpPlayerApi api_{};
     std::vector<Instance> plugins_;

@@ -68,9 +68,7 @@ PluginManager::PluginManager() {
 
 PluginManager::~PluginManager() {
     unbindController(nullptr);
-    if (!plugins_.empty()) {
-        shutdown("destructor");
-    }
+    shutdown("destructor");
 }
 
 void PluginManager::bindController(jishi::control::PlayerController* controller) {
@@ -339,22 +337,35 @@ const char* PluginManager::apiQueryTrampoline(void* ud, const char* key,
     return buf;
 }
 
-void PluginManager::shutdown(const char* reason) {
-    if (plugins_.empty()) return;
-    MNP_LOGI_ERR("SDK", "plugin.shutdown count=%zu reason=%s",
-                 plugins_.size(), reason ? reason : "");
-    // 逆序卸载（后加载先关闭）
-    for (auto it = plugins_.rbegin(); it != plugins_.rend(); ++it) {
-        if (it->shutdown_fn) {
-            it->shutdown_fn();
-        }
-#if defined(_WIN32)
-        FreeLibrary((HMODULE)it->handle);
-#else
-        dlclose(it->handle);
-#endif
+void PluginManager::drainCommands() {
+    std::lock_guard<std::mutex> lk(cmd_mu_);
+    while (!cmd_queue_.empty()) {
+        char* cmd = cmd_queue_.front();
+        cmd_queue_.pop_front();
+        free(cmd);  // 与 popCommand 消费侧同一释放口径
     }
-    plugins_.clear();
+}
+
+void PluginManager::shutdown(const char* reason) {
+    if (!plugins_.empty()) {
+        MNP_LOGI_ERR("SDK", "plugin.shutdown count=%zu reason=%s",
+                     plugins_.size(), reason ? reason : "");
+        // 逆序卸载（后加载先关闭）
+        for (auto it = plugins_.rbegin(); it != plugins_.rend(); ++it) {
+            if (it->shutdown_fn) {
+                it->shutdown_fn();
+            }
+#if defined(_WIN32)
+            FreeLibrary((HMODULE)it->handle);
+#else
+            dlclose(it->handle);
+#endif
+        }
+        plugins_.clear();
+    }
+    // 卸载插件后排空未消费命令：postCommand 的 malloc 串必须有配对释放，
+    // 否则退出/重载时残留命令随对象泄漏。
+    drainCommands();
 }
 
 }  // namespace plugin
