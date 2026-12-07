@@ -52,6 +52,14 @@ bool AudioOutput::init(int sampleRate, int channels, AVSampleFormat format) {
     // DSP 链按采样率重建系数（EQ biquad / 压缩器包络常数）
     eq_.setSampleRate(sampleRate);
     drc_.setSampleRate(sampleRate);
+    // 换源复位：上一场的 EQ 双二阶历史样本、压缩器包络不能带进新场，
+    // 否则新源首几块会按旧源的历史状态出瞬态；同采样率复用时
+    // setSampleRate 内部不会复位状态，这里显式清一次。
+    eq_.reset();
+    drc_.reset();
+    // WSOLA 累加器/源缓存/游标随上一场保留在回调线程；置脏标志，
+    // 下一拍回调自行重建，避免新源首块复用旧源 PCM。
+    speed_dirty_.store(true, std::memory_order_release);
     return true;
 }
 
