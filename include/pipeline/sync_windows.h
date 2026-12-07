@@ -37,6 +37,19 @@ constexpr double kGatePinAdvanceS = 0.10;
 // 避免解码断档/抖动污染配对偏移。
 constexpr double kPairToleranceS = 0.15;
 
+// 门控锚点相对落点的合法读前/读后容差（秒）：超出即判陈旧锚点。
+// 与 async_pipeline.cpp discardStaleAudioGate 的窗口同一口径。
+constexpr double kStaleAnchorToleranceS = 0.75;
+// gate_ref_fix_ 路径：锚点超前落点的上界（秒）；超过视为纪元错位/连击残帧。
+constexpr double kStaleAnchorAheadS = 3.0;
+
+// 门控兜底释放超时（毫秒）。注意与 kGatePinExpireMs（门控钉帧到期）语义不同。
+constexpr long long kGateReleaseTimeoutMs = 300;    // 普通路径门控兜底
+constexpr long long kGateExactPendingMs = 1500;     // 精确 seek 在途预算
+constexpr long long kGateHeadlessTimeoutMs = 10000; // 无头（无视频流）路径门控超时
+// 音频领先等待封顶（毫秒）：门控等待音频追平锚点时的最长停顿预算。
+constexpr long long kGateLeadWaitCapMs = 1000;
+
 }  // namespace sync_window
 }  // namespace pipeline
 }  // namespace jishi

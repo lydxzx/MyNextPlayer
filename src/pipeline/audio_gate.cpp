@@ -4,6 +4,7 @@
 
 #include "pipeline/diag_ring.h"
 #include "pipeline/sync_diag.h"
+#include "pipeline/sync_windows.h"
 #include "util/log.h"
 
 #include <cmath>
@@ -12,6 +13,11 @@
 #include <iostream>
 
 namespace jishi { namespace pipeline {
+
+// landing 与 intent 分离超过该间隔（秒）视为旧 seek 纪元（关键帧模式合法
+// 滞后一个 GOP，4K 可到 ~5s；超出只可能是残帧）。看门狗锚点选择与早期
+// 放行守卫共用同一口径。
+constexpr double kIntentLandingGapS = 5.0;
 
 // 门控释放前置条件：联合起播等待/自锁补 pending/重锚/连击/陈旧门控。
 // true = 保持门控（调用方直接返回）。
@@ -265,8 +271,10 @@ bool AsyncPipeline::handleFirstAudioFrame(double audio_pts) {
                     if (seek_coord_.seek_landing_known_.load(std::memory_order_relaxed)) {
                         const double ref = audioGateLandingRef();
                         const double d = audio_pts - ref;
-                        const bool stale = gate_ref_fix_ ? (d < -0.75 || d > 3.0)
-                                                         : (std::fabs(d) > 0.75);
+                        const bool stale = gate_ref_fix_ ?
+                            (d < -sync_window::kStaleAnchorToleranceS ||
+                             d > sync_window::kStaleAnchorAheadS)
+                            : (std::fabs(d) > sync_window::kStaleAnchorToleranceS);
                         if (stale) {
                             MNP_LOGW_STREAM_ERR("Audio", "stale first audio (pts=" << audio_pts
                                                 << "s landing=" << ref
@@ -339,7 +347,9 @@ bool AsyncPipeline::handleAudioGateTimeout() {
             const bool exact_pending =
                 seek_coord_.seek_exact_target_.load(std::memory_order_relaxed) >= 0.0;
             const long long gate_timeout_ms =
-                headless_ ? 10000 : (exact_pending ? 1500 : 300);
+                headless_ ? sync_window::kGateHeadlessTimeoutMs
+                          : (exact_pending ? sync_window::kGateExactPendingMs
+                                           : sync_window::kGateReleaseTimeoutMs);
             if (now_ms - audio_gate_.first_audio_ms > gate_timeout_ms) {
                 if (discardStaleAudioGate("timeout")) {
                     return true;
@@ -375,7 +385,8 @@ void AsyncPipeline::adoptNearestLandedAudioOrDegrade(double landing) {
         double cand = AV_NOPTS_VALUE;
         const bool has_cand =
             audio_queue_ && audio_queue_->dropBefore(landing, &cand) &&
-            cand >= landing && (cand - landing) <= 0.75;
+            cand >= landing &&
+            (cand - landing) <= sync_window::kStaleAnchorToleranceS;
         struct timespec cts;
         clock_gettime(CLOCK_MONOTONIC, &cts);
         const long long now_ms =
@@ -483,9 +494,10 @@ double AsyncPipeline::selectWatchdogAnchor(double landing) {
         seek_coord_.seek_intent_time_.load(std::memory_order_relaxed);
     const bool a17_anchor_guard =
         intent_w > 0.0 &&
-        std::fabs(intent_w - landing) > 5.0 &&
+        std::fabs(intent_w - landing) > kIntentLandingGapS &&
         audio_gate_.first_pts != AV_NOPTS_VALUE &&
-        std::fabs(audio_gate_.first_pts - intent_w) <= 0.75;
+        std::fabs(audio_gate_.first_pts - intent_w) <=
+            sync_window::kStaleAnchorToleranceS;
     double kept = AV_NOPTS_VALUE;
     double anchor = AV_NOPTS_VALUE;
     if (a17_anchor_guard) {
@@ -493,7 +505,8 @@ double AsyncPipeline::selectWatchdogAnchor(double landing) {
         // 必须先于 landing 基准的 dropBefore 判定，否则保留队首又是旧纪元音频。
         anchor = audio_gate_.first_pts;
     } else if (audio_queue_->dropBefore(landing, &kept) && kept != AV_NOPTS_VALUE &&
-               kept >= landing && (kept - landing) <= 0.75) {
+               kept >= landing &&
+               (kept - landing) <= sync_window::kStaleAnchorToleranceS) {
         // 落点之后确实有已解出的 PCM：锚到保留队首（绝不播落点前的内容）。
         // 与 discardStaleAudioGate 同窗口：保留队首落在落点
         // 后 0.75s 之外（解码读前过头/旧位置残帧）不能当锚点，否则音频内容
@@ -586,13 +599,13 @@ bool AsyncPipeline::audioGateEarlyReleaseMatched(double landing) {
     // 锚点放行。锚点也没对准 intent 时不动（维持既有路径，由 /重试上限
     // 兜底）——此前版本的"让位重武装"分支会把放行拖到新落点解码完成，
     // 4K10 上 2~5s，触发 audio-invalid/no-recovery 回归，已删除。
-    constexpr double kIntentLandingGap = 5.0;
     const double intent_now =
         seek_coord_.seek_intent_time_.load(std::memory_order_relaxed);
     if (intent_now > 0.0 &&
-        std::fabs(intent_now - landing) > kIntentLandingGap &&
+        std::fabs(intent_now - landing) > kIntentLandingGapS &&
         audio_gate_.first_pts != AV_NOPTS_VALUE &&
-        std::fabs(audio_gate_.first_pts - intent_now) <= 0.75) {
+        std::fabs(audio_gate_.first_pts - intent_now) <=
+            sync_window::kStaleAnchorToleranceS) {
         MNP_LOGD_STREAM_OUT("Audio",
                             "stale-gate skip: landing stale (" << landing
                             << "s) but anchor matches intent (" << intent_now
@@ -719,7 +732,7 @@ bool AsyncPipeline::audioGateLeadWaitPending(double anchor, double landing) {
                                         << (long long)((anchor - video_now) * 1000)
                                         << "ms (anchor ahead of video)");
                 }
-                if (now_ms - since < 1000) {
+                if (now_ms - since < sync_window::kGateLeadWaitCapMs) {
                     return true;  // 保持 pending，下一次呈现再试
                 }
             }
