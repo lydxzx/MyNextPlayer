@@ -152,6 +152,8 @@
 | `MNP_ACLK_TRACE` | `0` / `1`；默认 `0` | `1` 每 4 个同步样本打 `[ACLK]` |
 | `MNP_AVDISP` | `0` / `1`；默认 `0` | `1` 打开显示时刻误差 `[AVDISP]`（D3D11） |
 | `MNP_PRESENT_TRACE` | `0` / `1`；默认 `0` | `1` 打开提交↔vblank 取证（D3D11/GL） |
+| `MNP_PRESENT_PROBE` | `0` / `1`；默认 `0` | **默认关，诊断用**。`1` 打开 Present 内部四段取证（D3D11）：把一次 `Present` 拆成 enter / wait / submit / ret 四段计时；仅当本次 Present 总耗时 ≥ `MNP_PRESENT_PROBE_MS` 才落一行 `[PPROBE]`，不改变控制流与返回值。未开时零开销零日志 |
+| `MNP_PRESENT_PROBE_MS` | 毫秒；默认 `20` | `MNP_PRESENT_PROBE` 的落行阈值：Present 总耗时达到该值才打 `[PPROBE]` 行；低于阈值的帧不计时不落日志 |
 | `MNP_PACE_PHASE_LOCK` | `0` / `1`；默认 `1` | `1` 把节拍器锚点锁到 vblank 相位；`0` 用任意 now 锚 |
 | `MNP_DWMDBG` | `0` / `1`；默认 `0` | `1` 打印 DWM 合成栅格/呈现时间诊断 |
 | `MNP_GPU_TIMING` | `0` / `1`；D3D11 默认 `1` | `0` 关闭 GPU 时间戳查询（模拟无计时能力） |

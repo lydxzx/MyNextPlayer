@@ -199,6 +199,29 @@ static int d3d_take_fault(void* vctx, char* buf, int buflen) {
     return 1;
 }
 
+// Present 内部四段取证（默认关；`MNP_PRESENT_PROBE=1` 才计时，阈值 `MNP_PRESENT_PROBE_MS`，
+// 默认 20ms）。这是每帧路径：未开时 `on=false`，每帧只做一次 bool 判定，不读时钟、不落日志；
+// 开启后也只有本次 Present 总耗时 ≥ 阈值才落一行，避免稳态 18s 跑把门禁日志淹没。
+// 四段口径：enter=进入→提交前准备；wait=等 fence/GPU（D3D11 立即上下文无显式预等待，
+// 该段留作对照位，常态 0）；submit=Present 调用墙钟（含其内部 vblank/驱动阻塞）；
+// ret=Present 返回后→函数返回的残余（故障判定/取证 mark/记账）。
+struct MnpPresentProbeCfg { bool on; double thr_ms; };
+const MnpPresentProbeCfg& mnpPresentProbeCfg() {
+    static const MnpPresentProbeCfg cfg = [] {
+        const char* s = mnp_env("MNP_PRESENT_PROBE");
+        if (!s || !s[0] || s[0] == '0') return MnpPresentProbeCfg{false, 20.0};
+        double thr = 20.0;
+        const char* ms = mnp_env("MNP_PRESENT_PROBE_MS");
+        if (ms && ms[0]) {
+            char* e = nullptr;
+            const double x = strtod(ms, &e);
+            if (e != ms) thr = x;
+        }
+        return MnpPresentProbeCfg{true, thr};
+    }();
+    return cfg;
+}
+
 int d3d_swap(void* vctx) {
     D3D11Backend* b = (D3D11Backend*)vctx;
     if (!b || b->failed || !b->swap || b->device_lost) return -1;
@@ -209,12 +232,25 @@ int d3d_swap(void* vctx) {
     }();
     // 计数改后端成员 fake_fault_count_：函数级 static 在后端重建后
     // 不重置（第二会话要么直接触发要么永不触发），语义漂移
+    const MnpPresentProbeCfg& pp = mnpPresentProbeCfg();
+    const double pp_t0 = pp.on ? mnpStartupProbeMs() : 0.0;
+    // 首帧一次性点：进入 Present 调用本体；与 draw_current 内 first_draw_done 之间
+    // 隔着管线侧字幕/OSD 叠加层合成，这一段不归 Present 本体。
+    {
+        static bool t_present_enter = false;
+        if (!t_present_enter) { t_present_enter = true; mnpStartupProbeTick("first_present_enter"); }
+    }
     HRESULT present_hr;
+    double pp_t1 = 0.0, pp_t2 = 0.0;
     if (fake_fault && ++b->fake_fault_count_ == 10) {
         MNP_LOGE_ERR("ERROR", "fake Present failure (test only)");
         present_hr = DXGI_ERROR_DEVICE_REMOVED;
+        pp_t1 = pp.on ? mnpStartupProbeMs() : 0.0;
+        pp_t2 = pp_t1;
     } else {
+        pp_t1 = pp.on ? mnpStartupProbeMs() : 0.0;
         present_hr = b->swap->Present(1, 0);   // vsync：与 GL 路径 SwapInterval(1) 同语义
+        pp_t2 = pp.on ? mnpStartupProbeMs() : 0.0;
     }
     if (FAILED(present_hr)) {
         // 设备移除/TDR：记原因、置失败位、停止再提交；不静默冻结（此前这里直接丢 HRESULT）。
@@ -226,6 +262,18 @@ int d3d_swap(void* vctx) {
         b->failed = true;
         MNP_LOGE_ERR("ERROR", "%s", b->fault);
         return -1;
+    }
+    const double pp_t3 = pp.on ? mnpStartupProbeMs() : 0.0;
+    if (pp.on) {
+        const double pp_enter = pp_t1 - pp_t0;
+        const double pp_submit = pp_t2 - pp_t1;
+        const double pp_ret = pp_t3 - pp_t2;
+        const double pp_total = pp_t3 - pp_t0;
+        if (pp_total >= pp.thr_ms) {
+            MNP_LOGD_ERR("D3D11",
+                "pprobe swap_ms=%.2f enter=%.3f wait=%.3f submit=%.3f ret=%.3f hr=0x%08lx",
+                pp_total, pp_enter, 0.0, pp_submit, pp_ret, (unsigned long)present_hr);
+        }
     }
     // 真呈现取证。为什么要另起一条而不继续用自己量的 lap：#103/#104 证明
     // lap 是"CPU 决定画"的间隔，连 30fps@60Hz 这种绝无歧义的场面都有 24% 的噪声地板

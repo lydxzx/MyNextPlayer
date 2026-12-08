@@ -786,6 +786,10 @@ int draw_current(D3D11Backend* b) {    if (!b || b->failed || !b->dev || !b->ctx
         b->ctx->RSSetViewports(1, &vp);
     }
     b->ctx->Draw(3, 0);
+    {   // 【启动分段计时】首帧 GPU 命令已录进上下文（draw 结束、查询收尾/解绑之前）
+        static bool t_submit_tick = false;
+        if (!t_submit_tick) { t_submit_tick = true; mnpStartupProbeTick("first_draw_submit"); }
+    }
     if (dq) dq_end(b);            // 只有关了才 End（否则 End 会落进别人的作用域）
     dq_collect(b);                // 回收每帧都试，与"本帧有没有开新查询"无关
     ID3D11ShaderResourceView* nul[2] = { nullptr, nullptr };
