@@ -769,6 +769,15 @@ endif()
 mnp_add_test(test_seek_preview engine tests/test_seek_preview.cpp)
 mnp_test_env(test_seek_preview "SDL_AUDIODRIVER=dummy")
 
+# B5-A M1 残留回钉：cuda_gfx 锁页环四标志 / 字幕开关镜像换会话复位（engine 链 player_core）
+# 测试 .cpp 在 gitignored tests/ 内：仓库缺源时不登记该目标，避免全新 configure 报错。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_reset.cpp")
+    mnp_add_test(test_session_reset engine tests/test_session_reset.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_session_reset ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_session_reset "SDL_AUDIODRIVER=dummy")
+endif()
+
 # ── 设备级（SDL 窗口/音频） ──
 mnp_add_test(test_p3_1 device tests/test_p3_1.cpp ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_p3_2 device tests/test_p3_2.cpp ARGS "${MNP_TEST_MEDIA}")

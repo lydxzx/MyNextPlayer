@@ -78,6 +78,11 @@ public:
     void setSpeed(float speed);
     float getSpeed() const { return speed_.load(std::memory_order_relaxed); }
 
+    // 测试取证（只读，无副作用）：WSOLA 重建脏标志。B5-A 换源复位回归钉用。
+    bool olaDirtyForTest() const {
+        return speed_dirty_.load(std::memory_order_relaxed);
+    }
+
     // 响度归一化（MNP_LOUDNORM=1 开启；目标 dBFS 可配）
     void setLoudnessNorm(bool on, float target_dbfs = -20.0f) {
         loudnorm_.setEnabled(on);

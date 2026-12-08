@@ -1066,4 +1066,21 @@ bool cuda_gfx_release_session() {
     return true;
 }
 
+// 测试取证：读/写锁页环四枚降级标志（无 CUDA/GL 副作用）。
+void cuda_gfx_pinned_flags_for_test(bool* malloc_ring, bool* sync_memcpy,
+                                    bool* ffmpeg_transfer, int* ff_fail_count) {
+    if (malloc_ring) *malloc_ring = g_malloc_ring;
+    if (sync_memcpy) *sync_memcpy = g_use_sync_memcpy;
+    if (ffmpeg_transfer) *ffmpeg_transfer = g_use_ffmpeg_transfer;
+    if (ff_fail_count) *ff_fail_count = g_ff_fail_count;
+}
+
+void cuda_gfx_pinned_flags_set_for_test(bool malloc_ring, bool sync_memcpy,
+                                        bool ffmpeg_transfer, int ff_fail_count) {
+    g_malloc_ring = malloc_ring;
+    g_use_sync_memcpy = sync_memcpy;
+    g_use_ffmpeg_transfer = ffmpeg_transfer;
+    g_ff_fail_count = ff_fail_count;
+}
+
 }} // namespace jishi::gfx

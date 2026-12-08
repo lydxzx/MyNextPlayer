@@ -91,6 +91,14 @@ bool cuda_gfx_release_pinned();
 // 写入过小的锁页缓冲（越界崩溃）。
 bool cuda_gfx_release_session();
 
+// ---- 测试取证（无产品行为副作用）：锁页环四枚降级标志。B5-A 换会话复位回归钉用。
+// 读：malloc_ring / sync_memcpy / ffmpeg_transfer / ff_fail_count；任一出参为 nullptr 跳过。
+void cuda_gfx_pinned_flags_for_test(bool* malloc_ring, bool* sync_memcpy,
+                                    bool* ffmpeg_transfer, int* ff_fail_count);
+// 写：仅测试预置脏值用，不触发任何 CUDA/GL 路径。
+void cuda_gfx_pinned_flags_set_for_test(bool malloc_ring, bool sync_memcpy,
+                                        bool ffmpeg_transfer, int ff_fail_count);
+
 }} // namespace jishi::gfx
 
 #endif // CUDA_GFX_H

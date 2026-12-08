@@ -82,6 +82,9 @@ namespace jishi { namespace control {
         // 字幕控制方法
         void toggleSubtitle();
         void nextSubtitleTrack();
+
+        // 测试取证（只读）：字幕镜像当前值。B5-A 换会话复位回归钉用。
+        bool subtitleShowForTest() const { return subtitle_show_; }
         
         // 设置 OSD Renderer（从 Pipeline 调用）
         void setOsdRenderer(void* renderer);
