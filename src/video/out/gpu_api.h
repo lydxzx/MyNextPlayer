@@ -189,7 +189,7 @@ typedef struct {
 
     // 【覆盖层合成】把一张 UI 位图（OSD 顶栏 / 进度条 / 频谱）按各后端自有几何叠到
     // 当前画面（**不 present**）。与 draw_rgba_layer 的区别：几何口径留给后端自己
-    // （GL 沿用自身 NDC 数学，像素式见 renderer.cpp::layerRect），调用方只给位图与
+    // （GL 沿用自身 NDC 数学；像素式由 D3D11/VK overlay 壳各自按同一公式自算），调用方只给位图与
     // 窗口客户区尺寸。slot: 0=OSD 顶栏 1=进度条 2=频谱（与 draw_rgba_layer 同族编号）。
     // bitmap=RGBA8；video_w/video_h=窗口客户区尺寸；dirty=0 位图未变可跳过重上传
     // （频谱槽恒 1，后端内部忽略）。NULL 槽 = 后端未实现（上层什么都不做）。

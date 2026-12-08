@@ -145,17 +145,12 @@ namespace jishi { namespace render {
         //（就是这么错的）。MNP_DUMP_PTS 因此改用 frame_rel 判定，日志同时打两个值。
         void dumpFrameIfNeeded(double frame_pts, double frame_rel);
 
-        // D3D11 后端的覆盖层矩形。锚点三档与 GL 侧一一对应，**同时**就是
-        // 后端里层槽位的编号（0=OSD 顶栏(左对齐) 1=进度条(满宽贴底) 2=频谱
-        // (贴左下，进度条上方 14px)）——槽位按层各存一份纹理与脏标志，别再"按尺寸
-        // 复用一张纹理"，那会让 OSD 与进度条交替时每帧重建纹理。
-        // 公式必须与 gl_renderer.c 的 gl_render_osd/progress/spectrum 逐式相同，
-        // 否则"逐层比色"量的就不是同一块像素。
+        // 覆盖层锚点三档，**同时**就是后端里层槽位的编号（0=OSD 顶栏(左对齐)
+        // 1=进度条(满宽贴底) 2=频谱(贴左下，进度条上方 14px)）——槽位按层各存一份
+        // 纹理与脏标志，别再"按尺寸复用一张纹理"，那会让 OSD 与进度条交替时每帧重建纹理。
+        // 像素式矩形数学由各后端壳按同一公式自算（见 d3d11/vk overlay 壳），公式必须
+        // 与 GL 侧 osd/progress/spectrum 逐式相同，否则"逐层比色"量的就不是同一块像素。
         enum LayerAnchor { kLayerTop = 0, kLayerBottom = 1, kLayerBottomLeft = 2 };
-        bool layerRect(int bitmap_w, int bitmap_h, int anchor,
-                       float* x, float* y, float* rw, float* rh);
-        bool drawLayerD3D(unsigned char* bitmap, int bitmap_w, int bitmap_h,
-                          int anchor, bool dirty);
 
         // 窗口缩放模式：0=适应 1=填充 2=拉伸（GL 路径生效）
         void setViewMode(int mode);

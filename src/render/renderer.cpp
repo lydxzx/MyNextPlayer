@@ -348,56 +348,6 @@ void Renderer::setOverlayPausedFlag(bool paused) {
     if (gr) gpu_renderer_set_paused(gr, paused ? 1 : 0);
 }
 
-// 覆盖层矩形：把 GL 侧那三处 NDC 公式换成人手能核对的像素式。
-// GL 用 `left=-1, right=-1+2*bw/窗口宽, top/bottom=...`，而 NDC -1..1 铺的是
-// **drawable**（视口=整个后备帧），所以像素式就是：
-//   宽 = drawable_w * bw / 窗口宽，高 = drawable_h * bh / 窗口高
-// 窗口宽≠drawable 时（Windows 上有标题栏/边框，实测 640x360 窗口对应 622x313）
-// 两层都会被各向异性拉伸——GL 一直是这个行为，这里**照抄**而不是"顺手修正"，
-// 否则逐层比色量的就不是同一件事；要改留到 与视频层一起统一。
-bool Renderer::layerRect(int bitmap_w, int bitmap_h, int anchor,
-                         float* x, float* y, float* rw, float* rh) {
-    int W = 0, H = 0;
-    if (ws_) {
-        ws_->getDrawableSize(&W, &H);
-    }
-    if (W < 2 || H < 2 || width_ <= 0 || height_ <= 0 ||
-        bitmap_w <= 0 || bitmap_h <= 0) {
-        return false;
-    }
-    const float w_px = (float)W * (float)bitmap_w / (float)width_;
-    const float h_px = (float)H * (float)bitmap_h / (float)height_;
-    *x = 0.0f;
-    *rw = w_px;
-    *rh = h_px;
-    switch (anchor) {
-        case kLayerTop:
-            *y = 0.0f;
-            break;
-        case kLayerBottom:
-            *rw = (float)W;                       // 进度条满宽
-            *y = (float)H - h_px;
-            break;
-        case kLayerBottomLeft:
-            *y = (float)H - h_px - (float)H * (14.0f / (float)height_);   // 进度条 10 + 间隙 4
-            break;
-        default:
-            return false;
-    }
-    return true;
-}
-
-bool Renderer::drawLayerD3D(unsigned char* bitmap, int bitmap_w, int bitmap_h,
-                            int anchor, bool dirty) {
-    float x = 0, y = 0, rw = 0, rh = 0;
-    if (!layerRect(bitmap_w, bitmap_h, anchor, &x, &y, &rw, &rh)) {
-        return false;      // 画不成 ⇒ 返回 false，调用方保留"待上传"标志，下一圈重试
-    }
-    gpu_renderer_draw_rgba_layer(&gpu_renderer_, bitmap, bitmap_w, bitmap_h,
-                                 x, y, rw, rh, dirty ? 1 : 0, anchor);
-    return true;
-}
-
 bool Renderer::drawSubtitles(void* ass_images) {
     if (!gpuPathActive()) return false;
     GpuRenderer* gr = use_gpu_ ? &gpu_renderer_ : nullptr;
@@ -411,8 +361,6 @@ bool Renderer::drawOsd(unsigned char* bitmap, int bitmap_w, int bitmap_h, bool d
     const GpuRenderer* gr = use_gpu_ ? &gpu_renderer_ : nullptr;
     if (!bitmap || bitmap_w <= 0 || bitmap_h <= 0) return false;
     if (!gr || !gr->api || !gr->api->priv) return false;
-    // D3D11 后端：同一张位图交给后端自己的 alpha 混合层（几何见 layerRect）
-    if (use_d3d11_) return drawLayerD3D(bitmap, bitmap_w, bitmap_h, kLayerTop, dirty);
     // 【性能对打】位图未变则跳过纹理重新上传；覆盖层合成走统一 C 接口（GL 分派到既有实现体）
     gpu_renderer_draw_overlay_layer(&gpu_renderer_, 0, bitmap, bitmap_w, bitmap_h,
                                    width_, height_, dirty ? 1 : 0);
@@ -424,7 +372,6 @@ bool Renderer::drawProgress(unsigned char* bitmap, int bitmap_w, int bitmap_h, b
     const GpuRenderer* gr = use_gpu_ ? &gpu_renderer_ : nullptr;
     if (!bitmap || bitmap_w <= 0 || bitmap_h <= 0) return false;
     if (!gr || !gr->api || !gr->api->priv) return false;
-    if (use_d3d11_) return drawLayerD3D(bitmap, bitmap_w, bitmap_h, kLayerBottom, dirty);
     // 覆盖层合成走统一 C 接口（进度条槽位，脏区语义同上）
     gpu_renderer_draw_overlay_layer(&gpu_renderer_, 1, bitmap, bitmap_w, bitmap_h,
                                    width_, height_, dirty ? 1 : 0);
@@ -436,7 +383,6 @@ bool Renderer::drawSpectrum(unsigned char* bitmap, int bitmap_w, int bitmap_h) {
     const GpuRenderer* gr = use_gpu_ ? &gpu_renderer_ : nullptr;
     if (!bitmap || bitmap_w <= 0 || bitmap_h <= 0) return false;
     if (!gr || !gr->api || !gr->api->priv) return false;
-    if (use_d3d11_) return drawLayerD3D(bitmap, bitmap_w, bitmap_h, kLayerBottomLeft, true);
     // 频谱槽位：既有实现体每帧重传位图，dirty 恒 1（与搬之前一致）
     gpu_renderer_draw_overlay_layer(&gpu_renderer_, 2, bitmap, bitmap_w, bitmap_h,
                                    width_, height_, 1);

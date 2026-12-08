@@ -279,7 +279,7 @@ int d3d_swap(void* vctx) {
 // "默认 SRC_ALPHA/INV_SRC_ALPHA"。首版就是踩在这里：OSD 顶栏的半透明蒙层被当成
 // 不透明黑画出来（实测顶栏整带 0,0,0，而 GL 是 0.294×视频色）。所以两层各用一个
 // 显式状态：层=alpha 混合，视频=不混合（视频 PS 输出 alpha=1，本来也不需要混合）。
-// 矩形由调用方算好（见 renderer.cpp 的 layerRect）：那一份数学与 GL 侧
+// 矩形由 overlay 壳（d3d11_draw_overlay_layer）按同一像素式算好；那一份数学与 GL 侧
 // gl_render_osd/progress/spectrum 的 NDC 公式**逐式对应**，两后端才谈得上逐层比色。
 
 // ── vtable 实现 ────────────────────────────────────────────────────
@@ -616,6 +616,7 @@ GpuApi* gpu_api_create_d3d11_impl(void) {
     a->swap = d3d_swap;                   // present 归后端，由管线在 dump/截图之后调
     a->take_fault = d3d_take_fault;       // Present 失败（设备移除/TDR）上报
     a->draw_rgba_layer = d3d_draw_rgba_layer;   // OSD/进度条/频谱
+    a->draw_overlay_layer = d3d11_draw_overlay_layer;  // 覆盖层合成统一入口（D3D11 分派到既有叠加层）
     a->destroy = d3d_destroy;
     a->get_name = d3d_name;
     a->priv = b;

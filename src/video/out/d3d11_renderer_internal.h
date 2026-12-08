@@ -233,6 +233,10 @@ double d3d_video_pass_ms(void* vctx);
 // 覆盖层（定义在 d3d11_overlay.cpp）
 void d3d_draw_rgba_layer(void* vctx, const unsigned char* rgba, int w, int h,
                          float x, float y, float rw, float rh, int dirty, int slot);
+// 统一覆盖层合成入口（GpuApi::draw_overlay_layer 的 D3D11 实现，定义在 d3d11_overlay.cpp）
+void d3d11_draw_overlay_layer(void* vctx, int slot, const unsigned char* bitmap,
+                              int bitmap_w, int bitmap_h, int video_w, int video_h,
+                              int dirty);
 void d3d_render_subtitles(void* vctx, void* vlist);
 int d3d_save_screenshot(void* vctx, const char* path, int dw, int dh);
 

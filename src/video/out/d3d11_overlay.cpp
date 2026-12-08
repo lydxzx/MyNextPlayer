@@ -41,6 +41,47 @@ struct FrameErrGate {
 };
 }  // namespace
 
+// 统一覆盖层合成入口（GpuApi::draw_overlay_layer 的 D3D11 实现）：
+// 纯搬移——按 slot 把既有像素式叠加层矩形（与原 renderer.cpp::layerRect 逐式相同）
+// 算好后转发既有 d3d_draw_rgba_layer；混合公式 / 绘制顺序 / 几何 / 值域 /
+// 脏区语义一律不动。slot: 0=OSD 顶栏 1=进度条 2=频谱（与 draw_rgba_layer 同族编号）。
+void d3d11_draw_overlay_layer(void* vctx, int slot, const unsigned char* bitmap,
+                              int bitmap_w, int bitmap_h, int video_w, int video_h,
+                              int dirty) {
+    D3D11Backend* b = (D3D11Backend*)vctx;
+    if (!b || !bitmap || bitmap_w <= 0 || bitmap_h <= 0 ||
+        video_w <= 0 || video_h <= 0) return;
+    int dw = 0, dh = 0;
+    if (b->host && b->host->get_drawable_size)
+        b->host->get_drawable_size(b->host->impl, &dw, &dh);
+    if (dw < 2 || dh < 2) return;
+
+    // 像素式矩形（drawable 像素、左上原点）：宽 = drawable_w * bw / 窗口宽，
+    // 高 = drawable_h * bh / 窗口高。窗口宽≠drawable 时同样各向异性拉伸——照抄原行为，
+    // 不为"与 GL 统一"而改几何。
+    const float w_px = (float)dw * (float)bitmap_w / (float)video_w;
+    const float h_px = (float)dh * (float)bitmap_h / (float)video_h;
+    float x = 0.0f, y = 0.0f, rw = w_px, rh = h_px;
+    switch (slot) {
+    case 0:  // kLayerTop：OSD 顶栏贴顶
+        y = 0.0f;
+        break;
+    case 1:  // kLayerBottom：进度条满宽贴底
+        rw = (float)dw;
+        y = (float)dh - h_px;
+        break;
+    case 2:  // kLayerBottomLeft：频谱贴左下，进度条(10)+间隙(4) 上方 14px
+        y = (float)dh - h_px - (float)dh * (14.0f / (float)video_h);
+        break;
+    default:
+        return;
+    }
+    // 频谱槽既有实现每帧重传位图（dirty 恒 1），与搬之前一致。
+    const int layer_dirty = (slot == 2) ? 1 : dirty;
+    d3d_draw_rgba_layer(vctx, bitmap, bitmap_w, bitmap_h,
+                        x, y, rw, rh, layer_dirty, slot);
+}
+
 void d3d_draw_rgba_layer(void* vctx, const unsigned char* rgba, int w, int h,
                          float x, float y, float rw, float rh, int dirty, int slot) {
     D3D11Backend* b = (D3D11Backend*)vctx;
