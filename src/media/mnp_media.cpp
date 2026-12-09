@@ -787,6 +787,13 @@ void mnp_media_history_destroy(MnpMediaHistory* h) {
 int mnp_media_history_set(MnpMediaHistory* h, const char* url,
                           double seconds) {
     if (!h || !url || !url[0] || !std::isfinite(seconds)) return MNP_MEDIA_ERR_INVALID;
+    // 线格式（MNP_HISTORY_V1，一行一条）不支持换行/回车：与播放列表保存同口径
+    // 在写侧拦截，避免 url 内嵌 \n/\r 把历史文件拆行、重开后读到截断残段。
+    const std::string u = url;
+    if (u.find('\n') != std::string::npos ||
+        u.find('\r') != std::string::npos) {
+        return MNP_MEDIA_ERR_STATE;
+    }
     auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
     std::string path;
     const double pos = seconds > 0.0 ? seconds : 0.0;
