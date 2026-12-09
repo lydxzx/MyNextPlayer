@@ -53,7 +53,10 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
          std::fabs(frame_pts * av_q2d(time_base_) - seek_landing_at) < 0.0005);
     if (is_seek_landing) {
         if (first_video_pts_ != AV_NOPTS_VALUE) {
-            present_vt_ = (frame_pts - first_video_pts_) * av_q2d(time_base_);
+            // 帧 PTS 侧 NOPTS 由纯决策回落 0.0：落点世代标记分支（landing_gen!=0）
+            // 不经 52 行的 fabs 守卫，旧手写式会拿 INT64_MIN 减法包装出垃圾值。
+            present_vt_ = sync::relativeVideoTimeSec(
+                frame_pts, first_video_pts_.load(), av_q2d(time_base_));
         }
         seek_landing_pts_.store(-1.0, std::memory_order_relaxed);   // 只直显一帧
         if (seektrace::enabled()) {

@@ -58,6 +58,19 @@ inline bool batchDropStopReached(int64_t baseline, int64_t dropped_pts,
     return FrameScheduler::batchDropReached(dropped_time, clock);
 }
 
+// 落点/呈现帧的相对视频时刻（present_vt_ 配对用）。两侧任一为 NOPTS 时回落
+// 0.0，不拿 INT64_MIN 做减法——包装出的垃圾值只进 AVDISP 诊断配对，不进丢帧/
+// 判停决策，但会污染显示时刻误差分布。口径：非 NOPTS 时与旧手写式
+// `(frame_pts - baseline) * time_base` 逐位一致。
+inline double relativeVideoTimeSec(int64_t frame_pts, int64_t baseline,
+                                   double time_base) {
+    if (frame_pts == FrameScheduler::kNoPts ||
+        baseline == FrameScheduler::kNoPts) {
+        return 0.0;
+    }
+    return static_cast<double>(frame_pts - baseline) * time_base;
+}
+
 }}}  // namespace jishi::pipeline::sync
 
 #endif  // MNP_PIPELINE_SYNC_DECISION_H
