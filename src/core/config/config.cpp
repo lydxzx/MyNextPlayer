@@ -26,7 +26,6 @@ namespace jishi {
 namespace config {
 
 namespace {
-// 用内联函数收口，避免宏污染（同 main.cpp 的做法）
 #ifdef _WIN32
 inline bool mnp_dir_exists(const std::string& d) { return _access(d.c_str(), 0) == 0; }
 inline int  mnp_mkdir(const std::string& d) { return _mkdir(d.c_str()); }
@@ -34,6 +33,50 @@ inline int  mnp_mkdir(const std::string& d) { return _mkdir(d.c_str()); }
 inline bool mnp_dir_exists(const std::string& d) { return access(d.c_str(), F_OK) == 0; }
 inline int  mnp_mkdir(const std::string& d) { return mkdir(d.c_str(), 0755); }
 #endif
+}  // namespace
+
+namespace {
+// INI 值转义：写侧把值包进双引号并转义反斜杠/引号/换行，保证
+// 首尾空格、内嵌换行、`;` `#` `=` 在回读时逐字节还原。
+// 仅双引号包裹的值走反转义；无引号旧值保持旧口径（trim，不反转义），兼容旧文件。
+std::string escapeIniValue(const std::string& v) {
+    std::string out;
+    out.reserve(v.size() + 2);
+    out.push_back('"');
+    for (char c : v) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            default:   out.push_back(c);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+// 引号内反转义：与 escapeIniValue 对称。
+std::string unescapeIniValue(const std::string& v) {
+    std::string out;
+    out.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '\\' && i + 1 < v.size()) {
+            const char n = v[i + 1];
+            switch (n) {
+                case '\\': out.push_back('\\'); break;
+                case '"':  out.push_back('"'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                default:   out.push_back(n); break;
+            }
+            ++i;
+        } else {
+            out.push_back(v[i]);
+        }
+    }
+    return out;
+}
 }  // namespace
 
 ConfigManager::ConfigManager() {
@@ -119,16 +162,17 @@ bool ConfigManager::parseLine(const std::string& line, std::string& key, std::st
     key.erase(key.find_last_not_of(" \t") + 1);
     key.erase(0, key.find_first_not_of(" \t"));
 
-    // 去除value的空白
+    // 去除value的空白（引号外的首尾空白；引号内空格由反转义阶段保留）
     value.erase(value.find_last_not_of(" \t\r\n") + 1);
     value.erase(0, value.find_first_not_of(" \t\r\n"));
 
-    // 去除引号
-    if (value.size() >= 2) {
-        if ((value.front() == '"' && value.back() == '"') ||
-            (value.front() == '\'' && value.back() == '\'')) {
-            value = value.substr(1, value.size() - 2);
-        }
+    // 双引号包裹：剥壳后反转义（新写文件的口径）。
+    if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+        value = unescapeIniValue(value.substr(1, value.size() - 2));
+    } else if (value.size() >= 2 &&
+               ((value.front() == '\'' && value.back() == '\''))) {
+        // 单引号：旧版遗留口径，仅剥壳，不反转义。
+        value = value.substr(1, value.size() - 2);
     }
 
     return !key.empty();
@@ -219,7 +263,8 @@ bool ConfigManager::save() {
     }
     bool ok = fprintf(f, "# MyNextPlayer configuration (auto-saved)\n") >= 0;
     for (const auto& kv : config_map_) {
-        if (fprintf(f, "%s=%s\n", kv.first.c_str(), kv.second.c_str()) < 0) {
+        if (fprintf(f, "%s=%s\n", kv.first.c_str(),
+                    escapeIniValue(kv.second).c_str()) < 0) {
             ok = false;
         }
     }

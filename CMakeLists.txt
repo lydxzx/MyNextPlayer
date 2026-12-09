@@ -691,6 +691,25 @@ mnp_add_test(test_firstframe_shape logic tests/test_firstframe_shape.cpp
 # 呈现记账口径：render() 回报失败时不许计数，且 0 帧判据必须仍能判负
 #（反证：把计数改回"失败也自增"，本支必须红）
 mnp_add_test(test_presentation_count logic tests/test_presentation_count.cpp)
+
+# Batch 6 ②：predictor reset 首样本锚定对照（reset→单样本→avg==样本值，非 α 混合）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_predictor_reset.cpp")
+    mnp_add_test(test_predictor_reset logic tests/test_predictor_reset.cpp
+        src/core/predict/DecodePredictor.cpp)
+endif()
+
+# Batch 6 ③：INI 配置写入→回读→逐字节相等（= ; # 空格 \n 中文 4KB）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_config_roundtrip.cpp")
+    mnp_add_test(test_config_roundtrip logic tests/test_config_roundtrip.cpp
+        src/core/config/config.cpp)
+endif()
+
+# Batch 6 ④：SRT 坏样本健壮性（不崩/不越界/干净返回，九类畸形输入）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_robust.cpp")
+    mnp_add_test(test_srt_robust logic tests/test_srt_robust.cpp
+        src/core/subtitle/srt_parser.cpp
+        src/core/subtitle/subtitle_track.cpp)
+endif()
 mnp_add_test(test_frame_scheduler logic tests/test_frame_scheduler.cpp
     src/pipeline/frame_scheduler.cpp)
 # E1 BatchDrop 判停：基线 NOPTS（跨线程清基线窄窗）不得用 INT64_MIN 减法包装出
