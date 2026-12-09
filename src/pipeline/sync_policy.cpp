@@ -584,9 +584,11 @@ bool AsyncPipeline::dropBatchBehindFrame(AVFrame*& queued_frame, double diff,
         int64_t dropped_pts = dropped_frame->pts;
         video_queue_->releaseFrame(dropped_frame);
         dropped++;
-        if (dropped_pts == AV_NOPTS_VALUE) continue;
-        double dropped_time = (dropped_pts - first_video_pts_) * av_q2d(time_base_);
-        if (FrameScheduler::batchDropReached(dropped_time, audio_time))
+        // 循环内重读基线原子；基线 NOPTS（跨线程清基线窄窗）由纯决策判停，
+        // 不拿 INT64_MIN 做减法包装出大负值把 >=clock 打成恒假（一路丢到 cap）。
+        const int64_t baseline = first_video_pts_.load(std::memory_order_relaxed);
+        if (sync::batchDropStopReached(baseline, dropped_pts,
+                                       av_q2d(time_base_), audio_time))
             break;  // 追到音频位置，立即停手（杜绝过冲的核心语义）
     }
     if (dropped > 0) {

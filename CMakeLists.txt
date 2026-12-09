@@ -693,6 +693,13 @@ mnp_add_test(test_firstframe_shape logic tests/test_firstframe_shape.cpp
 mnp_add_test(test_presentation_count logic tests/test_presentation_count.cpp)
 mnp_add_test(test_frame_scheduler logic tests/test_frame_scheduler.cpp
     src/pipeline/frame_scheduler.cpp)
+# E1 BatchDrop 判停：基线 NOPTS（跨线程清基线窄窗）不得用 INT64_MIN 减法包装出
+# 大负值把 >=clock 判停打成恒假（一路丢到 batch_drop_cap=90，过丢）。
+# 测试 .cpp 在 gitignored tests/ 内：仓库缺源时不登记该目标，避免云端编不存在的源。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_e1_batchdrop_nopts.cpp")
+    mnp_add_test(test_e1_batchdrop_nopts logic tests/test_e1_batchdrop_nopts.cpp
+        src/pipeline/frame_scheduler.cpp)
+endif()
 # seek 状态机：精确目标清零（视频落点+音频确认）、结算宽限、
 # 连击判据只看请求静默时长。纯状态，不需要片源/解码器/窗口。
 mnp_add_test(test_seek_state logic tests/test_seek_state.cpp

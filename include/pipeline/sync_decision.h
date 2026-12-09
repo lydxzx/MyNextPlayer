@@ -41,6 +41,23 @@ inline FrameScheduler::Action clampRecentAudioClock(
     return cls;
 }
 
+// BatchDrop 批量追帧判停（dropBatchBehindFrame 循环内逐帧调用）。
+// baseline = first_video_pts_（循环内重读原子），dropped_pts = 被丢帧 PTS，
+// time_base = av_q2d(time_base_)，clock = 当前音频/媒体时钟。
+// 口径与 sync_policy.cpp 循环内原表达式一致：已丢帧相对媒体时间追上时钟即停手。
+inline bool batchDropStopReached(int64_t baseline, int64_t dropped_pts,
+                                 double time_base, double clock) {
+    // 无有效基线：跨线程清基线窄窗（audio_gate.cpp:313 把 video-led 基线清成
+    // NOPTS）或基线尚未建立。此时不得拿 INT64_MIN 做减法——包装成大负值会把
+    // `>=clock` 判停打成恒假，一路丢到 batch_drop_cap=90（过丢）。无基线即停
+    // 批量追帧，交回外层逐帧判定收敛（欠丢方向，安全侧）；batchDropReached
+    // 自身的 `dropped_time >= clock` 语义不动。
+    if (baseline == FrameScheduler::kNoPts) return true;
+    if (dropped_pts == FrameScheduler::kNoPts) return false;
+    const double dropped_time = (dropped_pts - baseline) * time_base;
+    return FrameScheduler::batchDropReached(dropped_time, clock);
+}
+
 }}}  // namespace jishi::pipeline::sync
 
 #endif  // MNP_PIPELINE_SYNC_DECISION_H
