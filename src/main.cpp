@@ -1,5 +1,6 @@
 #include "pipeline/async_pipeline.h"
 #include "util/detached_thread.h"      // 退出收尾读 detach 线程存活计数
+#include "util/thread_factory.h"       // 线程构造可注入收口（默认等价裸 std::thread）
 #include "core/config/mnp_env.h"
 #include "subtitle/osd_manager.h"
 #include "core/config/config.h"
@@ -1417,7 +1418,7 @@ int main(int argc, char* argv[]) {
         // 命中后调 requestQuitFromSignal()（普通线程调用，不再从信号上下文触达对象）。
         // 线程在 start() 返回后、pipeline 析构前 join，生命周期由作用域保证。
         std::atomic<bool> quit_watch_stop{false};
-        std::thread quit_watch([&pipeline, &quit_watch_stop]() {
+        std::thread quit_watch = jishi::util::ThreadFactory::create([&pipeline, &quit_watch_stop]() {
             while (!quit_watch_stop.load(std::memory_order_relaxed)) {
                 if (g_quit_sig != 0) {
                     pipeline.requestQuitFromSignal();
@@ -1433,7 +1434,7 @@ int main(int argc, char* argv[]) {
         std::atomic<bool> hist_stop{false};
         std::thread hist_thread;
         if (media_hist) {
-            hist_thread = std::thread(
+            hist_thread = jishi::util::ThreadFactory::create(
                 [&pipeline, media_hist, item_path, &hist_stop]() {
                     while (!hist_stop.load(std::memory_order_relaxed)) {
                         for (int i = 0;
@@ -1472,7 +1473,7 @@ int main(int argc, char* argv[]) {
                          backend ? backend : "-");
             // GL 上下文先从 main 解绑：WGL 上下文同一时刻只能绑定一条线程。
             pipeline.releaseRenderThreadContext();
-            std::thread render_thread([&pipeline, &render_done]() {
+            std::thread render_thread = jishi::util::ThreadFactory::create([&pipeline, &render_done]() {
 #ifdef _WIN32
                 // WASAPI 等 COM 调用在 start() 里可能首次发生在渲染线程上：
                 // 每条使用 COM 的线程都要自报套间（与 WASAPI 后端自身一致）。

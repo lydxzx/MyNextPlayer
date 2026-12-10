@@ -1,6 +1,7 @@
 #include "subtitle_renderer.h"
 #include "core/config/mnp_env.h"
 #include "util/log.h"
+#include "util/thread_factory.h"
 #include "render/render_backend.h"  // "哪个后端在合成"的唯一判据
 #include "pipeline/startup_probe.h"  // 【启动分段计时】字体栈初始化细分
 #include <iostream>
@@ -105,8 +106,8 @@ bool SubtitleRenderer::ensureInitialized() {
 
 void SubtitleRenderer::preInitAsync() {
     if (initialized_ || pre_init_future_.valid()) return;
-    pre_init_future_ = std::async(std::launch::async,
-                                  [this] { return doEnsureInitialized(); });
+    pre_init_future_ = util::ThreadFactory::createAsync(
+        [this] { return doEnsureInitialized(); });
 }
 
 bool SubtitleRenderer::doEnsureInitialized() {

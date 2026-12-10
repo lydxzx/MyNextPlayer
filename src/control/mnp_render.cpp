@@ -17,6 +17,7 @@
 #include "control/mnp_render.h"
 #include "core/config/mnp_env.h"
 #include "util/log.h"
+#include "util/thread_factory.h"
 
 #include "pipeline/async_pipeline.h"
 #include "control/mnp_control.h"
@@ -1186,7 +1187,7 @@ static int mnp_render_gl_start_url_impl(const char* url) {
     // start() 在引擎线程运行（阻塞式渲染循环；headless 分支只做帧决策）
     auto* pipeline_raw = im->pipeline.get();
     try {
-        im->loop_thread = std::thread([pipeline_raw]() {
+        im->loop_thread = jishi::util::ThreadFactory::create([pipeline_raw]() {
             pipeline_raw->start();
         });
     } catch (...) {

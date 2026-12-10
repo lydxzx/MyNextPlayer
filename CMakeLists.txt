@@ -698,6 +698,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_predictor_reset.cpp")
         src/core/predict/DecodePredictor.cpp)
 endif()
 
+# Batch 7 ④：ThreadFactory 默认路径等价裸 std::thread；注入 system_error 不泄漏 / 不双 join
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_thread_factory.cpp")
+    mnp_add_test(test_thread_factory logic tests/test_thread_factory.cpp)
+endif()
+
 # Batch 6 ③：INI 配置写入→回读→逐字节相等（= ; # 空格 \n 中文 4KB）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_config_roundtrip.cpp")
     mnp_add_test(test_config_roundtrip logic tests/test_config_roundtrip.cpp

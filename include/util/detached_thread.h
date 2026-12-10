@@ -29,6 +29,8 @@
 #include <thread>
 #include <utility>
 
+#include "util/thread_factory.h"
+
 namespace jishi {
 namespace util {
 
@@ -41,7 +43,7 @@ public:
     static void spawn(Fn&& fn, Args&&... args) {
         auto work = std::bind(std::forward<Fn>(fn), std::forward<Args>(args)...);
         alive_.fetch_add(1, std::memory_order_relaxed);
-        std::thread([w = std::move(work)]() mutable {
+        ThreadFactory::create([w = std::move(work)]() mutable {
             w();
             alive_.fetch_sub(1, std::memory_order_relaxed);
         }).detach();
@@ -52,7 +54,7 @@ public:
     static void adopt(std::thread&& t) {
         if (!t.joinable()) return;
         alive_.fetch_add(1, std::memory_order_relaxed);
-        std::thread([tt = std::move(t)]() mutable {
+        ThreadFactory::create([tt = std::move(t)]() mutable {
             tt.join();
             alive_.fetch_sub(1, std::memory_order_relaxed);
         }).detach();

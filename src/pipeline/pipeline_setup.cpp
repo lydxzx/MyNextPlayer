@@ -10,6 +10,7 @@
 #include "pipeline/startup_probe.h"
 #include "util/log.h"
 #include "util/mnp_home.h"
+#include "util/thread_factory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -790,18 +791,18 @@ void AsyncPipeline::prepareStartupOsd() {
 // demux/音频解码/停摆看门狗线程启动（原 start() 段，行为不变）。
 void AsyncPipeline::startSessionThreads() {
     // ---- 启动 demux 线程（读取所有包，分发到视频解码和音频包队列） ----
-    demux_thread_ = std::thread(&AsyncPipeline::demuxLoop, this);
+    demux_thread_ = util::ThreadFactory::create(&AsyncPipeline::demuxLoop, this);
     
     // 启动音频解码线程（从 audio_packet_queue_ 取包解码）
     if (audio_stream_index_ >= 0 && audio_packet_queue_) {
-        audio_decode_thread_ = std::thread(&AsyncPipeline::audioDecodeLoop, this);
+        audio_decode_thread_ = util::ThreadFactory::create(&AsyncPipeline::audioDecodeLoop, this);
     }
 
     // 停摆看门狗：与渲染主循环并行，只在心跳停住时记录现场。
     stall_watchdog_stop_ = true;
     if (stall_watchdog_thread_.joinable()) stall_watchdog_thread_.join();
     stall_watchdog_stop_ = false;
-    stall_watchdog_thread_ = std::thread(&AsyncPipeline::stallWatchdogLoop, this);
+    stall_watchdog_thread_ = util::ThreadFactory::create(&AsyncPipeline::stallWatchdogLoop, this);
 }
 
 // 渲染循环前的会话标志复位（原 start() 段，行为不变）。
@@ -954,7 +955,7 @@ bool AsyncPipeline::initRendererWithDecoder(AVCodecParameters* codecpar,
     // 判据走 render_backend.h 的唯一那份表；**不能**用 renderer_.usingD3D11()
     // ——解码 init 与 renderer init 并发（#48-A），那个状态此刻还没定。
     video_decoder_.setHwTexSrvBind(jishi::render::renderBackendIsD3D11());
-    std::thread dec_thr([this, fmt_ctx, &dec_init_ok]() {
+    std::thread dec_thr = util::ThreadFactory::create([this, fmt_ctx, &dec_init_ok]() {
         dec_init_ok = video_decoder_.init(video_stream_index_, fmt_ctx);
     });
     // 异常安全守卫：joinable 的 std::thread 一旦在 unwind 中析构就直接

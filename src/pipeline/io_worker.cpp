@@ -7,6 +7,7 @@
 #include "core/config/mnp_env.h"
 #include "core/demuxer/demuxer.h"
 #include "util/detached_thread.h"
+#include "util/thread_factory.h"
 #include "util/log.h"
 
 extern "C" {
@@ -41,7 +42,7 @@ void IoWorker::start(jishi::core::Demuxer* demuxer) {
     // 【复审修复】线程捕获 shared_ptr：abandon 后 owner 释放引用，worker 仍活到
     // 这次（可能卡住的）读返回并退出循环，成员不会先于线程析构。
     auto self = shared_from_this();
-    thread_ = std::thread([self, gen, session = demuxer->currentInput()] {
+    thread_ = util::ThreadFactory::create([self, gen, session = demuxer->currentInput()] {
         self->loop(gen, session);
     });
 }

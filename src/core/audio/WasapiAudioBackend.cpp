@@ -10,6 +10,7 @@
 #include "core/audio/wasapi_devices.h"
 #include "core/config/mnp_env.h"
 #include "util/log.h"
+#include "util/thread_factory.h"
 #include "audio/audio_device_resolve.h"   // 端点匹配规则（纯函数，可单测）
 
 #include <windows.h>
@@ -427,7 +428,7 @@ void WasapiAudioBackend::start() {
         return;
     }
     running_ = true;
-    render_thread_ = std::thread(&WasapiAudioBackend::renderLoop, this);
+    render_thread_ = util::ThreadFactory::create(&WasapiAudioBackend::renderLoop, this);
 }
 
 void WasapiAudioBackend::stop() {

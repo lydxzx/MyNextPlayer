@@ -4,6 +4,7 @@
 #include "common/mnp_open_policy.h"   // 协议白名单唯一出处（顶层 + 嵌套）
 
 #include "util/log.h"
+#include "util/thread_factory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -296,7 +297,7 @@ struct SeekPreview::Impl {
     void ensureThread() {
         if (started) return;
         started = true;
-        th = std::thread([this] { run(); });
+        th = util::ThreadFactory::create([this] { run(); });
     }
 };
 
