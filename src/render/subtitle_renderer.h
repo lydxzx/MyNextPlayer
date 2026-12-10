@@ -367,6 +367,10 @@ private:
     std::vector<uint8_t> ass_compose_buffer_;
 };
 
+// 纯 SRT → ASS 文本转换：不触碰 libass 句柄/字体栈，可在 headless 单测直接驱动；
+// activateSubtitleFile 的 SRT 回退路径共用同一入口（坏样本健壮性据此覆盖真实在跑路径）。
+std::string srtToAssText(const std::string& srt);
+
 }}
 
 #endif

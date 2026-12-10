@@ -378,6 +378,11 @@ static bool parseSubtitleColor(const std::string& in, uint32_t& out) {
 
 }  // namespace
 
+// 公开入口：headless 单测直接驱动；内部即匿名命名空间内的纯转换实现。
+std::string srtToAssText(const std::string& srt) {
+    return srtToAss(srt);
+}
+
 // 字幕样式覆盖（成员；env 优先，config 兜底——对齐 频谱接线模式）
 void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
     if (!track || track->n_styles <= 0) return;
@@ -560,7 +565,7 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
     if (!subtitle_track_) {
         // SRT 回退：捆绑 libass 缺 SubRip 解析器（既有 bug），
         // 自行转成最小 ASS 后重试
-        std::string converted = srtToAss(content);
+        std::string converted = srtToAssText(content);
         if (!converted.empty()) {
             MNP_LOGD_STREAM_OUT("Subtitle", "SRT detected, converted to ASS ("
                       << converted.size() << " bytes)");

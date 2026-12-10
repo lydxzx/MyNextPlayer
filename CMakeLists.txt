@@ -710,6 +710,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_robust.cpp")
         src/core/subtitle/srt_parser.cpp
         src/core/subtitle/subtitle_track.cpp)
 endif()
+
+# Batch 7 ③：真实在跑的 SRT→ASS 转换路径（subtitle_renderer.cpp::srtToAssText）
+# 九类坏样本不崩/不越界/干净返回；engine 链 player_core，headless 不开设备。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_to_ass_renderer.cpp")
+    mnp_add_test(test_srt_to_ass_renderer engine tests/test_srt_to_ass_renderer.cpp)
+    target_link_libraries(test_srt_to_ass_renderer ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_srt_to_ass_renderer "SDL_AUDIODRIVER=dummy")
+endif()
 mnp_add_test(test_frame_scheduler logic tests/test_frame_scheduler.cpp
     src/pipeline/frame_scheduler.cpp)
 # E1 BatchDrop 判停：基线 NOPTS（跨线程清基线窄窗）不得用 INT64_MIN 减法包装出
