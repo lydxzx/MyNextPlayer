@@ -22,6 +22,7 @@
 #include "platform/window_common.h"
 #include "platform/win32_hint.h"
 #include "platform/win32_utils.h"
+#include "platform/mnp_gl_loader_win32.h"
 #include "util/log.h"
 
 #include <windows.h>
@@ -323,13 +324,13 @@ public:
     void setSwapInterval(int interval) override {
         using PFN_wglSwapIntervalEXT = BOOL(WINAPI*)(int);
         auto fn = (PFN_wglSwapIntervalEXT)wglGetProcAddress("wglSwapIntervalEXT");
-        if (fn) fn(interval);
+        if (fn && !mnpGlProcIsBad(fn)) fn(interval);
     }
 
     void* getProcAddress(const char* name) override {
         if (!name) return nullptr;
         PROC p = wglGetProcAddress(name);
-        if (p) return (void*)p;
+        if (p && !mnpGlProcIsBad(p)) return (void*)p;
         // 兜底：GL 1.1 及部分导出在 opengl32.dll
         static HMODULE gl32 = GetModuleHandleW(L"opengl32.dll");
         return gl32 ? (void*)GetProcAddress(gl32, name) : nullptr;
@@ -626,7 +627,7 @@ private:
         auto create_attribs =
             (PFN_CreateCtxAttribs)wglGetProcAddress("wglCreateContextAttribsARB");
         wglMakeCurrent(nullptr, nullptr);
-        if (!choose_pf || !create_attribs) {
+        if (mnpGlProcIsBad(choose_pf) || mnpGlProcIsBad(create_attribs)) {
             MNP_LOGE_ERR("Window", "wgl.context.failed step=arb_extensions_missing");
             return false;
         }
@@ -681,7 +682,8 @@ private:
             using PFN_WglGetExtStr = const char*(WINAPI*)(HDC);
             auto get_ext_str =
                 (PFN_WglGetExtStr)wglGetProcAddress("wglGetExtensionsStringARB");
-            const char* wgl_ext = get_ext_str ? get_ext_str(dc) : nullptr;
+            const bool has_ext_str = get_ext_str && !mnpGlProcIsBad(get_ext_str);
+            const char* wgl_ext = has_ext_str ? get_ext_str(dc) : nullptr;
             has_d3d11_interop_ = wgl_ext && strstr(wgl_ext, "WGL_NV_DX_interop2") != nullptr;
             MNP_LOGI_OUT("Window",
                          "wgl.interop.probe name=NV_DX_interop2 supported=%s path=%s",

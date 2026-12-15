@@ -43,6 +43,20 @@ extern "C" {
 }
 #endif
 
+// MSDN：wglGetProcAddress 失败返回 NULL，或保留值 1..7；老式 ICD 残留行为还可能
+// 返 -1（0xFFFF…FFFF）。这些都不是有效函数指针，调用前必须判坏。
+// 加载器桩（mnp_gl_loader_win32.cpp）与 Win32 窗口层（window_win32.cpp）共用本判定。
+// 注：本头也被 .c 编译单元经 gl_renderer_internal.h 包含，inline 判定只在 C++ 下
+// 展开（C 侧不调用本函数），且不引 C++ STL 头。
+#ifdef __cplusplus
+#include <cstdint>
+static inline int mnpGlProcIsBad(void* p) {
+    if (p == nullptr) return 1;
+    const intptr_t v = reinterpret_cast<intptr_t>(p);
+    return v == -1 || (v >= 1 && v <= 7);
+}
+#endif
+
 #endif /* _WIN32 */
 
 #endif /* MNP_GL_LOADER_WIN32_H */

@@ -128,6 +128,9 @@ public:
     int getOsdBitmapWidth() const { return osd_bitmap_width_; }
     int getOsdBitmapHeight() const { return osd_bitmap_height_; }
     bool hasOsdToShow() const { return osd_expire_time_ms_ > 0; }
+    // 测试观测：OSD_Corner 样式当前 FontSize（R1-S2 b：renderTextImage 退出必须复位）。
+    // 无轨道/样式时返回 -1。
+    double osdStyleFontSize() const;
 
     // 注：这里曾一度提供 osdFontHasGlyph()/getOsdFontPath() 给单测查
     // "OSD 字体有没有字形"。那是**错的判据来源**：顶栏文字实际由 libass 合成

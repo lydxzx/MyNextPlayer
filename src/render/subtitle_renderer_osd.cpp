@@ -597,6 +597,10 @@ bool SubtitleRenderer::renderTextImage(const std::string& text, int font_px,
 
     const int frame_w = std::max(160, font_px * ((int)text.size() + 2));
     const int frame_h = font_px * 2;
+    // R1-S2 b：进入前保存 OSD_Corner 样式字号，退出（含 alloc 失败早返）后复位——
+    // 本函数只借用样式渲染控制条文字，不得把临时字号留在 OSD 轨道上（否则下次
+    // 顶栏合成前字号一直是本次 font_px，而不是 osdFontSize() 基线）。
+    const double saved_font_size = osd_track_->styles[style_index].FontSize;
     osd_track_->styles[style_index].FontSize = (double)font_px;
     osd_track_->PlayResX = frame_w;
     osd_track_->PlayResY = frame_h;
@@ -604,6 +608,7 @@ bool SubtitleRenderer::renderTextImage(const std::string& text, int font_px,
 
     const int event_id = ass_alloc_event(osd_track_);
     if (event_id < 0) {
+        osd_track_->styles[style_index].FontSize = saved_font_size;
         applySubtitleFrame();
         return false;
     }
@@ -674,8 +679,20 @@ bool SubtitleRenderer::renderTextImage(const std::string& text, int font_px,
     }
     ass_free_event(osd_track_, event_id);
     if (osd_track_->n_events > event_id) osd_track_->n_events = event_id;
+    osd_track_->styles[style_index].FontSize = saved_font_size;
     applySubtitleFrame();   // 恢复字幕坐标系（视频尺寸）
     return ok;
+}
+
+double SubtitleRenderer::osdStyleFontSize() const {
+    if (!osd_track_) return -1.0;
+    for (int i = 0; i < osd_track_->n_styles; ++i) {
+        if (osd_track_->styles[i].Name &&
+            strcmp(osd_track_->styles[i].Name, "OSD_Corner") == 0) {
+            return osd_track_->styles[i].FontSize;
+        }
+    }
+    return -1.0;
 }
 
 // 辅助函数：将像素混合到RGBA缓冲区

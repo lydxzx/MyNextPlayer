@@ -2804,7 +2804,15 @@ void AsyncPipeline::alignLiveAudioToBaseline(double baseline_sec) {
         return;
     }
     // δ>0：音频内容更晚 ⇒ 视频基线后移 δ，接下来的 δ 秒视频帧由调度器丢弃。
-    first_video_pts_ += (int64_t)std::llround(decision.delta / av_q2d(time_base_));
+    // 时间基非法（tb<=0）时换算不出 PTS 偏移：跳过本次后移，不能除零得 inf/NaN。
+    int64_t pts_offset = 0;
+    if (!jishi::pipeline::videoAlignPtsOffset(decision.delta, av_q2d(time_base_),
+                                              &pts_offset)) {
+        MNP_LOGD_STREAM_OUT("Sync", "skip baseline align: invalid time_base "
+                            << time_base_.num << "/" << time_base_.den);
+        return;
+    }
+    first_video_pts_ += pts_offset;
     MNP_LOGI_OUT("Sync", "live baseline align: skip %.3fs video (anchor=%.3fs baseline=%.3fs)",
                  decision.delta, anchor, baseline_sec);
 }

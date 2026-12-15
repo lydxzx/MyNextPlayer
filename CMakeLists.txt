@@ -724,6 +724,21 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_map.cpp")
     target_link_libraries(test_key_map user32)
 endif()
 
+# P2-S2 / P2-S6：WGL 坏 proc 哨兵判定（NULL / 1..7 / -1）纯头文件回归钉（Win32 TU）
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wgl_proc_sentinel.cpp")
+    mnp_add_test(test_wgl_proc_sentinel logic tests/test_wgl_proc_sentinel.cpp)
+endif()
+
+# P2-S5：内嵌 Vulkan loader 重入守卫真机回归（Win32；测试二进制同挂内嵌 vulkan-1.dll 资源）
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_loader_reentry.cpp")
+    mnp_add_test(test_vk_loader_reentry logic tests/test_vk_loader_reentry.cpp
+        src/platform/vk_loader_win32.cpp)
+    if(EXISTS "${CMAKE_BINARY_DIR}/generated/vulkan_dll.rc")
+        target_sources(test_vk_loader_reentry PRIVATE
+            "${CMAKE_BINARY_DIR}/generated/vulkan_dll.rc")
+    endif()
+endif()
+
 # M1-S3：键位绑定规则（重复绑定 last-wins；未知键/命令忽略）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_keybind_rules.cpp")
     mnp_add_test(test_keybind_rules logic tests/test_keybind_rules.cpp

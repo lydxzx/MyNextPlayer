@@ -21,6 +21,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <string>
 
@@ -36,6 +37,8 @@ constexpr int kIdrVulkanDll = 1001;
 HANDLE g_extracted_handle = nullptr;
 HMODULE g_loader_module = nullptr;
 std::wstring g_extract_dir;
+// 进入次数：失败允许重试；成功后再进入由守卫短路（P2-S5 重入守卫实测口径）。
+std::atomic<int> g_preload_entries{0};
 
 // 退出收尾：delete-on-close 只保证文件消失，空目录要单独删。
 // 先卸载模块——delay-load 首次真正调用时会再 LoadLibrary 一次（引用计数 +1），
@@ -78,6 +81,12 @@ void logFailure(const char* reason, DWORD err) {
 namespace jishi { namespace platform {
 
 bool preloadEmbeddedVulkanLoader() {
+    // P2-S5 重入守卫：已成功加载后二次进入直接短路，不再重复释放内嵌 DLL、
+    // 重复 LoadLibrary（旧实现会覆盖 g_loader_module/句柄/目录，第一份模块泄漏）。
+    if (g_loader_module) {
+        return true;
+    }
+    ++g_preload_entries;
     HMODULE self = GetModuleHandleW(nullptr);
     // rc 里的 RCDATA 编译成数值类型 10（RT_RCDATA），所以这里用 MAKEINTRESOURCEW。
     HRSRC res = FindResourceW(self, MAKEINTRESOURCEW(kIdrVulkanDll),
@@ -168,6 +177,10 @@ bool preloadEmbeddedVulkanLoader() {
     MNP_LOGI_STREAM_OUT("VK", "vk.loader state=ready source=embedded bytes=" << size);
     return true;
 }
+
+bool vkLoaderEmbeddedLoaded() { return g_loader_module != nullptr; }
+int vkLoaderPreloadEntryCount() { return g_preload_entries.load(); }
+void* vkLoaderEmbeddedModuleHandle() { return g_loader_module; }
 
 }}  // namespace jishi::platform
 

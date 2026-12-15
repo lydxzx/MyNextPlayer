@@ -21,6 +21,11 @@ namespace jishi { namespace platform {
 // false 表示释放/加载失败（原因已按日志契约输出，调用方无需再判）。
 bool preloadEmbeddedVulkanLoader();
 
+// 测试观测（P2-S5 重入守卫）：是否已成功内嵌加载、进入次数、模块句柄。
+bool vkLoaderEmbeddedLoaded();
+int vkLoaderPreloadEntryCount();
+void* vkLoaderEmbeddedModuleHandle();
+
 }}  // namespace jishi::platform
 
 #endif /* _WIN32 */

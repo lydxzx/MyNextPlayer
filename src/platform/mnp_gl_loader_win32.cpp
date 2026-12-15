@@ -40,22 +40,18 @@ static void mnp_gl_note_missing(const char* name) {
 
 extern "C" {
 
-// MSDN：wglGetProcAddress 失败时返回 NULL **或 1~7 的保留值**（不是错误码）。
-// 只判 NULL 会把 1~7 当成有效地址跳进去，症状同样是崩溃。
-static int mnp_gl_bad_proc(void* p) {
-    return (p == nullptr) || ((INT_PTR)p >= 1 && (INT_PTR)p <= 7);
-}
+// 坏哨兵判定共用 mnp_gl_loader_win32.h 的 mnpGlProcIsBad（NULL / 1..7 / -1）。
 
 static void* mnp_gl_resolve(const char* name) {
     PROC p = wglGetProcAddress(name);
-    if (mnp_gl_bad_proc(p)) {
+    if (mnpGlProcIsBad(p)) {
         // GL 1.1 函数不在 wglGetProcAddress 覆盖内 → opengl32.dll 兜底
         static HMODULE gl32 = GetModuleHandleW(L"opengl32.dll");
         if (gl32) {
             p = (PROC)GetProcAddress(gl32, name);
         }
     }
-    if (mnp_gl_bad_proc(p)) {
+    if (mnpGlProcIsBad(p)) {
         return nullptr;   // 统一归一成 NULL，由桩侧做空操作兜底
     }
     return (void*)p;

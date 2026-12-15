@@ -2,6 +2,7 @@
 #define JISHI_PIPELINE_LIVE_START_ALIGN_H
 
 #include <cmath>
+#include <cstdint>
 
 namespace jishi {
 namespace pipeline {
@@ -55,6 +56,16 @@ inline LiveStartAlignDecision decideLiveStartAlign(double anchor_pts,
         return {LiveStartAlignAction::OutOfRange, delta, magnitude};
     }
     return {LiveStartAlignAction::SkipVideo, delta, magnitude};
+}
+
+// 视频基线后移的 PTS 偏移：把 δ 秒换算成 PTS 刻度。
+// 时间基非法（tb_sec<=0，对应 time_base_={0,1} 等未知/非法 tb）时返回 false，
+// 调用方跳过本次对齐——不能拿 0 或 inf 当除数（av_q2d({0,1})=0，除零得 inf/NaN）。
+inline bool videoAlignPtsOffset(double delta_sec, double tb_sec,
+                                int64_t* out_offset) {
+    if (!out_offset || !(tb_sec > 0.0)) return false;
+    *out_offset = (int64_t)std::llround(delta_sec / tb_sec);
+    return true;
 }
 
 }  // namespace pipeline
