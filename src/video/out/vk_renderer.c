@@ -632,8 +632,16 @@ static int vk_recreate_swapchain(VkRendererPriv* priv) {
     ci.oldSwapchain = priv->swapchain;   // 让驱动在旧链退役前完成新链创建
 
     VkSwapchainKHR new_chain = VK_NULL_HANDLE;
-    if (vkCreateSwapchainKHR(priv->device, &ci, NULL, &new_chain) != VK_SUCCESS) {
-        MNP_LOGE_ERR("VK", "vk.swapchain_recreate_failed step=create_swapchain action=keep_old");
+    // 测试钩子：伪造重建交换链失败（默认关），强制走 fail_new 中途回收路径。
+    VkResult rc_new = VK_SUCCESS;
+    if (vk_env_on("MNP_FAKE_VK_SWAPCHAIN_FAIL", 0)) {
+        rc_new = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    } else {
+        rc_new = vkCreateSwapchainKHR(priv->device, &ci, NULL, &new_chain);
+    }
+    if (rc_new != VK_SUCCESS) {
+        MNP_LOGE_ERR("VK", "vk.swapchain_recreate_failed step=create_swapchain rc=%d action=keep_old",
+                     (int)rc_new);
         return -1;
     }
 

@@ -7,6 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+// 测试钩子读取（默认关；非 0 值启用，与 vk_renderer.c 的 vk_env_on 同语义）。
+static int vk_init_env_on(const char* name) {
+    const char* s = getenv(name);
+    return s && s[0] && s[0] != '0';
+}
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -145,10 +151,18 @@ static int vk_init_instance_and_surface(VkRendererPriv* priv, MnpGlHost* host,
     create_info.enabledExtensionCount = ext_count;
     create_info.ppEnabledExtensionNames = inst_exts;
 
-    if (vkCreateInstance(&create_info, NULL, &priv->instance) != VK_SUCCESS) {
-        MNP_LOGE_ERR("VK", "vk.init.failed step=create_instance loader=%u.%u.%u",
+    // 测试钩子：伪造实例创建失败（默认关）。不走真实 vkCreateInstance，
+    // 用来在没有"建不起实例"的机器上覆盖创建入口失败→上层回收路径。
+    VkResult inst_rc = VK_SUCCESS;
+    if (vk_init_env_on("MNP_FAKE_VK_INSTANCE_FAIL")) {
+        inst_rc = VK_ERROR_INITIALIZATION_FAILED;
+    } else {
+        inst_rc = vkCreateInstance(&create_info, NULL, &priv->instance);
+    }
+    if (inst_rc != VK_SUCCESS) {
+        MNP_LOGE_ERR("VK", "vk.init.failed step=create_instance loader=%u.%u.%u rc=%d",
                      VK_VERSION_MAJOR(*loader_ver), VK_VERSION_MINOR(*loader_ver),
-                     VK_VERSION_PATCH(*loader_ver));
+                     VK_VERSION_PATCH(*loader_ver), (int)inst_rc);
         priv->instance = VK_NULL_HANDLE;
         return -1;
     }
@@ -294,6 +308,11 @@ static int vk_init_swapchain(VkRendererPriv* priv, MnpGlHost* host,
     }
 
     VkSurfaceFormatKHR* formats = (VkSurfaceFormatKHR*)malloc(format_count * sizeof(VkSurfaceFormatKHR));
+    if (vk_init_env_on("MNP_FAKE_VK_ALLOC_FAIL")) { free(formats); formats = NULL; }
+    if (!formats) {
+        MNP_LOGE_ERR("VK", "vk.init.failed step=surface_formats reason=oom");
+        return -1;
+    }
     vkGetPhysicalDeviceSurfaceFormatsKHR(priv->physical_device, priv->surface, &format_count, formats);
 
     // 只探测并记录 HDR 能力；HDR 源仍走 tone map→SDR。
@@ -330,6 +349,11 @@ static int vk_init_swapchain(VkRendererPriv* priv, MnpGlHost* host,
     }
 
     VkPresentModeKHR* present_modes = (VkPresentModeKHR*)malloc(present_mode_count * sizeof(VkPresentModeKHR));
+    if (vk_init_env_on("MNP_FAKE_VK_ALLOC_FAIL")) { free(present_modes); present_modes = NULL; }
+    if (!present_modes) {
+        MNP_LOGE_ERR("VK", "vk.init.failed step=present_modes reason=oom");
+        return -1;
+    }
     vkGetPhysicalDeviceSurfacePresentModesKHR(priv->physical_device, priv->surface, &present_mode_count, present_modes);
 
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
@@ -394,10 +418,28 @@ static int vk_init_swapchain(VkRendererPriv* priv, MnpGlHost* host,
     swapchain_create_info.clipped = VK_TRUE;
     swapchain_create_info.oldSwapchain = VK_NULL_HANDLE;
 
-    VK_CHECK(vkCreateSwapchainKHR(priv->device, &swapchain_create_info, NULL, &priv->swapchain));
+    // 测试钩子：伪造交换链创建失败（默认关），覆盖初始创建失败→回收路径。
+    VkResult sc_rc = VK_SUCCESS;
+    if (vk_init_env_on("MNP_FAKE_VK_SWAPCHAIN_FAIL")) {
+        sc_rc = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    } else {
+        sc_rc = vkCreateSwapchainKHR(priv->device, &swapchain_create_info, NULL, &priv->swapchain);
+    }
+    if (sc_rc != VK_SUCCESS) {
+        MNP_LOGE_ERR("VK", "vk.init.failed step=create_swapchain rc=%d", (int)sc_rc);
+        return -1;
+    }
 
     vkGetSwapchainImagesKHR(priv->device, priv->swapchain, &image_count, NULL);
     priv->swapchain_images = (VkImage*)malloc(image_count * sizeof(VkImage));
+    if (vk_init_env_on("MNP_FAKE_VK_ALLOC_FAIL")) {
+        free(priv->swapchain_images);
+        priv->swapchain_images = NULL;
+    }
+    if (!priv->swapchain_images) {
+        MNP_LOGE_ERR("VK", "vk.init.failed step=swapchain_images reason=oom");
+        return -1;
+    }
     vkGetSwapchainImagesKHR(priv->device, priv->swapchain, &image_count, priv->swapchain_images);
 
     priv->swapchain_image_count = image_count;
@@ -405,6 +447,16 @@ static int vk_init_swapchain(VkRendererPriv* priv, MnpGlHost* host,
     priv->swapchain_extent = extent;
 
     priv->swapchain_views = (VkImageView*)malloc(image_count * sizeof(VkImageView));
+    if (vk_init_env_on("MNP_FAKE_VK_ALLOC_FAIL")) {
+        free(priv->swapchain_views);
+        priv->swapchain_views = NULL;
+    }
+    if (!priv->swapchain_views) {
+        MNP_LOGE_ERR("VK", "vk.init.failed step=swapchain_views reason=oom");
+        free(priv->swapchain_images);
+        priv->swapchain_images = NULL;
+        return -1;
+    }
     for (uint32_t i = 0; i < image_count; i++) {
         VkImageViewCreateInfo view_info = {0};
         view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -463,6 +515,10 @@ static int vk_init_command_resources(VkRendererPriv* priv) {
 
     // 按交换链图像各一条渲染完成信号量，重建交换链时一并重建。
     priv->render_finished = (VkSemaphore*)calloc(priv->swapchain_image_count, sizeof(VkSemaphore));
+    if (vk_init_env_on("MNP_FAKE_VK_ALLOC_FAIL")) {
+        free(priv->render_finished);
+        priv->render_finished = NULL;
+    }
     if (!priv->render_finished) return -1;
     for (uint32_t i = 0; i < priv->swapchain_image_count; i++) {
         VK_CHECK(vkCreateSemaphore(priv->device, &semaphore_info, NULL, &priv->render_finished[i]));
@@ -522,6 +578,14 @@ static int vk_init_video_render_pass(VkRendererPriv* priv) {
     VK_CHECK(vkCreateRenderPass(priv->device, &render_pass_info, NULL, &priv->render_pass));
 
     priv->framebuffers = (VkFramebuffer*)malloc(priv->swapchain_image_count * sizeof(VkFramebuffer));
+    if (vk_init_env_on("MNP_FAKE_VK_ALLOC_FAIL")) {
+        free(priv->framebuffers);
+        priv->framebuffers = NULL;
+    }
+    if (!priv->framebuffers) {
+        MNP_LOGE_ERR("VK", "vk.init.failed step=framebuffers reason=oom");
+        return -1;
+    }
     for (uint32_t i = 0; i < priv->swapchain_image_count; i++) {
         VkImageView attachments[] = {priv->swapchain_views[i]};
 
@@ -931,6 +995,10 @@ static int vk_init_overlay_pipeline(VkRendererPriv* priv) {
     // 叠加层 framebuffer 必须与本 render pass 配套，不能复用视频 pass 的。
     priv->overlay_framebuffers = (VkFramebuffer*)calloc(
         priv->swapchain_image_count, sizeof(VkFramebuffer));
+    if (vk_init_env_on("MNP_FAKE_VK_ALLOC_FAIL")) {
+        free(priv->overlay_framebuffers);
+        priv->overlay_framebuffers = NULL;
+    }
     if (!priv->overlay_framebuffers) return -1;
     for (uint32_t i = 0; i < priv->swapchain_image_count; i++) {
         VkImageView att = priv->swapchain_views[i];
@@ -954,6 +1022,13 @@ static int vk_init_overlay_pipeline(VkRendererPriv* priv) {
 int vk_init(void* ctx, void* gl_host, int width, int height) {
     VkRendererPriv* priv = (VkRendererPriv*)ctx;
     MnpGlHost* host = (MnpGlHost*)gl_host;
+
+    // 测试钩子：在碰任何 Vulkan 调用前强制初始化失败（默认关）。
+    // 覆盖"后端入口失败 → 上层回收 api/priv → 状态可重试"路径；不造壳、不 stub 驱动。
+    if (vk_init_env_on("MNP_FAKE_VK_INIT_FAIL")) {
+        MNP_LOGE_ERR("VK", "vk.init.failed step=entry reason=injected MNP_FAKE_VK_INIT_FAIL");
+        return -1;
+    }
 
     vk_warn_unsupported_knobs();
     priv->width = width;

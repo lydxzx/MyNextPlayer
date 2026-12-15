@@ -89,6 +89,10 @@ int gpu_renderer_render_scale_supported(GpuRenderer* renderer);
 // 清理资源
 void gpu_renderer_destroy(GpuRenderer* renderer);
 
+// 测试取证：wrapper 交付未回收的 api 槽数 alive；已调用后端 destroy 次数 destroyed。
+// 失败回收必须 alive=0、destroyed 与交付次数对称。零产品行为影响。
+void gpu_renderer_counts_for_test(int* alive, int* destroyed);
+
 #ifdef __cplusplus
 }
 #endif

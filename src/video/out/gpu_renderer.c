@@ -5,6 +5,16 @@
 #include <string.h>
 #include <stdlib.h>
 
+// 测试取证：经 wrapper 交付、尚未回收的 api 槽数；wrapper 已调用后端 destroy 次数。
+// 失败回收路径必须 alive 减回 0、destroy 次数与交付次数对称；仅计数，零产品行为影响。
+static int g_backend_alive = 0;
+static int g_backend_destroy_called = 0;
+
+void gpu_renderer_counts_for_test(int* alive, int* destroyed) {
+    if (alive) *alive = g_backend_alive;
+    if (destroyed) *destroyed = g_backend_destroy_called;
+}
+
 // 【初始化 GPU 渲染器】
 int gpu_renderer_init(GpuRenderer* renderer, const char* backend,
                       void* gl_host, int width, int height) {
@@ -40,16 +50,19 @@ int gpu_renderer_init(GpuRenderer* renderer, const char* backend,
         return -1;
     }
     
+    ++g_backend_alive;   // 工厂交付一例，回收路径必须对称减回
     MNP_LOGI_OUT("Renderer", "renderer.backend_selected name=%s", renderer->api->get_name());
-    
+
     // 调用后端的 init 函数（gl_host = MnpGlHost*）
     int ret = renderer->api->init(renderer->api->priv, gl_host, width, height);
     if (ret != 0) {
         MNP_LOGE_ERR("Renderer", "renderer.init.failed step=backend_init backend=%s rc=%d",
                      renderer->api->get_name(), ret);
         renderer->api->destroy(renderer->api->priv);
+        ++g_backend_destroy_called;
         free(renderer->api);
         renderer->api = NULL;
+        --g_backend_alive;
         return -1;
     }
     
@@ -258,11 +271,13 @@ void gpu_renderer_destroy(GpuRenderer* renderer) {
     
     if (renderer->initialized) {
         renderer->api->destroy(renderer->api->priv);
+        ++g_backend_destroy_called;
     }
-    
+
     free(renderer->api);
     renderer->api = NULL;
     renderer->initialized = 0;
+    --g_backend_alive;
 
     MNP_LOGD_OUT("Renderer", "renderer.destroyed");
 }

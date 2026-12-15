@@ -817,6 +817,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_reset.cpp")
     mnp_test_env(test_session_reset "SDL_AUDIODRIVER=dummy")
 endif()
 
+# Batch 8 ①：GPU 后端创建入口失败回收回归（headless；失败回收 api/priv + 存活计数回 0）
+# 测试 .cpp 在 gitignored tests/ 内：仓库缺源时不登记该目标，避免全新 configure 报错。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_backend_init_fail.cpp")
+    mnp_add_test(test_gpu_backend_init_fail engine tests/test_gpu_backend_init_fail.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_gpu_backend_init_fail ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_gpu_backend_init_fail "SDL_AUDIODRIVER=dummy")
+endif()
+
 # ── 设备级（SDL 窗口/音频） ──
 mnp_add_test(test_p3_1 device tests/test_p3_1.cpp ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_p3_2 device tests/test_p3_2.cpp ARGS "${MNP_TEST_MEDIA}")

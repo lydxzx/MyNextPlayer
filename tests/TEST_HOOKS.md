@@ -16,6 +16,12 @@
 | `MNP_FAKE_RESET_NOT_STOPPED` | 非 0 | 首次 `Reset` 伪造 `0x88890005`（验证 Stop→Reset 兜底） | `src/core/audio/WasapiAudioBackend.cpp:456` | `bench/verify_audio_loss_win.sh` |
 | `MNP_FAKE_GPU_FAULT` | 非 0 | 第 10 次 Present 伪造 `DXGI_ERROR_DEVICE_REMOVED` | `src/video/out/d3d11_renderer.cpp:205` | `bench/verify_gpu_fault_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_FAKE_VK_FAULT` | 正整数 N | 第 N 次 present 强制一次 `VK_ERROR_DEVICE_LOST`，验证会话内重建（`MNP_VK_RECOVER`） | `src/video/out/vk_renderer.c:1797` | ctest `test_vk_recover`（`CMakeLists.txt:749`，ENV 里注入 N=3） |
+| `MNP_FAKE_VK_INIT_FAIL` | 非 0 | VK 后端 init 在碰任何 Vulkan 调用前强制失败，验证入口失败回收 api/priv、状态可重试 | `src/video/out/vk_init.c:1028` | ctest `test_gpu_backend_init_fail`（engine，ENV 注入） |
+| `MNP_FAKE_VK_INSTANCE_FAIL` | 非 0 | 伪造 `vkCreateInstance` 返回 `VK_ERROR_INITIALIZATION_FAILED`，覆盖实例创建失败回收 | `src/video/out/vk_init.c:157` | 挂账：headless ctest 不可达（需 VK 实例/表面）；替代取证=真播放器 `--backend vk` 带 env 跑 |
+| `MNP_FAKE_VK_SWAPCHAIN_FAIL` | 非 0 | 伪造交换链初始创建/重建失败，覆盖初始创建失败回收与 `fail_new` 中途回收（保留旧链） | `src/video/out/vk_init.c:423`、`src/video/out/vk_renderer.c:637` | 挂账：headless ctest 不可达（需活设备+交换链）；替代取证=真播放器 vk 门禁 |
+| `MNP_FAKE_VK_ALLOC_FAIL` | 非 0 | 强制 VK init 各 host 分配（formats/present_modes/images/views/framebuffers/render_finished/overlay_fbs）返 NULL，验证 OOM 判空与回收 | `src/video/out/vk_init.c:311/352/435/450/518/581/998` | 挂账：headless ctest 不可达（需活设备）；替代取证=真播放器 vk 门禁 |
+| `MNP_FAKE_GL_INIT_FAIL` | 非 0 | GL 后端 init 在碰任何 GL 调用前强制失败，验证入口失败回收 api/priv、状态可重试 | `src/video/out/gl_renderer.c:1604` | ctest `test_gpu_backend_init_fail`（engine，ENV 注入） |
+| `MNP_FAKE_GL_TEX_ALLOC_FAIL` | 非 0 | 强制字幕纹理数组 calloc 返 NULL，覆盖字幕纹理分配失败回收 | `src/video/out/gl_renderer.c:1414` | 挂账：headless ctest 不可达（需 GL 上下文）；替代取证=真播放器 `--backend gl` 带 env 跑 |
 | `MNP_FAKE_GL_LOST` | 非 0 | 第 10 次 render 伪造 `GL_CONTEXT_LOST` | `src/video/out/gl_video_pass.c:587` | `bench/verify_gl_lost_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_FAKE_PKT_ALLOC_FAIL` | 非 0 | 模拟 `AVPacket` 分配失败（OOM 路径） | `src/pipeline/pipeline_setup.cpp:81` | `bench/verify_oom_path_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_INJECT_RENDER_FAIL` | 非 0 | `render()` 恒回报"没上屏"（EOF/收尾路径） | `src/render/renderer.cpp:88` | `bench/verify_eof_teardown.sh` |

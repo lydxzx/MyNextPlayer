@@ -1409,6 +1409,14 @@ static int gl_init_create_textures(GlRendererPriv* priv, int width, int height) 
     // 【创建 per-image 字幕纹理数组】
     priv->max_subtitle_textures = 10;  // 最多支持 10 个 img 碎片
     priv->subtitle_textures = (GLuint*)calloc(priv->max_subtitle_textures, sizeof(GLuint));
+    // 测试钩子：伪造字幕纹理数组分配失败（默认关），覆盖 calloc 失败→回收路径。
+    {
+        const char* ga = mnp_env("MNP_FAKE_GL_TEX_ALLOC_FAIL");
+        if (ga && ga[0] && ga[0] != '0') {
+            free(priv->subtitle_textures);
+            priv->subtitle_textures = NULL;
+        }
+    }
     if (!priv->subtitle_textures) {
         MNP_LOGE_ERR("GL", "gl.subtitle_texture_alloc_failed reason=oom");
         return -1;
@@ -1589,6 +1597,17 @@ static void gl_init_create_vao(GlRendererPriv* priv) {
 
 static int gl_init(void* ctx, void* gl_host, int width, int height) {
     GlRendererPriv* priv = (GlRendererPriv*)ctx;
+
+    // 测试钩子：在碰任何 GL 调用前强制初始化失败（默认关）。
+    // 覆盖"后端入口失败 → 上层回收 api/priv → 状态可重试"路径；不造壳、不 stub 驱动。
+    {
+        const char* gf = mnp_env("MNP_FAKE_GL_INIT_FAIL");
+        if (gf && gf[0] && gf[0] != '0') {
+            MNP_LOGE_ERR("GL", "gl.init.failed step=entry reason=injected MNP_FAKE_GL_INIT_FAIL");
+            return -1;
+        }
+    }
+
     g_mnp_gl_priv = priv;                  // 【性能对打】脏标志入口登记
     priv->osd_upload_dirty_ = 1;           // 首帧必须上传
     priv->progress_upload_dirty_ = 1;
