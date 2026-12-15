@@ -55,6 +55,9 @@ public:
     // 重采样到同一输出率（0 = 跟随源流采样率，load 时的默认语义）。
     void setOutputRate(int rate) { out_rate_req_ = (rate > 0) ? rate : 0; }
     
+    // 测试取证：当前持有的解码上下文（失败回收后应为 nullptr）。零产品行为影响。
+    AVCodecContext* codecCtxForTest() const { return codec_ctx_; }
+
     // 获取音频参数
     int getSampleRate() const { return sample_rate_; }
     int getChannels() const { return channels_; }

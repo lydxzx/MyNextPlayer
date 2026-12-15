@@ -190,13 +190,18 @@ bool WasapiAudioBackend::open(int sample_rate, int channels, int samples_per_buf
         hns_buf = (REFERENCE_TIME)((double)samples_per_buffer * 10000000.0 /
                                    (double)sample_rate);
     }
-    hr = impl_->client->Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags,
-                                   hns_buf, 0, &fmt, nullptr);
-    if (FAILED(hr) && hns_buf > 0) {
-        MNP_LOGW_ERR("Audio", "wasapi.init.retry hns_buf=%lld hr=0x%08lx action=default_buffer",
-                     (long long)hns_buf, (unsigned long)hr);
+    // 测试钩子：伪造 Initialize 失败（默认关），不走真实 IAudioClient。
+    if (const char* fi = mnp_env("MNP_FAKE_WASAPI_INIT_FAIL"); fi && fi[0] && fi[0] != '0') {
+        hr = E_FAIL;
+    } else {
         hr = impl_->client->Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags,
-                                       0, 0, &fmt, nullptr);
+                                       hns_buf, 0, &fmt, nullptr);
+        if (FAILED(hr) && hns_buf > 0) {
+            MNP_LOGW_ERR("Audio", "wasapi.init.retry hns_buf=%lld hr=0x%08lx action=default_buffer",
+                         (long long)hns_buf, (unsigned long)hr);
+            hr = impl_->client->Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags,
+                                           0, 0, &fmt, nullptr);
+        }
     }
     if (FAILED(hr)) {
         MNP_LOGE_ERR("Audio", "wasapi.open.failed step=initialize hr=0x%08lx action=fallback_sdl",
@@ -206,12 +211,22 @@ bool WasapiAudioBackend::open(int sample_rate, int channels, int samples_per_buf
     }
 
     impl_->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    // 测试钩子：伪造事件句柄创建失败（默认关）。
+    if (const char* fe = mnp_env("MNP_FAKE_WASAPI_EVENT_FAIL"); fe && fe[0] && fe[0] != '0') {
+        if (impl_->event) CloseHandle(impl_->event);
+        impl_->event = nullptr;
+    }
     if (!impl_->event) {
         MNP_LOGE_ERR("Audio", "wasapi.open.failed step=create_event");
         close();
         return false;
     }
-    hr = impl_->client->SetEventHandle(impl_->event);
+    // 测试钩子：伪造 SetEventHandle 失败（默认关）。
+    if (const char* fs = mnp_env("MNP_FAKE_WASAPI_EVENTHANDLE_FAIL"); fs && fs[0] && fs[0] != '0') {
+        hr = E_FAIL;
+    } else {
+        hr = impl_->client->SetEventHandle(impl_->event);
+    }
     if (FAILED(hr)) {
         MNP_LOGE_ERR("Audio", "wasapi.open.failed step=set_event_handle hr=0x%08lx",
                      (unsigned long)hr);
@@ -502,6 +517,23 @@ std::vector<AudioDeviceInfo> WasapiAudioBackend::enumerateOutputDevices() {
         }
     }
     return enumerateWasapiOutputDevices(impl_->enumerator);
+}
+
+void WasapiAudioBackend::wasapiForTest(bool* enumerator, bool* device, bool* client,
+                                       bool* event, int* com_init_count) const {
+    if (!impl_) {
+        if (enumerator) *enumerator = false;
+        if (device) *device = false;
+        if (client) *client = false;
+        if (event) *event = false;
+        if (com_init_count) *com_init_count = 0;
+        return;
+    }
+    if (enumerator) *enumerator = (impl_->enumerator != nullptr);
+    if (device) *device = (impl_->device != nullptr);
+    if (client) *client = (impl_->client != nullptr);
+    if (event) *event = (impl_->event != nullptr);
+    if (com_init_count) *com_init_count = impl_->com_init_count;
 }
 
 void WasapiAudioBackend::close() {

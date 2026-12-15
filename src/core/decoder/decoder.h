@@ -123,6 +123,11 @@ public:
     int getWidth() const { return width_; }
     int getHeight() const { return height_; }
 
+    // 测试取证：当前持有的解码上下文 / HW 设备上下文（失败回收后应为 nullptr）。
+    // 只读快照，零产品行为影响。
+    AVCodecContext* codecCtxForTest() const { return codec_ctx_; }
+    AVBufferRef* hwDeviceCtxForTest() { return hw_device_ctx_; }
+
     // 【MEM 取证·MNP_MEM_DIAG】软解 get_buffer2 计数（累计分配字节/次数）。
     // 为什么不用外部 RSS 反推：4K10 一帧 18.8MB，差值只能估"约 17 帧"；
     // 这里直接量化 FFmpeg 内部 AVBufferPool 的实际分配（池按需新建、空闲复用），

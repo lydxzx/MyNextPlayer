@@ -67,6 +67,11 @@ public:
 
     const char* name() const override { return "wasapi"; }
 
+    // 测试取证：已持有资源句柄与 COM 初始化计数快照（只读，零产品行为影响）。
+    // 失败回收后四枚句柄应为 false、com_init_count 归 0。
+    void wasapiForTest(bool* enumerator, bool* device, bool* client,
+                       bool* event, int* com_init_count) const;
+
 private:
     void renderLoop();          // 拉取循环（内部线程）
     void shutdownRenderThread();

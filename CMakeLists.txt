@@ -749,6 +749,15 @@ if(NOT WIN32)
         "LINKER:--wrap=avcodec_receive_frame"
         "LINKER:--wrap=_ZN5jishi3gfx24cuda_gfx_release_sessionEv")
 endif()
+
+# B8-06：解码器 alloc/open2 失败回收回归（headless，合成 codecpar；HW 设备段见挂账）
+# 测试 .cpp 在 gitignored tests/ 内：仓库缺源时不登记该目标，避免全新 configure 报错。
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_decoder_alloc_fail.cpp")
+    mnp_add_test(test_decoder_alloc_fail engine tests/test_decoder_alloc_fail.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_decoder_alloc_fail ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_decoder_alloc_fail "SDL_AUDIODRIVER=dummy")
+endif()
 # 顶栏"解码路径"标签的映射：Windows 默认后端是 D3D11（同 API 直采=mode 3），
 # 而这段映射原来只认 mode 2 为零拷贝 ⇒ 屏幕上常年写着 "HW·DtoH"。纯头文件函数，无依赖。
 mnp_add_test(test_path_tag logic tests/test_path_tag.cpp)
@@ -845,6 +854,11 @@ mnp_add_test(test_seek_e2e device tests/test_seek_e2e.cpp
 mnp_add_test(test_pause_seek_cycle device tests/test_seek_e2e.cpp
     ARGS "${MNP_TEST_MEDIA}" 10)
 mnp_add_test(test_audio_device device tests/test_audio_device.cpp)
+# B8-09：WASAPI Initialize/CreateEvent/SetEventHandle 失败回收回归（device，需真实端点；
+# 基线无活动渲染端点时测试内部 SKIP）。测试 .cpp 在 gitignored tests/ 内，缺源不登记。
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_wasapi_init_fail.cpp")
+    mnp_add_test(test_wasapi_init_fail device tests/test_wasapi_init_fail.cpp)
+endif()
 # 默认后端的进程内 e2e 变体（仅 Windows：d3d11 是 Windows 后端）
 # 上面那批 device 测试把 RENDER_BACKEND 钉在 gl，而产品默认自此版本起已是 d3d11
 # （main.cpp:377-386 在 CLI 层写 env）→ 默认那条路径在进程内 e2e 里覆盖为 0。

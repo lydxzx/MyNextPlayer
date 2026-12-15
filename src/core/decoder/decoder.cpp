@@ -684,6 +684,12 @@ bool Decoder::tryOpenHwWithCodec(AVCodecParameters* codecpar, const AVCodec* cod
 
         // 分配解码器上下文
         codec_ctx_ = avcodec_alloc_context3(codec);
+        // 测试钩子：伪造上下文分配失败（默认关），覆盖"设备上下文已持有、
+        // context 未建"这条回收分支。
+        if (mnp_env("MNP_FAKE_DEC_ALLOC_FAIL")) {
+            avcodec_free_context(&codec_ctx_);
+            codec_ctx_ = nullptr;
+        }
         if (!codec_ctx_) {
             av_buffer_unref(&hw_dev_ctx);
             continue;
@@ -720,6 +726,9 @@ bool Decoder::tryOpenHwWithCodec(AVCodecParameters* codecpar, const AVCodec* cod
         // 打开解码器
         mnp_startup_c_tick("dec_open_enter");
         ret = avcodec_open2(codec_ctx_, codec, nullptr);
+        // 测试钩子：伪造打开失败（默认关），覆盖"context 已分配、设备上下文外层持有"
+        // 的半程回收分支。
+        if (mnp_env("MNP_FAKE_DEC_OPEN_FAIL")) ret = AVERROR(ENOMEM);
         mnp_startup_c_tick("dec_open_done");
         if (ret < 0) {
             MNP_LOGD_STREAM_OUT("Decoder", "codec.open_failed path=hw backend="
@@ -851,6 +860,11 @@ bool Decoder::tryInitSwDecoder(AVCodecParameters* codecpar) {
     }
 
     codec_ctx_ = avcodec_alloc_context3(codec);
+    // 测试钩子：伪造软解上下文分配失败（默认关）。
+    if (mnp_env("MNP_FAKE_DEC_ALLOC_FAIL")) {
+        avcodec_free_context(&codec_ctx_);
+        codec_ctx_ = nullptr;
+    }
     if (!codec_ctx_) return false;
 
     int ret = avcodec_parameters_to_context(codec_ctx_, codecpar);
@@ -882,7 +896,13 @@ bool Decoder::tryInitSwDecoder(AVCodecParameters* codecpar) {
     }
 
     ret = avcodec_open2(codec_ctx_, codec, nullptr);
-    if (ret < 0) return false;
+    // 测试钩子：伪造软解打开失败（默认关）；失败必须释放已分配的 context。
+    if (mnp_env("MNP_FAKE_DEC_OPEN_FAIL")) ret = AVERROR(ENOMEM);
+    if (ret < 0) {
+        avcodec_free_context(&codec_ctx_);
+        codec_ctx_ = nullptr;
+        return false;
+    }
 
     if (mnp_env("MNP_MEM_DIAG")) {
         MNP_LOGD_ERR("MEM", "swdec.alloc w=%d h=%d threads=%d active_type=%d "

@@ -1,5 +1,6 @@
 #include "audio/AudioDecoder.h"
 #include "util/log.h"
+#include "core/config/mnp_env.h"
 
 #include <cmath>
 
@@ -40,19 +41,30 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
     
     // 分配编解码器上下文
     codec_ctx_ = avcodec_alloc_context3(codec);
+    // 测试钩子：伪造音频解码上下文分配失败（默认关）。
+    if (mnp_env("MNP_FAKE_ADEC_ALLOC_FAIL")) {
+        avcodec_free_context(&codec_ctx_);
+        codec_ctx_ = nullptr;
+    }
     if (!codec_ctx_) {
         return false;
     }
-    
+
     // 复制参数到上下文
     int ret = avcodec_parameters_to_context(codec_ctx_, codecpar);
     if (ret < 0) {
+        avcodec_free_context(&codec_ctx_);
+        codec_ctx_ = nullptr;
         return false;
     }
-    
+
     // 打开解码器
     ret = avcodec_open2(codec_ctx_, codec, nullptr);
+    // 测试钩子：伪造音频解码打开失败（默认关）；失败必须释放已分配的 context。
+    if (mnp_env("MNP_FAKE_ADEC_OPEN_FAIL")) ret = AVERROR(ENOMEM);
     if (ret < 0) {
+        avcodec_free_context(&codec_ctx_);
+        codec_ctx_ = nullptr;
         return false;
     }
     
@@ -85,10 +97,15 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
                                    0, nullptr);
     av_channel_layout_uninit(&out_ch_layout);
     if (ret2 < 0 || !swr_ctx_) {
+        avcodec_free_context(&codec_ctx_);
+        codec_ctx_ = nullptr;
         return false;
     }
-    
+
     if (swr_init(swr_ctx_) < 0) {
+        swr_free(&swr_ctx_);
+        avcodec_free_context(&codec_ctx_);
+        codec_ctx_ = nullptr;
         return false;
     }
     
