@@ -2,6 +2,7 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 
 namespace jishi { namespace subtitle {
@@ -32,7 +33,8 @@ bool SrtParser::parseFromString(const std::string& content, SubtitleTrack& track
         // 尝试解析序号（纯数字行）
         bool is_number = true;
         for (char c : line) {
-            if (!isdigit(c)) {
+            // 负 char 直接传给 cctype 是 UB，必须先转 unsigned char。
+            if (!std::isdigit(static_cast<unsigned char>(c))) {
                 is_number = false;
                 break;
             }
@@ -53,6 +55,8 @@ bool SrtParser::parseFromString(const std::string& content, SubtitleTrack& track
             double end_time = parseTimestamp(end_str);
             
             if (start_time < 0 || end_time < 0) continue;
+            // 结束时间早于开始时间：整条拒绝，不写入轨道（不影响其它条）。
+            if (end_time < start_time) continue;
             
             // 读取字幕文本（直到空行）
             std::string text;
@@ -93,7 +97,17 @@ double SrtParser::parseTimestamp(const std::string& timestamp) {
     if (ss.fail()) {
         return -1.0;
     }
-    
+
+    // 负号前置检测：`-00:00:01` 这种 -00 经 istream 往返会丢符号，必须看原文。
+    if (!timestamp.empty() && timestamp[0] == '-') return -1.0;
+
+    // 范围校验：负值 / 分≥60 / 秒≥60 / 毫秒≥1000 一律判解析失败（返回 -1.0，
+    // 上层据此跳过该条）。小时不设上限（超长字段由分/秒/毫秒越界拦截）。
+    if (hours < 0 || minutes < 0 || seconds < 0 || milliseconds < 0) return -1.0;
+    if (minutes >= 60) return -1.0;
+    if (seconds >= 60) return -1.0;
+    if (milliseconds >= 1000) return -1.0;
+
     return hours * 3600.0 + minutes * 60.0 + seconds + milliseconds / 1000.0;
 }
 

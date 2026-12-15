@@ -342,6 +342,29 @@ void SubtitleRenderer::renderTo(SDL_Renderer* renderer, int video_width, int vid
 }
 
 void SubtitleRenderer::cleanup() {
+    // 位图双缓冲池 / 频谱池是 malloc 裸块，与 libass 是否初始化无关：先释放，
+    // 避免"未走 libass 初始化但池已扩容"这条析构路径漏 free 裸块。
+    if (osd_bitmap_data_) {
+        free(osd_bitmap_data_);
+        osd_bitmap_data_ = nullptr;
+        --pool_live_blocks_;
+    }
+    if (osd_bitmap_back_) {
+        free(osd_bitmap_back_);
+        osd_bitmap_back_ = nullptr;
+        --pool_live_blocks_;
+    }
+    osd_bitmap_capacity_ = 0;
+    osd_bitmap_width_ = 0;
+    osd_bitmap_height_ = 0;
+    if (spectrum_bitmap_data_) {
+        free(spectrum_bitmap_data_);
+        spectrum_bitmap_data_ = nullptr;
+    }
+    spectrum_bitmap_capacity_ = 0;
+    spectrum_bitmap_width_ = 0;
+    spectrum_bitmap_height_ = 0;
+
     // 防止重复清理
     if (!ass_library_) {
         return;
@@ -428,28 +451,6 @@ void SubtitleRenderer::cleanup() {
 
     // 重置懒初始化标志（cleanup 后可再次按需初始化）
     initialized_ = false;
-
-    // 释放 OSD 位图双缓冲池
-    if (osd_bitmap_data_) {
-        free(osd_bitmap_data_);
-        osd_bitmap_data_ = nullptr;
-    }
-    if (osd_bitmap_back_) {
-        free(osd_bitmap_back_);
-        osd_bitmap_back_ = nullptr;
-    }
-    osd_bitmap_capacity_ = 0;
-    osd_bitmap_width_ = 0;
-    osd_bitmap_height_ = 0;
-
-    // 释放频谱位图
-    if (spectrum_bitmap_data_) {
-        free(spectrum_bitmap_data_);
-        spectrum_bitmap_data_ = nullptr;
-    }
-    spectrum_bitmap_capacity_ = 0;
-    spectrum_bitmap_width_ = 0;
-    spectrum_bitmap_height_ = 0;
 }
 
 }}  // namespace jishi::render

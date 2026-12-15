@@ -25,6 +25,8 @@
 | `MNP_FAKE_VK_ALLOC_FAIL` | 非 0 | 强制 VK init 各 host 分配（formats/present_modes/images/views/framebuffers/render_finished/overlay_fbs）返 NULL，验证 OOM 判空与回收 | `src/video/out/vk_init.c:311/352/435/450/518/581/998` | 挂账：headless ctest 不可达（需活设备）；替代取证=真播放器 vk 门禁 |
 | `MNP_FAKE_GL_INIT_FAIL` | 非 0 | GL 后端 init 在碰任何 GL 调用前强制失败，验证入口失败回收 api/priv、状态可重试 | `src/video/out/gl_renderer.c:1604` | ctest `test_gpu_backend_init_fail`（engine，ENV 注入） |
 | `MNP_FAKE_GL_TEX_ALLOC_FAIL` | 非 0 | 强制字幕纹理数组 calloc 返 NULL，覆盖字幕纹理分配失败回收 | `src/video/out/gl_renderer.c:1414` | 挂账：headless ctest 不可达（需 GL 上下文）；替代取证=真播放器 `--backend gl` 带 env 跑 |
+| `MNP_FAKE_OSD_ALLOC_FAIL` | 非 0 | 伪造 OSD 位图双缓冲池 malloc 失败（第一块置空），覆盖失败分支新块回收与旧池保留 | `src/render/subtitle_renderer_osd.cpp:774` | ctest `test_osd_pool_alloc_fail`（engine，ENV 注入；存活块计数对称取证） |
+| `MNP_FAKE_CONVBUF_ALLOC_FAIL` | 非 0 | 伪造转换帧 `av_frame_get_buffer` 失败，覆盖 conv 帧缓冲分配失败回收（`av_frame_free`） | `src/render/renderer.cpp:589` | 挂账：headless ctest 不可达（需活 GL 上下文 + 已 init 的 Renderer + 非直通 CPU 帧）；替代取证=真播放器跑 422/444 帧带 env 观察 `conv.buffer_alloc_failed` |
 | `MNP_FAKE_GL_LOST` | 非 0 | 第 10 次 render 伪造 `GL_CONTEXT_LOST` | `src/video/out/gl_video_pass.c:587` | `bench/verify_gl_lost_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_FAKE_PKT_ALLOC_FAIL` | 非 0 | 模拟 `AVPacket` 分配失败（OOM 路径） | `src/pipeline/pipeline_setup.cpp:81` | `bench/verify_oom_path_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_FAKE_DEC_ALLOC_FAIL` | 非 0 | 强制 `avcodec_alloc_context3` 返 NULL（HW 设备上下文已持有 / SW 纯解两条路径同钩），覆盖 context 未建的回收 | `src/core/decoder/decoder.cpp:689`（HW）、`:864`（SW） | ctest `test_decoder_alloc_fail`（engine，SW 段覆盖；HW 段挂账：headless 不可达，需真实 hwdevice） |

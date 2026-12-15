@@ -187,6 +187,12 @@ public:
     // video_w）本来就是解码帧尺寸 ⇒ 两边同源才是对的。
     void setSubtitleFrameSize(int width, int height);
     
+    // 【测试取证】驱动 OSD 位图双缓冲池扩容；回读池指针/容量快照（只读）。
+    // 零产品行为影响，仅测试可达。
+    bool osdPoolForTest(size_t bytes);
+    void osdPoolForTestSnapshot(unsigned char** data, unsigned char** back, size_t* capacity,
+                                long long* live_blocks) const;
+
     // 清理资源
     void cleanup();
 
@@ -219,6 +225,8 @@ private:
     unsigned char* osd_bitmap_data_ = nullptr;
     unsigned char* osd_bitmap_back_ = nullptr;
     size_t osd_bitmap_capacity_ = 0;  // 单缓冲容量（字节）
+    // 【取证】当前池存活块数：malloc 成功 +1，free 非空 -1（仅测试断言用）。
+    long long pool_live_blocks_ = 0;
     int osd_bitmap_width_ = 0;
     int osd_bitmap_height_ = 0;
 

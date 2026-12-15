@@ -758,6 +758,15 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_decoder_alloc_fail.cpp")
     target_link_libraries(test_decoder_alloc_fail ${MNP_SUBTITLE_DEPS})
     mnp_test_env(test_decoder_alloc_fail "SDL_AUDIODRIVER=dummy")
 endif()
+
+# B8-07：OSD 位图双缓冲池 alloc 失败回收回归（engine，headless；
+# renderer.cpp conv 缓冲路径 headless 不可达，见挂账）。
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_osd_pool_alloc_fail.cpp")
+    mnp_add_test(test_osd_pool_alloc_fail engine tests/test_osd_pool_alloc_fail.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_osd_pool_alloc_fail ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_osd_pool_alloc_fail "SDL_AUDIODRIVER=dummy")
+endif()
 # 顶栏"解码路径"标签的映射：Windows 默认后端是 D3D11（同 API 直采=mode 3），
 # 而这段映射原来只认 mode 2 为零拷贝 ⇒ 屏幕上常年写着 "HW·DtoH"。纯头文件函数，无依赖。
 mnp_add_test(test_path_tag logic tests/test_path_tag.cpp)

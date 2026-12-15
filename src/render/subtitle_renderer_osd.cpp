@@ -747,6 +747,19 @@ struct FrameErrGate {
 };
 }  // namespace
 
+bool SubtitleRenderer::osdPoolForTest(size_t bytes) {
+    return ensureOsdBitmapCapacity(bytes);
+}
+
+void SubtitleRenderer::osdPoolForTestSnapshot(unsigned char** data,
+                                               unsigned char** back, size_t* capacity,
+                                               long long* live_blocks) const {
+    if (data) *data = osd_bitmap_data_;
+    if (back) *back = osd_bitmap_back_;
+    if (capacity) *capacity = osd_bitmap_capacity_;
+    if (live_blocks) *live_blocks = pool_live_blocks_;
+}
+
 bool SubtitleRenderer::ensureOsdBitmapCapacity(size_t bytes) {
     if (osd_bitmap_capacity_ >= bytes && osd_bitmap_data_ && osd_bitmap_back_) {
         return true;
@@ -757,9 +770,15 @@ bool SubtitleRenderer::ensureOsdBitmapCapacity(size_t bytes) {
     }
     unsigned char* a = (unsigned char*)malloc(want);
     unsigned char* b = (unsigned char*)malloc(want);
+    // 测试钩子：伪造第一块分配失败（默认关）；b 作为本轮新块，交失败分支兜底回收。
+    if (mnp_env("MNP_FAKE_OSD_ALLOC_FAIL")) {
+        a = nullptr;
+    }
+    if (a) ++pool_live_blocks_;
+    if (b) ++pool_live_blocks_;
     if (!a || !b) {
-        free(a);
-        free(b);
+        if (a) { free(a); --pool_live_blocks_; }
+        if (b) { free(b); --pool_live_blocks_; }
         static FrameErrGate g_pool;
         int sup = -1;
         if (g_pool.pass(&sup)) {
@@ -771,8 +790,8 @@ bool SubtitleRenderer::ensureOsdBitmapCapacity(size_t bytes) {
         }
         return false;
     }
-    free(osd_bitmap_data_);
-    free(osd_bitmap_back_);
+    if (osd_bitmap_data_) { free(osd_bitmap_data_); --pool_live_blocks_; }
+    if (osd_bitmap_back_) { free(osd_bitmap_back_); --pool_live_blocks_; }
     osd_bitmap_data_ = a;
     osd_bitmap_back_ = b;
     osd_bitmap_capacity_ = want;
