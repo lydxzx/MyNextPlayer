@@ -1117,6 +1117,10 @@ AVPixelFormat Decoder::getHwSwFormat() const {
 // transferHwFrame(): HW → CPU 帧传输
 // ─────────────────────────────────────────────────────
 AVFrame* Decoder::transferHwFrame(AVFrame* hw_frame) {
+    // 态 B：帧缺帧池 ctx（软解帧 / 池摘挂 / 异常帧）优雅返空，不解引用空
+    // hw_frames_ctx。与"解码器未打开 codec_ctx_ 空"是两条不同分支，勿合并。
+    if (!hw_frame || !hw_frame->hw_frames_ctx) return nullptr;
+
     AVFrame* cpu_frame = av_frame_alloc();
     if (!cpu_frame) return nullptr;
 
@@ -1241,6 +1245,9 @@ void Decoder::disableInteropPassthrough() {
 }
 
 AVFrame* Decoder::postProcessHwFrame(AVFrame* hw_frame) {
+    // 态 B：帧缺帧池 ctx 优雅返空（同 transferHwFrame）；不碰 codec_ctx_。
+    if (!hw_frame || !hw_frame->hw_frames_ctx) return nullptr;
+
     AVHWFramesContext* fw = (AVHWFramesContext*)hw_frame->hw_frames_ctx->data;
     enum AVPixelFormat sw_format = fw->sw_format;
 

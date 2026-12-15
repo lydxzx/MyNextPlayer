@@ -412,7 +412,17 @@ void* mnp_d3d11_split_planes(MnpD3D11Interop** inst_p, void* d3d11_texture,
     if (!inst) {
         inst = new MnpD3D11Interop();
         inst->device = dev;                 // 接管本次 GetDevice 的引用
+        // GetImmediateContext（D3D11 返回 void，不产 HRESULT）返空：不挂到
+        // *inst_p，当场回收实例与 device 引用。旧实现把实例挂进 *inst_p 后只
+        // 早退，空 ctx 拖到 destroy 才释放；下次同设备复用时 inst->context 仍
+        // 为空，直接踩 context->QueryInterface。
         dev->GetImmediateContext(&inst->context);
+        if (!inst->context) {
+            mnp_d3d11_interop_free(inst);
+            inst = nullptr;
+            *inst_p = nullptr;
+            return nullptr;
+        }
         *inst_p = inst;
     } else {
         dev->Release();                     // 实例已持有，释放本次多余的

@@ -550,6 +550,20 @@ if(WIN32)
     add_test(NAME test_libass_min COMMAND test_libass_min)
 endif()
 
+# HANG-LIBASS：真机 libass 位图 golden（结构性断言 + 可选 pxdiff 基准比色）。
+# 基准图 bench/libass_golden.baseline.ppm 机器本地生成；基准缺失时只跑结构断言。
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tests/test_libass_golden.cpp")
+    add_executable(test_libass_golden tests/test_libass_golden.cpp)
+    target_include_directories(test_libass_golden PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(test_libass_golden
+        ${LIBASS_LIBRARY} ${FREETYPE_LIBRARY} ${FRIBIDI_LIBRARY}
+        ${HARFBUZZ_LIBRARY} ${FONTCONFIG_LIBRARY}
+        ${MNP_EXTRA_SYS_LIBS} ${MNP_PLATFORM_LIBS})
+    enable_testing()
+    add_test(NAME test_libass_golden COMMAND test_libass_golden)
+endif()
+
 # 字幕功能测试程序（已移除，使用 libass）
 # add_executable(test_subtitle tests/test_subtitle.cpp)
 # target_link_libraries(test_subtitle player_core ${SDL2_LIBRARIES} ${OPENGL_LIBRARIES} ${FFMPEG_LIBRARIES} ${SDL2_TTFLIBRARIES})
@@ -774,9 +788,21 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_osd_pool_alloc_fail.cpp")
     target_link_libraries(test_osd_pool_alloc_fail ${MNP_SUBTITLE_DEPS})
     mnp_test_env(test_osd_pool_alloc_fail "SDL_AUDIODRIVER=dummy")
 endif()
+
+# HANG-HWCTX：解码器未打开（codec_ctx_ 空）与帧缺 hw_frames_ctx 两态分离回归
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_decoder_hwctx.cpp")
+    mnp_add_test(test_decoder_hwctx engine tests/test_decoder_hwctx.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_decoder_hwctx ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_decoder_hwctx "SDL_AUDIODRIVER=dummy")
+endif()
 # 顶栏"解码路径"标签的映射：Windows 默认后端是 D3D11（同 API 直采=mode 3），
 # 而这段映射原来只认 mode 2 为零拷贝 ⇒ 屏幕上常年写着 "HW·DtoH"。纯头文件函数，无依赖。
 mnp_add_test(test_path_tag logic tests/test_path_tag.cpp)
+# HANG-PEAK：峰值估计器 n=1 修剪边界特征钉（纯头文件内联，无依赖）
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_peak_estimator.cpp")
+    mnp_add_test(test_peak_estimator logic tests/test_peak_estimator.cpp)
+endif()
 # 确定性 2/3 节拍（纯头文件，无依赖）。它先离线回答"照 Bresenham 排布
 # 能不能把 #103 量到的 41.6% 同值游程压到 <2%"，答"能"才允许去动渲染循环。
 mnp_add_test(test_vsync_pacer logic tests/test_vsync_pacer.cpp)
