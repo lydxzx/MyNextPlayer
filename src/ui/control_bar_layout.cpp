@@ -15,6 +15,18 @@ const double kSpeedSteps[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 
 }  // namespace
 
+// 窄窗几何钳位（纯函数；声明见 control_bar.h）
+int ControlBar::clampTrackWidth(int avail, int min_track) {
+    if (avail <= 0) return 0;
+    if (avail < min_track) return avail;   // 空间不足：不抬地板，避免右越界
+    return avail;
+}
+
+int ControlBar::clampPreviewWidth(int desired, int win_w, int side_margin) {
+    const int max_w = std::max(side_margin, win_w - 2 * side_margin);
+    return std::max(0, std::min(desired, max_w));
+}
+
 int ControlBar::playlistMaxRows() const {
     const double s = ui_scale_;
     const int row_h = std::max((int)std::lround(20 * s),
@@ -100,9 +112,8 @@ void ControlBar::layout(int win_w, int win_h) {
     const int track_x = time_x_ + time_w + m;
     const int track_right =
         prev_.empty() ? (vol_.x - px(24) - m) : (prev_.x - m);
-    int track_w = track_right - track_x;
+    const int track_w = clampTrackWidth(track_right - track_x, px(40));
     const int track_h = std::max(4, px(5));
-    if (track_w < px(40)) track_w = px(40);
     track_ = {track_x, (bar_h_ - track_h) / 2, track_w, track_h};
 
     // 几何自证（debug）：E2E/门禁直接读真实布局，不再复制公式
@@ -317,11 +328,13 @@ void ControlBar::layoutCanvas() {
         menu_rect_ = {mx, px(8), mw, mh};
     } else if (dragging_ && preview_valid_ && preview_w_ > 0 && preview_h_ > 0) {
         int pw = std::min(px(320), std::max(px(140), win_w_ / 5));
+        pw = clampPreviewWidth(pw, win_w_, px(8));
         int ph = (int)((long long)pw * preview_h_ / preview_w_);
         const int max_ph = std::max(px(80), win_h_ / 4);
         if (ph > max_ph) {
             ph = max_ph;
             pw = (int)((long long)ph * preview_w_ / preview_h_);
+            pw = clampPreviewWidth(pw, win_w_, px(8));
         }
         const int lh = textPx() + px(8);
         popup = ph + px(4) + lh + px(8);

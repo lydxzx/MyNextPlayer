@@ -117,6 +117,12 @@ public:
     // 最近一次绘制采用的显示时间（诊断/单测：验证 seek 落地前不跳回）
     double displayTime() const { return display_time_; }
 
+    // 窄窗几何钳位（纯函数，单测直接覆盖；不触达窗口状态）。
+    // 轨道：可用宽不足地板宽时，不抬地板，夹到可用宽（避免窄窗把轨道推出右界）。
+    static int clampTrackWidth(int avail, int min_track);
+    // 预览：期望宽不得超出窗口（两侧各留 side_margin）。
+    static int clampPreviewWidth(int desired, int win_w, int side_margin);
+
 private:
     struct Rect {
         int x = 0, y = 0, w = 0, h = 0;

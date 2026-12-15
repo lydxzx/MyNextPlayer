@@ -178,11 +178,18 @@ public:
     void applyWindowIcon() {
         if (!hwnd_) return;
         HMODULE inst = GetModuleHandleW(nullptr);
+        // big 走 LoadIconW：内部 LR_SHARED，共享句柄，禁止 DestroyIcon。
         HICON big = LoadIconW(inst, MAKEINTRESOURCEW(101));
+        // small 走 LoadImageW（不带 LR_SHARED）：调用方自有副本，随窗口生命周期回收。
         HICON small = static_cast<HICON>(LoadImageW(
             inst, MAKEINTRESOURCEW(101), IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
             LR_DEFAULTCOLOR));
+        if (small) {
+            // 重复调用时先替掉上一份自有副本（当前调用图每窗一次，双保险）。
+            if (small_icon_ && small_icon_ != small) DestroyIcon(small_icon_);
+            small_icon_ = small;
+        }
         if (big) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
         if (small) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
     }
@@ -221,6 +228,11 @@ public:
             }
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
+            // 窗口已释放图标引用，此刻回收自有小图标副本（big 为共享句柄，不回收）。
+            if (small_icon_) {
+                DestroyIcon(small_icon_);
+                small_icon_ = nullptr;
+            }
         }
         if (dummy_hwnd_) {
             if (dummy_ctx_) {
@@ -963,6 +975,9 @@ private:
     Win32HintWindow hint_;
     HDC dc_ = nullptr;
     HGLRC gl_ctx_ = nullptr;
+    // 窗口级小图标（LoadImageW 自有副本，非共享）；类注册图标/背景刷归系统在
+    // UnregisterClass 时回收，不在此列。窗口销毁后才允许 DestroyIcon。
+    HICON small_icon_ = nullptr;
     DWORD owner_tid_ = 0;   // 建窗线程（消息泵/窗口 API 的 owner）
     HWND dummy_hwnd_ = nullptr;
     HGLRC dummy_ctx_ = nullptr;
