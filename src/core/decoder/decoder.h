@@ -38,7 +38,6 @@ public:
     AVFrame* decode(AVPacket* pkt);
 
     bool flush();
-    bool isExhausted() const { return is_exhausted_; }
     AVRational get_time_base() const { return time_base_; }
     int64_t get_last_pts() const { return last_pts_; }
     int64_t get_video_start_pts() const { return video_start_pts_; }
@@ -178,7 +177,6 @@ private:
     void fallbackAndCachePacket(AVPacket* packet);
 
     AVCodecContext* codec_ctx_ = nullptr;
-    bool is_exhausted_ = false;
     AVRational time_base_ = {0, 1};
     int64_t last_pts_ = AV_NOPTS_VALUE;
     int64_t video_start_pts_ = 0;

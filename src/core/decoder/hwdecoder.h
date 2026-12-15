@@ -63,10 +63,6 @@ inline bool hwBackendFromName(const char* name, HwBackend* out) {
     return true;
 }
 
-// Check if a specific HW device type is available on this system at runtime.
-// Calls av_hwdevice_ctx_create with a test device and immediately frees it.
-bool isHwDeviceTypeAvailable(AVHWDeviceType type, const char* device = nullptr);
-
 // Windows：把 D3D11VA 设备**建在指定适配器上**再交给 FFmpeg。
 // d3d11va 的 av_hwdevice_ctx_create() 不认 device 串（头里只文档了 "debug" 键），
 // 唯一入口是自己 D3D11CreateDevice(adapter…) 后填 AVD3D11VADeviceContext.device。
@@ -99,11 +95,6 @@ AVBufferRef* createHwDeviceContext(AVHWDeviceType type, const char* device = nul
 // Find the first HW config matching the codec and device type.
 // Returns nullptr if no matching config exists.
 const AVCodecHWConfig* findHwConfig(const AVCodec* codec, AVHWDeviceType devType);
-
-// Transfer a HW frame to CPU memory.
-// If the frame is already a CPU frame (non-HW pixel format), returns nullptr.
-// Otherwise, returns a new CPU AVFrame that the caller must av_frame_free().
-AVFrame* transferFrameToCpu(AVFrame* hw_frame);
 
 // Check if a pixel format is a hardware format.
 inline bool isHwPixelFormat(AVPixelFormat fmt) {

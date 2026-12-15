@@ -23,6 +23,12 @@ extern "C" {
 namespace {
 
 int build_resources(D3D11Backend* b) {
+    // 【启动分段打点·B8-11】只加一次性 tick，不改语义/顺序。三段分别给：
+    //   res_state0→res_state1 = 采样器 + 两个 cbuffer 状态对象创建；
+    //   res_compile0→res_compile1 = D3DCompile/CreateShader（命中缓存则跳过编译）；
+    //   res_layer0→res_layer1 = 覆盖层 blend/rasterizer 状态对象。
+    // 段耗时 = 相邻两 tick 的累计 ms 差；探针默认关闭，生产零开销。
+    mnpStartupProbeTick("res_state0");
     D3D11_SAMPLER_DESC sd;
     memset(&sd, 0, sizeof(sd));
     sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -41,9 +47,14 @@ int build_resources(D3D11Backend* b) {
     const bool ok = SUCCEEDED(b->dev->CreateSamplerState(&sd, &b->samp)) &&
                     SUCCEEDED(b->dev->CreateBuffer(&cbd, nullptr, &b->cb)) &&
                     SUCCEEDED(b->dev->CreateBuffer(&sbd, nullptr, &b->sub_cb));
+    mnpStartupProbeTick("res_state1");
     dxbc_init(b);                       // 目录/开关在这里定，不进 compile_shaders 的计时
+    mnpStartupProbeTick("res_compile0");
     const bool ok2 = ok && compile_shaders(b);
+    mnpStartupProbeTick("res_compile1");
+    mnpStartupProbeTick("res_layer0");
     const bool ok_final = ok2 && (build_layer_state(b) == 0);
+    mnpStartupProbeTick("res_layer1");
     if (!ok_final) {
         MNP_LOGE_ERR("D3D11", "backend.resources_failed reason=shader_or_layer_state action=fallback_gl");
         b->failed = true;

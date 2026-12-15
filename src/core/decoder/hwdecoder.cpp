@@ -117,19 +117,6 @@ const char* hwBackendName(HwBackend backend) {
     }
 }
 
-bool isHwDeviceTypeAvailable(AVHWDeviceType type, const char* device) {
-    if (type == AV_HWDEVICE_TYPE_NONE) return false;
-
-    // Try to create a test device to verify driver/GPU availability.
-    AVBufferRef* test_ctx = nullptr;
-    int ret = av_hwdevice_ctx_create(&test_ctx, type, device, nullptr, 0);
-    if (ret == 0 && test_ctx) {
-        av_buffer_unref(&test_ctx);
-        return true;
-    }
-    return false;
-}
-
 unsigned d3d11DecoderSrvBindFlags() {
 #ifdef _WIN32
     // 0x200 = D3D11_BIND_DECODER，0x8 = D3D11_BIND_SHADER_RESOURCE
@@ -158,50 +145,6 @@ const AVCodecHWConfig* findHwConfig(const AVCodec* codec, AVHWDeviceType devType
         }
     }
     return nullptr;
-}
-
-AVFrame* transferFrameToCpu(AVFrame* hw_frame) {
-    if (!hw_frame) return nullptr;
-
-    // If it's already a CPU frame, no transfer needed.
-    if (!isHwPixelFormat((AVPixelFormat)hw_frame->format)) {
-        return nullptr;
-    }
-
-    // Allocate a CPU-side frame
-    AVFrame* cpu_frame = av_frame_alloc();
-    if (!cpu_frame) return nullptr;
-
-    // Determine the CPU format from the hw_frames_ctx
-    AVHWFramesContext* hw_frames_ctx = (AVHWFramesContext*)hw_frame->hw_frames_ctx->data;
-    enum AVPixelFormat cpu_format = hw_frames_ctx->sw_format;
-
-    cpu_frame->width  = hw_frame->width;
-    cpu_frame->height = hw_frame->height;
-    cpu_frame->format = cpu_format;
-
-    // Allocate buffers for the CPU frame
-    int ret = av_frame_get_buffer(cpu_frame, 0);
-    if (ret < 0) {
-        av_frame_free(&cpu_frame);
-        return nullptr;
-    }
-
-    // Copy metadata (PTS, duration, etc.)
-    ret = av_frame_copy_props(cpu_frame, hw_frame);
-    if (ret < 0) {
-        av_frame_free(&cpu_frame);
-        return nullptr;
-    }
-
-    // Transfer actual pixel data from HW to CPU
-    ret = av_hwframe_transfer_data(cpu_frame, hw_frame, 0);
-    if (ret < 0) {
-        av_frame_free(&cpu_frame);
-        return nullptr;
-    }
-
-    return cpu_frame;
 }
 
 }} // namespace jishi::core

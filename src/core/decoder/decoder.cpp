@@ -419,7 +419,6 @@ bool Decoder::init(int streamIndex, AVFormatContext* fmtCtx) {
     transfer_mode_ = 0;
     interop_available_ = false;
     passthrough_target_ = 2;
-    is_exhausted_ = false;
     last_pts_ = AV_NOPTS_VALUE;
     video_start_pts_ = 0;
     hw_adapter_name_.clear();
@@ -1443,7 +1442,6 @@ bool Decoder::flush() {
 
     avcodec_flush_buffers(codec_ctx_);
 
-    is_exhausted_ = false;
     last_pts_ = AV_NOPTS_VALUE;
     video_start_pts_ = 0;
 
