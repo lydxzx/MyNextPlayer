@@ -1153,6 +1153,10 @@ AVFrame* Decoder::transferHwFrame(AVFrame* hw_frame) {
 // 【解码路径可观测】解码侧适配器名（只查一次并缓存）
 // ─────────────────────────────────────────────────────
 const std::string& Decoder::hwAdapterName() {
+    // hw_adapter_name_ / hw_adapter_queried_ 是懒查缓存，可能被协商期主线程与
+    // 渲染/诊断线程并发读取；与 decode()/init() 同一把 codec_mutex_ 保护，
+    // 避免两线程同时懒查时缓存串写。返回 const& 调用方均立即拷贝，不在锁外持有。
+    std::lock_guard<std::mutex> lock(codec_mutex_);
     // CUDA 后端（Linux/嵌入式）没有 DXGI 可查：用当前 CUDA 上下文的
     // 设备名。上下文尚未就绪时返回空（不缓存），由上层下次再问或退回显示侧名字。
     if (active_hw_backend_ == HwBackend::CUDA && hw_adapter_name_.empty()) {

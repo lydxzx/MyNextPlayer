@@ -315,8 +315,12 @@ void WasapiAudioBackend::markDeviceLost(unsigned long hr, const char* what) {
 }
 
 void WasapiAudioBackend::renderLoop() {
-    // 渲染线程：WASAPI 要求每个使用 COM 的线程自行初始化
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    // 渲染线程：WASAPI 要求每个使用 COM 的线程自行初始化。
+    // 只有本线程自己成功初始化（S_OK/S_FALSE）才在退出时配对 CoUninitialize；
+    // RPC_E_CHANGED_MODE 表示套间已被别的组件以其他模式占用、本次未增计数，
+    // 此时 Uninit 会减掉别人的计数（拆掉宿主套间），必须跳过。
+    const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool com_owned = SUCCEEDED(com_hr);
 
     const UINT32 frame_bytes = static_cast<UINT32>(actual_channels_ * bytes_per_sample_);
     // 测试钩子：第 30 个缓冲伪造 AUDCLNT_E_DEVICE_INVALIDATED。
@@ -412,7 +416,8 @@ void WasapiAudioBackend::renderLoop() {
         }
     }
 
-    CoUninitialize();
+    // 仅配对本线程自己成功初始化的那次；CHANGED_MODE/失败路径不动别人的计数。
+    if (com_owned) CoUninitialize();
 }
 
 void WasapiAudioBackend::shutdownRenderThread() {

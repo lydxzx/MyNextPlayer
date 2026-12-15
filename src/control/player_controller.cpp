@@ -242,6 +242,9 @@ void PlayerController::pause() {
 }
 
 void PlayerController::stop() {
+    // 空管线：无可停之会话，幂等无操作（void 无错误通道；口径与 play()/pause()/
+    // seek() 的空守卫一致，不动 state_ 镜像）。生产路径管线恒非空，此守卫为防御收口。
+    if (!pipeline_) return;
     if (state_ != PlaybackState::STOPPED) {
         pipeline_->stopPlayback();
         state_ = PlaybackState::STOPPED;
@@ -281,12 +284,16 @@ void PlayerController::setVolume(int volume) {
     if (volume < 0) volume = 0;
     if (volume > 150) volume = 150;
     
+    // 镜像值归控制器自有：空管线下仍更新（queryState/getVolume/isMuted 读它）。
+    // 本类无 replacePipeline 入口，空管线不会再变非空，故不做待下发缓存。
     volume_ = volume;
     muted_ = false;
-    
-    // 通知 Pipeline 更新音量
-    pipeline_->setVolume(volume_);
-    
+
+    // 通知 Pipeline 更新音量（空管线静默跳过；OSD 由 showOsd 自带空守卫）
+    if (pipeline_) {
+        pipeline_->setVolume(volume_);
+    }
+
     // 显示 OSD
     showOsd("音量: " + std::to_string(volume_) + "%", 1000, 0);
 }
@@ -386,22 +393,24 @@ void PlayerController::mute() {
         muted_ = true;
         // 状态变化走日志体系（旧实现的 4 条 printf 是调试残留，绕过级别与限流）
         MNP_LOGI_ERR("Audio", "audio.mute muted=1 volume=0");
-        pipeline_->setVolume(0);
+        if (pipeline_) {
+            pipeline_->setVolume(0);
+            // 【关键修复】立即触发一次渲染，确保OSD立即显示
+            pipeline_->requestImmediateRender();
+        }
         showOsd("🔇 静音", 1000, 0);
-
-        // 【关键修复】立即触发一次渲染，确保OSD立即显示
-        pipeline_->requestImmediateRender();
     }
 }
 
 void PlayerController::unmute() {
     if (muted_) {
         muted_ = false;
-        pipeline_->setVolume(volume_);
+        if (pipeline_) {
+            pipeline_->setVolume(volume_);
+            // 【关键修复】立即触发一次渲染，确保OSD立即显示
+            pipeline_->requestImmediateRender();
+        }
         showOsd("🔊 音量: " + std::to_string(volume_) + "%", 1000, 0);
-        
-        // 【关键修复】立即触发一次渲染，确保OSD立即显示
-        pipeline_->requestImmediateRender();
     }
 }
 

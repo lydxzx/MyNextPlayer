@@ -716,6 +716,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_robust.cpp")
         src/core/subtitle/subtitle_track.cpp)
 endif()
 
+# M1-S1：PlayerController 空管线守卫回归（setVolume/mute/unmute/stop；engine 链 player_core）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_controller_null_pipeline.cpp")
+    mnp_add_test(test_controller_null_pipeline engine tests/test_controller_null_pipeline.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_controller_null_pipeline ${MNP_SUBTITLE_DEPS})
+endif()
+
 # Batch 7 ③：真实在跑的 SRT→ASS 转换路径（subtitle_renderer.cpp::srtToAssText）
 # 九类坏样本不崩/不越界/干净返回；engine 链 player_core，headless 不开设备。
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_to_ass_renderer.cpp")
