@@ -88,6 +88,7 @@ MnpKey keysymToMnpKey(KeySym ks) {
         case XK_semicolon: return MnpKey::Semicolon;
         case XK_quotedbl: return MnpKey::Quote;
         case XK_apostrophe: return MnpKey::Apostrophe;
+        case XK_grave: return MnpKey::Backquote;   // ` 对齐 Win32 OEM_3 / SDL_BACKQUOTE
         default: break;
     }
     // ~（XK_F1=0xffbe 连续）

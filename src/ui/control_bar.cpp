@@ -400,6 +400,16 @@ void ControlBar::noteSeekTarget(double t, long long now_ms) {
     pending_valid_ = true;
 }
 
+void ControlBar::resetSessionUi() {
+    // 上一片残留的 seek 目标不能顶住新片首帧时间；列表面板局部高亮随新列表重建。
+    pending_valid_ = false;
+    pending_time_ = 0.0;
+    pending_until_ms_ = 0;
+    hover_row_ = -1;
+    playlist_sel_ = -1;
+    dirty_ = true;
+}
+
 void ControlBar::paint(int win_w, int win_h, bool paused, double pos, double dur,
                        int volume, long long now_ms) {
     (void)win_w;

@@ -90,6 +90,10 @@ public:
     // 请求化通道（AsyncPipeline::seek → tickControlBar），故须公开。
     void noteSeekTarget(double t, long long now_ms);
 
+    // 换源会话复位：清掉上一片残留的 seek 目标先行态与列表面板局部高亮。
+    // 滚动起点不强制归零，交给 buildMenu 按新列表长度夹回合法范围。
+    void resetSessionUi();
+
     // 窗口 drawable 尺寸（物理像素）。控制条画在视频坐标系里，
     // 4K 片源在 1080p 窗口上坐标差 2.7~3 倍；UI 尺寸必须按物理像素定，
     // 否则 4K 下控制条只有 20 多像素高、字全糊。

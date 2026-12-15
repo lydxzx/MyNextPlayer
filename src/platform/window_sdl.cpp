@@ -9,6 +9,7 @@
 
 #include "platform/platform_window.h"
 #include "platform/window_common.h"
+#include "platform/key_map.h"
 #include "util/log.h"
 #if !defined(_WIN32)
 #include "platform/window_icon.h"
@@ -28,49 +29,8 @@ namespace jishi { namespace platform {
 
 namespace {
 
-// 键码翻译：SDL_Keycode → MnpKey（未修饰基础键码语义，与 X11 index-0 对齐）
-MnpKey sdlKeysymToMnpKey(SDL_Keycode ks) {
-    switch (ks) {
-        case SDLK_LEFT: return MnpKey::Left;
-        case SDLK_RIGHT: return MnpKey::Right;
-        case SDLK_UP: return MnpKey::Up;
-        case SDLK_DOWN: return MnpKey::Down;
-        case SDLK_SPACE: return MnpKey::Space;
-        case SDLK_ESCAPE: return MnpKey::Escape;
-        case SDLK_TAB: return MnpKey::Tab;
-        case SDLK_BACKSPACE: return MnpKey::Backspace;
-        case SDLK_RETURN: return MnpKey::Enter;
-        case SDLK_HOME: return MnpKey::Home;
-        case SDLK_END: return MnpKey::End;
-        case SDLK_INSERT: return MnpKey::Insert;
-        case SDLK_DELETE: return MnpKey::Delete;
-        case SDLK_PAGEUP: return MnpKey::PageUp;
-        case SDLK_PAGEDOWN: return MnpKey::PageDown;
-        case SDLK_LEFTBRACKET: return MnpKey::LeftBracket;
-        case SDLK_RIGHTBRACKET: return MnpKey::RightBracket;
-        case SDLK_PERIOD: return MnpKey::Period;
-        case SDLK_COMMA: return MnpKey::Comma;
-        case SDLK_MINUS: return MnpKey::Minus;
-        case SDLK_PLUS: return MnpKey::Plus;
-        case SDLK_EQUALS: return MnpKey::Equals;
-        case SDLK_SLASH: return MnpKey::Slash;
-        case SDLK_BACKSLASH: return MnpKey::Backslash;
-        case SDLK_SEMICOLON: return MnpKey::Semicolon;
-        case SDLK_QUOTE: return MnpKey::Quote;
-        case SDLK_HASH: return MnpKey::Hash;
-        default: break;
-    }
-    if (ks >= SDLK_F1 && ks <= SDLK_F12) {
-        return static_cast<MnpKey>(static_cast<int>(MnpKey::F1) + (ks - SDLK_F1));
-    }
-    if (ks >= SDLK_a && ks <= SDLK_z) {
-        return static_cast<MnpKey>(static_cast<int>(MnpKey::A) + (ks - SDLK_a));
-    }
-    if (ks >= SDLK_0 && ks <= SDLK_9) {
-        return static_cast<MnpKey>(static_cast<int>(MnpKey::Num0) + (ks - SDLK_0));
-    }
-    return MnpKey::Unknown;
-}
+// 键码翻译：SDL_Keycode → MnpKey（共用 key_map.h 同一张语义表，与 X11/Win32 对齐）
+using jishi::platform::sdlKeyToMnpKey;
 
 // SDL 事件 → MnpEvent 翻译（三后端统一语义）
 bool translateSdlEvent(const SDL_Event& ev, MnpEvent& out) {
@@ -110,7 +70,7 @@ bool translateSdlEvent(const SDL_Event& ev, MnpEvent& out) {
             }
         case SDL_KEYDOWN:
         case SDL_KEYUP: {
-            MnpKey k = sdlKeysymToMnpKey(ev.key.keysym.sym);
+            MnpKey k = sdlKeyToMnpKey(ev.key.keysym.sym);
             if (k == MnpKey::Unknown) return false;  // 未知键不上抛（与 X11 对齐）
             out.type = (ev.type == SDL_KEYDOWN) ? MnpEventType::KeyDown
                                                 : MnpEventType::KeyUp;

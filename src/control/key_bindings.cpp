@@ -40,7 +40,8 @@ const KeyNameEntry kKeyNames[] = {
     {"PLUS", MnpKey::Plus}, {"EQUALS", MnpKey::Equals}, {"=", MnpKey::Equals},
     {"SLASH", MnpKey::Slash}, {"/", MnpKey::Slash},
     {"BACKSLASH", MnpKey::Backslash}, {"SEMICOLON", MnpKey::Semicolon},
-    {"QUOTE", MnpKey::Quote}, {"APOSTROPHE", MnpKey::Apostrophe}
+    {"QUOTE", MnpKey::Quote}, {"APOSTROPHE", MnpKey::Apostrophe},
+    {"BACKQUOTE", MnpKey::Backquote}, {"`", MnpKey::Backquote}
 };
 
 struct CmdEntry { const char* name; KeyAction action; };
@@ -173,6 +174,14 @@ bool KeyBindings::load(const std::string& path) {
             MNP_LOGW_ERR("Input", "binding.ignored key=%s cmd=%s",
                          key_name.c_str(), cmd.c_str());
             continue;
+        }
+        // 重复绑定：保留既有 last-wins 语义（不反转优先级，避免破坏有意重绑），
+        // 但同一键已绑到不同命令时打一条可见冲突告警（走既有 Input 日志通道）。
+        auto it = map_.find(key);
+        if (it != map_.end() && it->second != act) {
+            MNP_LOGW_ERR("Input", "binding.conflict key=%s old_cmd=%d new_cmd=%d",
+                         key_name.c_str(), static_cast<int>(it->second),
+                         static_cast<int>(act));
         }
         map_[key] = act;
         bound++;

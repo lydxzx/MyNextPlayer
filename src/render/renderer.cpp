@@ -32,6 +32,7 @@ extern "C" {
 }
 
 #include "../core/decoder/cuda_gfx.h"
+#include "platform/key_map.h"   // SW 兜底 SDL keysym → MnpKey 同表翻译
 #ifndef _WIN32
 #include "../video/out/vaapi_egl.h"   // 【VAAPI 零拷贝】DRM_PRIME → EGLImage → GL 纹理
 #endif
@@ -1241,33 +1242,9 @@ bool Renderer::pollWindowEvent(jishi::platform::MnpEvent& ev) {
             case SDL_KEYDOWN:
             case SDL_KEYUP: {
                 SDL_Keycode sym = sdl_ev.key.keysym.sym;
-                jishi::platform::MnpKey k = jishi::platform::MnpKey::Unknown;
-                if (sym >= SDLK_F1 && sym <= SDLK_F12) {
-                    k = (jishi::platform::MnpKey)((int)jishi::platform::MnpKey::F1 +
-                                                  (sym - SDLK_F1));
-                } else if (sym >= SDLK_a && sym <= SDLK_z) {
-                    k = (jishi::platform::MnpKey)((int)jishi::platform::MnpKey::A +
-                                                  (sym - SDLK_a));
-                } else if (sym >= SDLK_0 && sym <= SDLK_9) {
-                    k = (jishi::platform::MnpKey)((int)jishi::platform::MnpKey::Num0 +
-                                                  (sym - SDLK_0));
-                } else {
-                    switch (sym) {
-                        case SDLK_LEFT: k = jishi::platform::MnpKey::Left; break;
-                        case SDLK_RIGHT: k = jishi::platform::MnpKey::Right; break;
-                        case SDLK_UP: k = jishi::platform::MnpKey::Up; break;
-                        case SDLK_DOWN: k = jishi::platform::MnpKey::Down; break;
-                        case SDLK_SPACE: k = jishi::platform::MnpKey::Space; break;
-                        case SDLK_ESCAPE: k = jishi::platform::MnpKey::Escape; break;
-                        case SDLK_PAGEDOWN: k = jishi::platform::MnpKey::PageDown; break;
-                        case SDLK_PAGEUP: k = jishi::platform::MnpKey::PageUp; break;
-                        case SDLK_PERIOD: k = jishi::platform::MnpKey::Period; break;
-                        case SDLK_LEFTBRACKET: k = jishi::platform::MnpKey::LeftBracket; break;
-                        case SDLK_RIGHTBRACKET: k = jishi::platform::MnpKey::RightBracket; break;
-                        case SDLK_HASH: k = jishi::platform::MnpKey::Hash; break;
-                        default: break;
-                    }
-                }
+                // 与 window_sdl.cpp 共用 key_map.h 同一张语义表，SW 兜底不再自留子集。
+                jishi::platform::MnpKey k =
+                    jishi::platform::sdlKeyToMnpKey(sym);
                 if (k == jishi::platform::MnpKey::Unknown) break;
                 ev.type = (sdl_ev.type == SDL_KEYDOWN)
                               ? jishi::platform::MnpEventType::KeyDown

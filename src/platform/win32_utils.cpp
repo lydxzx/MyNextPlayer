@@ -78,11 +78,16 @@ MnpKey vkToMnpKey(WPARAM key) {
         case VK_OEM_PERIOD: return MnpKey::Period;
         case VK_OEM_COMMA: return MnpKey::Comma;
         case VK_OEM_MINUS: return MnpKey::Minus;
+        // VK_OEM_PLUS(0xBB) 物理就是顶排 `=/+` 键（不是小键盘加号），映射 Equals；
+        // 小键盘加号只来自 VK_ADD(0x6B) → Plus。
         case VK_OEM_PLUS: return MnpKey::Equals;
         case VK_OEM_2: return MnpKey::Slash;
         case VK_OEM_5: return MnpKey::Backslash;
         case VK_OEM_1: return MnpKey::Semicolon;
         case VK_OEM_7: return MnpKey::Apostrophe;
+        case VK_OEM_3: return MnpKey::Backquote;    // ` ~
+        case VK_OEM_102: return MnpKey::Backslash; // ISO 102 键（\ |）
+        case VK_ADD: return MnpKey::Plus;          // 小键盘 +
         default: break;
     }
     if (key >= VK_F1 && key <= VK_F12) {

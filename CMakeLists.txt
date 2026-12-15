@@ -717,6 +717,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_thread_factory.cpp")
     mnp_add_test(test_thread_factory logic tests/test_thread_factory.cpp)
 endif()
 
+# P2-S4 / P3-S1：Win32 VK 与 SDL keysym → MnpKey 同表映射对照（Win32 TU 仅 Windows 可编）
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_map.cpp")
+    mnp_add_test(test_key_map logic tests/test_key_map.cpp
+        src/platform/win32_utils.cpp)
+    target_link_libraries(test_key_map user32)
+endif()
+
+# M1-S3：键位绑定规则（重复绑定 last-wins；未知键/命令忽略）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_keybind_rules.cpp")
+    mnp_add_test(test_keybind_rules logic tests/test_keybind_rules.cpp
+        src/control/key_bindings.cpp)
+endif()
+
 # Batch 6 ③：INI 配置写入→回读→逐字节相等（= ; # 空格 \n 中文 4KB）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_config_roundtrip.cpp")
     mnp_add_test(test_config_roundtrip logic tests/test_config_roundtrip.cpp

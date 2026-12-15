@@ -72,6 +72,8 @@ public:
         control_bar_.clearPreview();
         // 换源兜底：上一场若留有未正常松手的拖动/滚动条拖拽态，不带进新片。
         control_bar_.resetInteraction();
+        // 清掉上一片残留的 seek 目标先行态与列表面板局部高亮。
+        control_bar_.resetSessionUi();
         preview_was_dragging_ = false;
         track_push_ms_ = 0;
         playlist_push_ms_ = 0;
