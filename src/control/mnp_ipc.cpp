@@ -216,7 +216,8 @@ std::string IpcServer::handleLine(const std::string& line) {
         std::string key = line.substr(6);
         char buf[256];
         int n = mnp_ctl_get_state(mnp_ctl_default(), key.c_str(), buf, sizeof(buf));
-        return n > 0 ? std::string(buf) : "ERR unknown";
+        // 提供者路径可能不写结尾 0：按返回长度构造，不靠 NUL 结束符读
+        return n > 0 ? std::string(buf, static_cast<size_t>(n)) : "ERR unknown";
     }
     if (line.rfind("set ", 0) == 0) {
         size_t sp = line.find(' ', 4);

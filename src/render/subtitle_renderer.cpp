@@ -1,4 +1,5 @@
 #include "subtitle_renderer.h"
+#include "render/subtitle_color.h"
 #include "core/config/mnp_env.h"
 #include "util/log.h"
 #include "util/thread_factory.h"
@@ -357,25 +358,8 @@ std::string srtToAss(const std::string& srt) {
 }
 
 // ---------------------------------------------------------------------------
-// 字幕样式覆盖
+// 字幕样式覆盖（颜色解析见 render/subtitle_color.h）
 // ---------------------------------------------------------------------------
-// 解析颜色："RRGGBB" → ASS &H00BBGGRR；"&HAABBGGRR" 原生透传。失败返回 false
-static bool parseSubtitleColor(const std::string& in, uint32_t& out) {
-    if (in.empty()) return false;
-    if (in[0] == '&' && in.size() >= 8) {  // 原生 ASS 透传（跳过 '&'）
-        unsigned v = 0;
-        if (sscanf(in.c_str() + 1, "%x", &v) == 1) {
-            out = v;
-            return true;
-        }
-        return false;
-    }
-    if (in.size() != 6) return false;
-    unsigned r = 0, g = 0, b = 0;
-    if (sscanf(in.c_str(), "%2x%2x%2x", &r, &g, &b) != 3) return false;
-    out = 0x00000000u | (b << 16) | (g << 8) | r;  // A=0（不透明）
-    return true;
-}
 
 }  // namespace
 
