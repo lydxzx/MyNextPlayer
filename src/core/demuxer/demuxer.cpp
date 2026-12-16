@@ -1,5 +1,6 @@
 #include "demuxer.h"
 
+#include "url_parse.h"                // 严格端口后缀解析（空/非数字/越界判非法）
 #include "common/mnp_open_policy.h"   // 协议白名单唯一出处（顶层 + 嵌套）
 #include "util/log.h"
 
@@ -137,14 +138,16 @@ bool Demuxer::parseHttpHost(const std::string& url, std::string* host, int* port
         if (port) {
             *port = default_port;
             if (ce + 1 < authority.size() && authority[ce + 1] == ':') {
-                *port = std::atoi(authority.c_str() + ce + 2);
+                if (!parseHttpPortSuffix(authority.substr(ce + 2), port)) return false;
             }
         }
     } else {
         size_t c = authority.rfind(':');
         if (c != std::string::npos) {
             if (host) *host = authority.substr(0, c);
-            if (port) *port = std::atoi(authority.c_str() + c + 1);
+            if (port) {
+                if (!parseHttpPortSuffix(authority.substr(c + 1), port)) return false;
+            }
         } else {
             if (host) *host = authority;
             if (port) *port = default_port;

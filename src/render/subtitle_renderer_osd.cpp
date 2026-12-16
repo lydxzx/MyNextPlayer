@@ -1024,8 +1024,11 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
     int bitmap_width = video_width;
     int bitmap_height = statusBarHeight();
     
-    int buffer_size = bitmap_width * bitmap_height * 4;
-    if (!ensureOsdBitmapCapacity((size_t)buffer_size)) {
+    // 容量/下标按 size_t 计算：宽高为 int，极端超宽窗口下 int 乘积可能回绕；
+    // 现实上限内新旧口径数值一致（size_t 提升后乘法按无符号 64 位完成）。
+    const size_t buffer_size =
+        (size_t)bitmap_width * (size_t)bitmap_height * 4;
+    if (!ensureOsdBitmapCapacity(buffer_size)) {
         osd_bitmap_width_ = 0;
         osd_bitmap_height_ = 0;
         return;
@@ -1035,7 +1038,7 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
     // 2. 绘制状态栏背景（半透明黑色）
     for (int y = 0; y < bitmap_height; y++) {
         for (int x = 0; x < bitmap_width; x++) {
-            int idx = (y * bitmap_width + x) * 4;
+            const size_t idx = ((size_t)y * bitmap_width + x) * 4;
             dst[idx + 0] = 0;
             dst[idx + 1] = 0;
             dst[idx + 2] = 0;

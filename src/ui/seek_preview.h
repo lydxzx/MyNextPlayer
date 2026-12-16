@@ -44,6 +44,9 @@ public:
     bool enabled() const;
     // 诊断/测试用：工作线程当前是否空闲（无请求在处理）
     bool idleForTest() const;
+    // 诊断/测试用：当前是否挂着待处理请求 / 代次是否被 clear() 收口（U1-S4）
+    bool hasReqForTest() const;
+    bool clearedForTest() const;
 
 private:
     struct Impl;

@@ -787,6 +787,10 @@ mnp_add_test(test_seek_state logic tests/test_seek_state.cpp
     src/pipeline/seek_coordinator.cpp)
 # 直播起播对齐决策：δ 的容差/方向/纪元差边界（现场 143~395ms）
 mnp_add_test(test_live_start_align logic tests/test_live_start_align.cpp)
+# C3-S8：http(s) 端口后缀严格解析（空/非数字/0/负数/越界判非法，纯头文件）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_url_port_parse.cpp")
+    mnp_add_test(test_url_port_parse logic tests/test_url_port_parse.cpp)
+endif()
 mnp_add_test(test_hw_fallback logic tests/test_hw_fallback.cpp) # HW 回退决策
 mnp_add_test(test_deferred_fallback_packet logic tests/test_deferred_fallback_packet.cpp)
 if(NOT WIN32)

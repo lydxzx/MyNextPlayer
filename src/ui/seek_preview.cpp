@@ -64,6 +64,9 @@ struct SeekPreview::Impl {
     bool has_req = false;
     double req_time = 0.0;
     unsigned long long req_gen = 0;
+    // 本次代次由 clear()/setSource() 收口（无新请求）：在途解码返回走 stale 分支时
+    // 不得再把 has_req 重新拉起，避免为已收口的目标多解一次；下一次 request() 复位。
+    bool cleared = false;
 
     bool have_result = false;
     unsigned long long delivered_gen = 0;
@@ -285,7 +288,7 @@ struct SeekPreview::Impl {
                     result.time = target;
                     have_result = true;
                     (void)gen;
-                } else {
+                } else if (!cleared) {
                     has_req = true;   // 立即为最新目标再解一次
                 }
             }
@@ -318,6 +321,16 @@ bool SeekPreview::idleForTest() const {
     return impl_->inflight.load(std::memory_order_relaxed) == 0;
 }
 
+bool SeekPreview::hasReqForTest() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->has_req;
+}
+
+bool SeekPreview::clearedForTest() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->cleared;
+}
+
 bool SeekPreview::enabled() const {
     std::lock_guard<std::mutex> lk(impl_->mu);
     return previewEnabled() && isLocalPath(impl_->source) && !impl_->source.empty();
@@ -330,6 +343,7 @@ void SeekPreview::setSource(const std::string& path) {
     impl_->has_req = false;
     impl_->have_result = false;
     ++impl_->req_gen;
+    impl_->cleared = true;
     // 换源：打断旧源上可能正在阻塞的 open/read（新请求开始时会清掉标记）。
     impl_->abort_req.store(true, std::memory_order_relaxed);
     impl_->ensureThread();
@@ -343,6 +357,7 @@ void SeekPreview::request(double seconds) {
     if (impl_->has_req && std::fabs(seconds - impl_->req_time) < 0.05) return;
     impl_->req_time = seconds;
     impl_->has_req = true;
+    impl_->cleared = false;
     ++impl_->req_gen;
     impl_->ensureThread();
     impl_->cv.notify_all();
@@ -353,6 +368,7 @@ void SeekPreview::clear() {
     impl_->has_req = false;
     impl_->have_result = false;
     ++impl_->req_gen;
+    impl_->cleared = true;
 }
 
 bool SeekPreview::fetch(PreviewImage* out) {
