@@ -15,7 +15,8 @@ typedef struct {
 
 // 初始化 GPU 渲染器
 // backend: "gl"/"opengl"、"vk"/"vulkan"、"d3d11"/"direct3d11"；
-// gl_host = MnpGlHost*（src/platform/mnp_gl_host.h，D3D11 后端不使用该宿主包）
+// gl_host = MnpGlHost*（src/platform/mnp_gl_host.h）：GL 用整个宿主包；
+// D3D11/VK 只读 host->native_handle（VK 另经 get_drawable_size 取尺寸）
 int gpu_renderer_init(GpuRenderer* renderer, const char* backend,
                       void* gl_host, int width, int height);
 

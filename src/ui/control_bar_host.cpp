@@ -3,8 +3,6 @@
 // 调用时序不变。线程归属不变：tick 只被渲染线程调。
 #include "ui/control_bar_host.h"
 
-#include <ctime>
-
 #include "util/log.h"   // MNP_LOGD_STREAM_OUT
 
 namespace jishi {

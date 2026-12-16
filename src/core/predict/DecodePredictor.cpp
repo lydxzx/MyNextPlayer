@@ -1,8 +1,6 @@
 #include "DecodePredictor.h"
 #include <cmath>
 #include <algorithm>
-#include <iostream>
-#include <cstring>
 
 extern "C" {
 #include <libavutil/avutil.h>

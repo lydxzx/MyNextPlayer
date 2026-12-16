@@ -11,7 +11,7 @@ enum DiagCode {
     kSeekReq = 1,      // d1=目标(意图) d2=前一次落点 d3=世代
     kSeekLanding = 2,  // d1=请求目标 d2=真实落点 d3=偏差
     kPresent = 3,      // i1=renders i2=backlog d1=上屏pts d2=视频钟 d3=队列深度
-    kAudioSample = 4,  // i1=valid<<0|running<<1|devlost<<2 d1=音频钟 d2=锚点 d3=PCM字节
+    kAudioSample = 4,  // i1=valid<<0|running<<1|devlost<<2|underrun<<3（underrun 仅 note_audio_fill 路径置位） d1=音频钟 d2=锚点 d3=PCM字节
     kGateArm = 5,      // d1=锚点 d2=落点 d3=视频钟
     kGateRelease = 6,  // i1=原因(0=正常 1=看门狗 2=超时 3=重试改锚 4=重试降级)
                        // d1=锚点 d2=落点 d3=锚点−落点

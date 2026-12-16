@@ -1,7 +1,6 @@
 #include "srt_parser.h"
 #include <fstream>
 #include <sstream>
-#include <algorithm>
 #include <cctype>
 #include <iostream>
 

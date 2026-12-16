@@ -28,6 +28,13 @@ namespace jishi { namespace pipeline {
 
 // 与 async_pipeline.cpp 同源：音频设备时钟"停走"判定窗口。
 static constexpr long long kAudioClockStallMs = 200;
+// 起播瞬态时间域窗口：设备 start 后尚未稳定交付样本的这段时间，停走守卫不外推。
+// 仅 audioClockWithStallGuard 单点使用，不进 sync_windows.h（无跨函数复用）。
+static constexpr long long kAclkStartupTransientMs = 1200;
+// 尚未出声值域判据：prev/rel 都接近 0 时按设备原文返回，不外推。
+static constexpr double kAclkNearZeroS = 0.05;
+// 回跳下跳容差：rel 比 prev 低出该幅度才判时钟回退；与上条近零值判据语义不同，不共用。
+static constexpr double kAclkJumpBackToleranceS = 0.05;
 
 bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
                                     uint64_t landing_gen) {
@@ -633,19 +640,19 @@ double AsyncPipeline::audioClockWithStallGuard(double rel) const {
         // 266ms ⇒ avdiff 恒 -0.2s ⇒ 渲染端为追钟每帧丢一帧，画面 15fps
         // 且永不收敛）。两种判据都拦：值域（尚未出声）+ 时间域（起播 1.2s 内）。
         const long long since_start = audio_output_.msSinceStart();
-        if (since_start >= 0 && since_start < 1200) {
+        if (since_start >= 0 && since_start < kAclkStartupTransientMs) {
             aclk_.last_rel.store(rel, std::memory_order_relaxed);
             aclk_.last_ms.store(now_ms, std::memory_order_relaxed);
             aclk_.stalled.store(false, std::memory_order_relaxed);
             return rel;
         }
-        if (prev < 0.05 && rel < 0.05) {
+        if (prev < kAclkNearZeroS && rel < kAclkNearZeroS) {
             aclk_.last_rel.store(rel, std::memory_order_relaxed);
             aclk_.last_ms.store(now_ms, std::memory_order_relaxed);
             aclk_.stalled.store(false, std::memory_order_relaxed);
             return rel;
         }
-        if (prev < 0.0 || rel > prev + 1e-6 || rel < prev - 0.05) {
+        if (prev < 0.0 || rel > prev + 1e-6 || rel < prev - kAclkJumpBackToleranceS) {
             aclk_.last_rel.store(rel, std::memory_order_relaxed);
             aclk_.last_ms.store(now_ms, std::memory_order_relaxed);
             aclk_.stalled.store(false, std::memory_order_relaxed);
