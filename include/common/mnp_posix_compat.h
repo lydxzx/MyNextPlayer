@@ -42,7 +42,7 @@
 #define PATH_MAX 4096
 #endif
 
-static int mnp_setenv(const char* name, const char* value, int overwrite) {
+static inline int mnp_setenv(const char* name, const char* value, int overwrite) {
     if (!name || !value) return -1;
     if (!overwrite && getenv(name)) return 0;   // POSIX：不覆盖时保留原值
     size_t need = strlen(name) + strlen(value) + 2;
@@ -55,7 +55,7 @@ static int mnp_setenv(const char* name, const char* value, int overwrite) {
     return rc;
 }
 
-static int mnp_unsetenv(const char* name) {
+static inline int mnp_unsetenv(const char* name) {
     if (!name) return -1;
     size_t need = strlen(name) + 2;
     char stackbuf[256];
@@ -71,7 +71,7 @@ static int mnp_unsetenv(const char* name) {
 // 在路径不存在时返回 NULL——测试正是拿这个返回值"逐个候选字体路径，能解析才
 // 继续"，少了这层校验判据就变松（不存在的候选会被当成有效路径放过去）。
 // 注：仍不解析符号链接（Windows 侧极少依赖该语义），差异如实记在这儿。
-static char* mnp_realpath(const char* path, char* resolved) {
+static inline char* mnp_realpath(const char* path, char* resolved) {
     if (!path || !resolved) return NULL;
     if (_access(path, R_OK) != 0) return NULL;
     return _fullpath(resolved, path, PATH_MAX) ? resolved : NULL;

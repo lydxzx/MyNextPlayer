@@ -21,7 +21,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 
-static const char* mnp_home_dir(void) {
+static inline const char* mnp_home_dir(void) {
 #ifdef _WIN32
     const char* h = getenv("USERPROFILE");
     if (!h || !*h) h = getenv("HOME");
@@ -39,7 +39,7 @@ static const char* mnp_home_dir(void) {
 //   Windows：TEMP → TMP → "."（GETENV 静态存储指针，不分配）；
 //   POSIX  ："/tmp"（与旧行为逐字一致，不引入 TMPDIR，避免 chroot 内行为漂移）。
 // 返回值可直接拼 "文件名"，**不带**结尾分隔符。
-static const char* mnp_temp_dir(void) {
+static inline const char* mnp_temp_dir(void) {
 #ifdef _WIN32
     const char* t = getenv("TEMP");
     if (!t || !*t) t = getenv("TMP");

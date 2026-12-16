@@ -418,6 +418,9 @@ int mnp_media_add_titled(MnpMediaList* list, const char* url,
     }
     auto* im = impl_of(list);
     std::lock_guard<std::mutex> lk(im->mu);
+    // 写侧上限与解析器 kPlaylistMaxEntries 对齐：满 10 万条拒绝追加，避免
+    // "能写进去但读不回来"的持久化裂缝。
+    if (im->items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_STATE;
     im->items.push_back({u, t});
     return static_cast<int>(im->items.size() - 1);
 }
@@ -487,6 +490,8 @@ int mnp_media_insert(MnpMediaList* list, int index, const char* url) {
     if (index < 0 || index > static_cast<int>(im->items.size())) {
         return MNP_MEDIA_ERR_RANGE;
     }
+    // 插入同样让条数 +1：满 10 万条拒绝，口径与追加一致。
+    if (im->items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_STATE;
     im->items.insert(im->items.begin() + index, MediaEntry{u, {}});
     if (im->current >= 0 && index <= im->current) {
         ++im->current;  // 保持原当前项身份

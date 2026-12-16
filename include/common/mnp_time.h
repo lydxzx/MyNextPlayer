@@ -52,7 +52,7 @@ extern "C" {
 // 无溢出。精度毫秒级——对本项目的全部消费方（OSD 过期 2000ms、
 // 统计/FPS 窗口 500ms、冷启动分段计时）完全够用；音画同步走的是
 // 媒体时钟（AVFrame PTS）与音频设备时钟，不依赖本函数。
-static void mnp_monotonic_now(struct timespec* ts) {
+static inline void mnp_monotonic_now(struct timespec* ts) {
     unsigned long long ms = GetTickCount64();
     ts->tv_sec  = (time_t)(ms / 1000ULL);
     ts->tv_nsec = (long)((ms % 1000ULL) * 1000000ULL);

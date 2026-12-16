@@ -802,6 +802,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_port_parse.cpp")
     mnp_add_test(test_media_port_parse logic tests/test_media_port_parse.cpp)
 endif()
+# MED-10：accept 连续失败退避时长纯函数（纯头文件，不挂 socket）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_accept_backoff.cpp")
+    mnp_add_test(test_media_accept_backoff logic tests/test_media_accept_backoff.cpp)
+endif()
 mnp_add_test(test_hw_fallback logic tests/test_hw_fallback.cpp) # HW 回退决策
 mnp_add_test(test_deferred_fallback_packet logic tests/test_deferred_fallback_packet.cpp)
 if(NOT WIN32)

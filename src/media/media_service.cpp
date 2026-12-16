@@ -2,6 +2,7 @@
 // 媒体层不依赖内核/FFmpeg/GL；宿主（Qt/C#/脚本）只发文本命令，拿回列表状态。
 #include "media/mnp_media.h"
 #include "media/port_parse.h"
+#include "media/accept_backoff.h"
 #include "core/config/mnp_env.h"
 #include "util/log.h"
 
@@ -36,6 +37,16 @@ void closeSocket(int fd) {
     closesocket((SOCKET)fd);
 #else
     ::close(fd);
+#endif
+}
+
+// 毫秒级睡眠：Windows Sleep；POSIX usleep（微秒）。只用于 accept 失败退避，
+// 不引入线程/并发。
+void sleepMs(int ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    usleep(static_cast<useconds_t>(ms) * 1000u);
 #endif
 }
 
@@ -396,9 +407,17 @@ int main(int argc, char** argv) {
                  mnp_media_count(list));
 
     bool running = true;
+    int acceptFailures = 0;
     while (running) {
         int client = (int)accept(server, nullptr, nullptr);
-        if (client == (int)MNP_INVALID_SOCKET) continue;
+        if (client == (int)MNP_INVALID_SOCKET) {
+            // 忙等退避：连续失败按指数退避睡眠（封顶 100ms），避免 accept 瞬时
+            // 失败时占满 CPU；不引入额外线程。
+            sleepMs(mnp_media::acceptBackoffMs(acceptFailures));
+            ++acceptFailures;
+            continue;
+        }
+        acceptFailures = 0;
         std::string pending;
         char chunk[4096];
         bool client_open = true;
