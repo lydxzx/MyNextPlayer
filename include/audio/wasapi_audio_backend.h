@@ -25,6 +25,7 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace jishi {
 namespace audio {

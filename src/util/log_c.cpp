@@ -8,7 +8,7 @@
 
 extern "C" void mnp_log_emit_c(int level, int sink, const char* tag,
                                const char* fmt, ...) {
-    if (level < 0 || level > 3 || !tag || !fmt) return;
+    if (level < 0 || level > 3 || sink < 0 || sink > 1 || !tag || !fmt) return;
     va_list ap;
     va_start(ap, fmt);
     jishi::log::emitV(static_cast<jishi::log::Level>(level),

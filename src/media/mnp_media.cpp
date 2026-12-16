@@ -8,10 +8,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -157,6 +157,25 @@ void restore_current(MnpMediaListImpl& im, const std::string& want) {
 std::string trim_cr(std::string s) {
     if (!s.empty() && s.back() == '\r') s.pop_back();
     return s;
+}
+
+// 解析历史位置行：必须整串是合法数字（拒绝尾随垃圾如 "42.5abc"、"12 34"），
+// 前/尾随空白容忍。成功填 out 返 true；无法解析返 false（按无历史回退）。
+bool parse_history_position(const std::string& line, double& out) {
+    size_t b = 0;
+    size_t e = line.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(line[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(line[e - 1]))) --e;
+    if (b == e) return false;
+    const char* start = line.c_str() + b;
+    char* end = nullptr;
+    const double v = std::strtod(start, &end);
+    if (end == start) return false;                 // 开头无数字
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0') return false;                 // 尾随垃圾
+    if (!std::isfinite(v)) return false;
+    out = v;
+    return true;
 }
 
 // 去掉行首尾空白（含制表符与行尾 CR）。真实清单里常见缩进，缩进不能算进路径。
@@ -319,17 +338,32 @@ struct MnpMediaHistoryImpl {
 };
 
 struct MnpMediaCoordinatorImpl {
-    std::mutex mu;
     MnpMediaList* list = nullptr;
     MnpMediaPlayFn play = nullptr;
     void* user = nullptr;
 };
 
+// 协调器取 URL 的栈缓冲（留 1 字节 '\0'）。URL 超出可写长度时直接报错，
+// 不能交给 copy_out 静默截断后再把半截地址喂给播放回调。
+constexpr size_t kCoordUrlBuf = 65536;
+
 int coord_play_index(MnpMediaCoordinatorImpl* c, int index) {
     if (!c || !c->list || !c->play) return MNP_MEDIA_ERR_INVALID;
-    char url[65536];
-    const int n = mnp_media_get(c->list, index, url, sizeof(url));
-    if (n <= 0) return MNP_MEDIA_ERR_STATE;
+    std::string entry_url;
+    {
+        auto* im = impl_of(c->list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        if (index < 0 || index >= static_cast<int>(im->items.size())) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        entry_url = im->items[index].url;
+        if (entry_url.size() >= kCoordUrlBuf) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+    }
+    char url[kCoordUrlBuf];
+    std::memcpy(url, entry_url.data(), entry_url.size());
+    url[entry_url.size()] = '\0';
     return c->play(c->user, url);
 }
 
@@ -400,11 +434,12 @@ int mnp_media_load_m3u(MnpMediaList* list, const char* path) {
 int mnp_media_is_playlist_file(const char* path) {
     if (!path || !path[0]) return 0;
     const std::string p(path);
-    // 网络清单（HLS/DASH）不是本地 .m3u 播放列表：
+    // 网络清单（HLS/DASH/UDP/RTP/RTSP/MMS）不是本地 .m3u 播放列表：
     // 旧逻辑按扩展名把 http(s)://…/master.m3u8 判成本地清单，
     // mnp_media_load_m3u 用本地文件路径打开必然失败 → "No media file provided"。
     // URL 交给媒体层（AsyncPipeline 会先抓 master、再选 variant 给 lavf）。
-    if (p.rfind("http://", 0) == 0 || p.rfind("https://", 0) == 0) return 0;
+    // 口径与解析侧 has_url_scheme 一致，不再只拒 http/https。
+    if (has_url_scheme(p)) return 0;
     // 只看内容：扩展名不参与判定，.txt 与 .m3u 的判定结果必须一致。
     return looks_like_playlist(p) ? 1 : 0;
 }
@@ -728,14 +763,16 @@ int mnp_media_load(MnpMediaList* list, const char* path) {
     std::string line;
     while (std::getline(f, line)) {
         line = trim_cr(line);
-        if (line.empty()) continue;
         if (!v2) {
-            items.push_back({line, {}});
+            if (!line.empty()) items.push_back({line, {}});
             continue;
         }
+        // V2 成对：URL 行 + 标题行。URL 行为空时也要把成对标题行读掉，
+        // 否则标题行被当成下一条 URL、后续条目整体串位；成对标题缺失即文件结束。
         std::string title;
-        if (!std::getline(f, title)) title.clear();
-        items.push_back({line, trim_cr(title)});
+        if (!std::getline(f, title)) break;
+        title = trim_cr(title);
+        if (!line.empty()) items.push_back({line, title});
     }
     if (current < 0 || current >= static_cast<int>(items.size())) {
         current = -1;
@@ -764,14 +801,15 @@ MnpMediaHistory* mnp_media_history_create(const char* path) {
         header = trim_cr(header);
         pos_line = trim_cr(pos_line);
         url = trim_cr(url);
-        if (header == "MNP_HISTORY_V1" && !url.empty()) {
-            try {
-                const double pos = std::stod(pos_line);
-                h->pos = std::isfinite(pos) && pos > 0.0 ? pos : 0.0;
-                h->url = url;
-            } catch (...) {
-                // 坏文件按"没有历史"处理，不阻断播放
-            }
+        // V1 线格式兼容两种位置行：带 `position=` 前缀（新写法）与裸数字（旧文件）；
+        // 两种都走完整串校验，坏格式按"没有历史"处理，不阻断播放。
+        std::string body = pos_line;
+        if (pos_line.rfind("position=", 0) == 0) body = pos_line.substr(9);
+        double pos = 0.0;
+        if (header == "MNP_HISTORY_V1" && !url.empty() &&
+            parse_history_position(body, pos)) {
+            h->pos = pos > 0.0 ? pos : 0.0;
+            h->url = url;
         }
     }
     return reinterpret_cast<MnpMediaHistory*>(h);

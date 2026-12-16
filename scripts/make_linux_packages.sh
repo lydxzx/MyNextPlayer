@@ -372,7 +372,7 @@ EOF
     write_sums "$d" SHA256SUMS.txt
     local out="$OUTDIR/${NAME}_${FULLVER}_x86_64.tar.gz"
     tar -C "$WORK" -czf "$out" "$NAME-$FULLVER"
-    verify_package_ffmpeg_licenses "$out" tar.gz
+    verify_package_ffmpeg_licenses "$out" tar.gz || return 1
     echo "TAR=$out"
     echo "TAR_BYTES=$(stat -c %s "$out")"
 }
@@ -435,7 +435,7 @@ IFS=',' read -r -a _fmts <<< "$RFMT"
 for f in "${_fmts[@]}"; do
     case "$f" in
         deb) build_deb || FAIL=1 ;;
-        tar.gz) build_tarball ;;
+        tar.gz) build_tarball || FAIL=1 ;;
         rpm) build_rpm || FAIL=1 ;;
     esac
 done

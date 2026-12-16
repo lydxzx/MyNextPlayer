@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <string>
+#include <vector>
 
 struct pa_threaded_mainloop;
 struct pa_context;

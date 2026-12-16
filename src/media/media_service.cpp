@@ -299,6 +299,9 @@ int main(int argc, char** argv) {
         MNP_LOGE_ERR("Media", "wsastartup.failed");
         return 1;
     }
+    // 早返路径（usage/list 创建失败/socket/bind/listen 失败）也要配对 WSACleanup：
+    // RAII 析构覆盖所有出口，避免逐个 return 漏写清理。
+    struct WsaGuard { ~WsaGuard() { WSACleanup(); } } wsa_guard;
 #endif
 
     int port = 0;
@@ -402,8 +405,6 @@ int main(int argc, char** argv) {
     closeSocket(server);
     if (!state_path.empty()) persist(session);
     mnp_media_destroy(list);
-#ifdef _WIN32
-    WSACleanup();
-#endif
+    // WSACleanup 由 wsa_guard RAII 析构配对（含上面所有早返出口）。
     return 0;
 }
