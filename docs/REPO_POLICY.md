@@ -1,8 +1,14 @@
 # 仓库提交策略（REPO_POLICY）
 
-> 适用范围：MyNextPlayer 公开仓库
+> 适用范围：MyNextPlayer 公开仓库（GitHub 仓库自 2026-12-16 起为 **public**）
 > 判定口径：**别人 clone 下来就能直接编出可执行文件，不多一个字节。**
 > 本文件是白名单的唯一权威来源；新增例外必须先写入本文件，再提交。
+>
+> **public 状态带来的两条新约束**
+> 1. 任何入库文件（源码、注释、文档、测试、脚本）不得出现 token/私钥/内网 IP/用户目录绝对路径；
+>    提交前必须跑 `pwsh scripts/check_repo_hygiene.ps1`，输出须为 `HYGIENE|OK|files=N|hits=0`（见 §7）。
+> 2. GitHub 托管 runner 对公开仓库不计分钟数，`.github/workflows/build.yml` 三作业
+>    （build-linux / build-windows / release）常态可绿；云端仍只构建与打包，不跑测试。
 
 ## 1. 两条总原则
 
@@ -19,6 +25,7 @@
 | 构建预设 | `CMakePresets.json`（若新增） | 当前不存在，新增时入库 |
 | 依赖获取脚本 | `setup_ffmpeg.sh`、`scripts/setup_windows_deps.sh`、`scripts/fetch_ffmpeg_win.sh`、`scripts/fetch_static_deps_win.sh`、`scripts/build_linux_deps.sh`、`scripts/make_static_deps_bundle_win.sh` | `docs/BUILD.md` 的 Linux/Windows/打包流程逐条引用 |
 | 打包脚本 | `scripts/make_appimage_linux.sh`、`scripts/make_linux_packages.sh`、`scripts/rebuild_linux_packages.sh` | 生成 Linux 分发物（AppImage / deb / rpm / tar.gz）；产物一律不入库 |
+| 卫生门禁 | `scripts/check_repo_hygiene.ps1` | public 仓库提交前扫描：token/私钥/内网 IP/用户目录绝对路径；`-SelfTest` 为负样本自检 |
 | 依赖清单 | `third_party/MANIFEST.md` | 第三方库版本、来源、许可证与校验对照 |
 | Linux 依赖（不入库） | 由 `scripts/build_linux_deps.sh` 源码编到 `MNP_DEPS_PREFIX`；仅 `third_party/fontconfig/etc` 文本配置入库 | 见 §5.1，预编译 `.a` 已于 `898de6e` 移除 |
 | Windows FFmpeg（不入库） | 由 `scripts/fetch_ffmpeg_win.sh`（BtbN 包）或 `scripts/fetch_static_deps_win.sh`（Releases 静态依赖包）获取 | DLL 与静态库均不入库，见 §5.2 |
@@ -144,6 +151,8 @@ python3 tools/check_repo_policy.py
 git ls-files -z | xargs -0 -I{} sh -c 'test -f "{}" && s=$(wc -c < "{}") && [ $s -gt 5242880 ] && echo "$s {}"'
 # 敏感内容检查
 git grep -nE '(udp://|rtp://|rtsp://|igmp://|\b(22[4-9]|23[0-9])\.[0-9.]+\b|#EXTM3U|ghp_|github_pat_)'
+# public 仓库卫生扫描（tracked 文件：token/私钥/内网 IP/用户目录绝对路径；须输出 HYGIENE|OK|files=N|hits=0）
+pwsh scripts/check_repo_hygiene.ps1
 ```
 
 ## 8. 平台归属与私有资源
@@ -218,10 +227,11 @@ compare_benchmark.sh
 monitor_player.sh
 test_render_backends.sh
 test_subtitle.srt
-# .github 私有；例外：.github/workflows/build.yml 入库
-# （云端双平台纯构建 + 产物发布到 Releases latest 页，不含测试；ci.yml/regression.yml 仍私有）
+# .github 私有；仅放行云端纯构建流水线（构建+打包+产物上传，不含测试）
 .github/*
-!.github/workflows/build-linux.yml
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/build.yml
 
 # ===== 日志/截图/dump =====
 log/

@@ -810,6 +810,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_subtitle_color.cpp")
     mnp_add_test(test_subtitle_color logic tests/test_subtitle_color.cpp)
 endif()
+# 视频取景几何纯函数（只含 gpu_api.h，不挂 GL/VK/D3D11/窗口）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_video_rect.cpp")
+    mnp_add_test(test_gpu_video_rect logic tests/test_gpu_video_rect.cpp)
+endif()
 mnp_add_test(test_hw_fallback logic tests/test_hw_fallback.cpp) # HW 回退决策
 mnp_add_test(test_deferred_fallback_packet logic tests/test_deferred_fallback_packet.cpp)
 if(NOT WIN32)
