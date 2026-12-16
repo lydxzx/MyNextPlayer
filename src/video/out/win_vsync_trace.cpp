@@ -80,13 +80,13 @@ void vblank_loop(IDXGIOutput* out) {
     out->Release();
 }
 
-void start_vblank_trace() {
+bool start_vblank_trace() {
     const bool print = present_trace_on();
     IDXGIFactory1* f = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) {
         if (print) fprintf(stderr, "[GL] MNP_PRESENT_TRACE：vsync 栅格取证起不来 ⇒ 造不出 DXGI factory\n");
         else if (avdisp_on()) fprintf(stderr, "[Sync] vblank 观察起不来：造不出 DXGI factory\n");
-        return;
+        return false;
     }
     IDXGIOutput* pick = nullptr;
     for (UINT ai = 0; !pick; ++ai) {
@@ -107,10 +107,11 @@ void start_vblank_trace() {
     if (!pick) {
         if (print) fprintf(stderr, "[GL] MNP_PRESENT_TRACE：vsync 栅格取证起不来 ⇒ 没有桌面输出\n");
         else if (avdisp_on()) fprintf(stderr, "[Sync] vblank 观察起不来：没有桌面输出\n");
-        return;
+        return false;
     }
     jishi::util::DetachedThread::spawn(vblank_loop, pick);
     if (print) fprintf(stderr, "[GL] MNP_PRESENT_TRACE：vsync 栅格取证已启动（DXGI desktop output）\n");
+    return true;
 }
 
 }  // namespace
@@ -152,11 +153,14 @@ extern "C" void mnp_win_present_trace_mark(void) {
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
     const bool print = present_trace_on();
-    static bool started = false;
-    if (!started) {
-        started = true;
-        if (print) fprintf(stderr, "[Renderer] qpc_freq=%lld\n", (long long)freq.QuadPart);
-        start_vblank_trace();
+    // 旗标只在取证线程真正起来后置位；首攻失败（造不出 factory / 无桌面输出 /
+    // 线程创建失败）不置位，下一次 present 再试，避免"试过一次就永久放弃"。
+    static std::atomic<bool> started{false};
+    if (!started.load(std::memory_order_relaxed)) {
+        if (start_vblank_trace()) {
+            started.store(true, std::memory_order_relaxed);
+            if (print) fprintf(stderr, "[Renderer] qpc_freq=%lld\n", (long long)freq.QuadPart);
+        }
     }
     static unsigned long long seq = 0;
     if (print) fprintf(stderr, "[Renderer] seq=%llu q=%lld\n", seq, (long long)now.QuadPart);
