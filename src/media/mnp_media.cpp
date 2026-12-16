@@ -5,6 +5,7 @@
 #include "media/mnp_media.h"
 
 #include "core/config/mnp_env.h"
+#include "util/log.h"
 
 #include <algorithm>
 #include <atomic>
@@ -858,7 +859,9 @@ int mnp_media_history_set(MnpMediaHistory* h, const char* url,
     if (!ok) return MNP_MEDIA_ERR_IO;
 #ifndef _WIN32
     // 历史里存的是带查询串的完整地址：文件只给属主读写。
-    chmod(path.c_str(), 0600);
+    if (chmod(path.c_str(), 0600) != 0) {
+        MNP_LOGW_ERR("Media", "history chmod 0600 failed path=%s", path.c_str());
+    }
 #endif
     return MNP_MEDIA_OK;
 }

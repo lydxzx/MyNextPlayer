@@ -11,12 +11,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # 重建 latest release 需要写权限
+  contents: read    # 构建作业只需要读源码；写权限下放到 release 作业
 
 jobs:
   build-linux:
     # ubuntu-22.04 = jammy = glibc 2.35 基线，与本机构建口径一致
     runs-on: ubuntu-22.04
+    # 超时兜底：依赖是源码现编，首跑慢（历史上约 40–60min），给到 120min；
+    # 卡死作业不设上限会一直占着 runner、白烧 Actions 分钟数（B8-15 的
+    # 账户限额就是这么被烧出来的）。
+    timeout-minutes: 120
     env:
       MNP_DEPS_PREFIX: ${{ github.workspace }}/.ci-deps
       MNP_GH_PROXY: ""
@@ -66,7 +70,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ci-deps
-          key: mnp-deps-ubuntu22-${{ hashFiles('scripts/build_linux_deps.sh') }}
+          # 键里必须带上 workflow 文件本身：各依赖的版本号是上面 env 段的
+          # MNP_*_VERSION 引脚，改版本号而 dep 脚本不变时，只哈希脚本会命中
+          # 旧缓存、链接到旧库。带上本文件后，改引脚即换键。
+          key: mnp-deps-ubuntu22-${{ hashFiles('scripts/build_linux_deps.sh', '.github/workflows/build.yml') }}
       - name: Build pinned Linux dependencies
         if: steps.deps-cache.outputs.cache-hit != 'true'
         run: bash scripts/build_linux_deps.sh
@@ -126,6 +133,8 @@ jobs:
     # 设置 MNP_STATIC_DEPS_SHA256），未发布时回退 vcpkg 现编（首跑较慢，由
     # binary cache 加速后续运行）。
     runs-on: windows-2022
+    # 超时兜底（同 build-linux 的理由）：vcpkg 首跑现编较慢，给到 90min。
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Cache vcpkg binary archives
@@ -157,6 +166,13 @@ jobs:
     # 删旧 release+tag 后在本次提交重建，页面永远只有最新一份产物）。
     needs: [ build-linux, build-windows ]
     runs-on: ubuntu-latest
+    # 重建 latest release 需要写权限：只在本作业提权，构建作业保持只读。
+    permissions:
+      contents: write
+    # 超时兜底：本作业只做下载产物 + 算校验和 + gh release，几分钟内的事；
+    # 给 30min 防 gh 交互卡住。注意：本作业会先 delete 再 create latest，
+    # 中途被强杀会短暂没有 latest 页——所以**不要**给它加 cancel-in-progress。
+    timeout-minutes: 30
     steps:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4

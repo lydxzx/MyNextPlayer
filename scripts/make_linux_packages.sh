@@ -332,7 +332,7 @@ build_deb() {
     command -v dpkg-deb >/dev/null || { echo "[deb] dpkg-deb missing, skipped" >&2; return 1; }
     local out="$OUTDIR/${NAME}_${FULLVER}_amd64.deb"
     dpkg-deb --build --root-owner-group "$STAGE" "$out" >/dev/null
-    verify_package_ffmpeg_licenses "$out" deb
+    verify_package_ffmpeg_licenses "$out" deb || return 1
     echo "DEB=$out"
     echo "DEB_BYTES=$(stat -c %s "$out")"
 }
@@ -424,7 +424,7 @@ EOF
     [ -n "$built" ] || { echo "[rpm] rpmbuild 未产出包" >&2; return 1; }
     local out="$OUTDIR/${NAME}-${FULLVER}-1.x86_64.rpm"
     cp "$built" "$out"
-    verify_package_ffmpeg_licenses "$out" rpm
+    verify_package_ffmpeg_licenses "$out" rpm || return 1
     echo "RPM=$out"
     echo "RPM_BYTES=$(stat -c %s "$out")"
 }

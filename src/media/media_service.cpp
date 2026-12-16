@@ -1,6 +1,7 @@
 // 【媒体层】独立进程：把 MnpMediaList 通过 127.0.0.1 行协议暴露给任意语言前端。
 // 媒体层不依赖内核/FFmpeg/GL；宿主（Qt/C#/脚本）只发文本命令，拿回列表状态。
 #include "media/mnp_media.h"
+#include "media/port_parse.h"
 #include "core/config/mnp_env.h"
 #include "util/log.h"
 
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -172,19 +174,32 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
     } else if (cmd == "COUNT") {
         reply(fd, "OK " + std::to_string(mnp_media_count(s.list)));
     } else if (cmd == "SNAPSHOT") {
-        char buf[kLineMax];
-        std::snprintf(buf, sizeof(buf), "OK SNAP %d %d %d %.6f",
+        char head[128];
+        std::snprintf(head, sizeof(head), "OK SNAP %d %d %d %.6f",
                       mnp_media_count(s.list), mnp_media_current(s.list),
                       mnp_media_get_repeat(s.list), mnp_media_position(s.list));
-        reply(fd, buf);
+        reply(fd, head);
         const int count = mnp_media_count(s.list);
+        // 缓冲堆上复用：不再在栈上开两个 64KiB 数组；条目循环内复用同一对缓冲。
+        std::vector<char> url_buf(kLineMax);
+        std::vector<char> title_buf(kLineMax);
         for (int i = 0; i < count; ++i) {
-            char url[kLineMax] = {0};
-            char title[kLineMax] = {0};
-            mnp_media_get(s.list, i, url, sizeof(url));
-            mnp_media_get_title(s.list, i, title, sizeof(title));
-            reply(fd, "ITEM " + std::to_string(i) + "\t" +
-                         escapeField(url) + "\t" + escapeField(title));
+            int nu = mnp_media_get(s.list, i, url_buf.data(), url_buf.size());
+            int nt = mnp_media_get_title(s.list, i, title_buf.data(), title_buf.size());
+            if (nu < 0 || nt < 0) {
+                reply(fd, "ERR " + std::to_string(nu < 0 ? nu : nt) + " item " +
+                           std::to_string(i));
+                continue;
+            }
+            // copy_out 按 cap-1 截断；缓冲写满（n == cap-1）即标注 truncated=1，
+            // 不静默吞掉截断。
+            const bool url_trunc = nu == static_cast<int>(url_buf.size()) - 1;
+            const bool title_trunc = nt == static_cast<int>(title_buf.size()) - 1;
+            std::string line = "ITEM " + std::to_string(i) + "\t" +
+                               escapeField(url_buf.data()) + "\t" +
+                               escapeField(title_buf.data());
+            if (url_trunc || title_trunc) line += "\ttruncated=1";
+            reply(fd, line);
         }
         reply(fd, "END");
     } else if (cmd == "TITLE") {
@@ -306,12 +321,22 @@ int main(int argc, char** argv) {
 
     int port = 0;
     const char* env_port = mnp_env("MNP_MEDIA_PORT");
-    if (env_port && *env_port) port = std::atoi(env_port);
+    if (env_port && *env_port) {
+        if (!mnp_media::parsePort(env_port, port)) {
+            MNP_LOGE_ERR("Media", "invalid MNP_MEDIA_PORT=%s", env_port);
+            return 2;
+        }
+    }
     std::string state_path;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--port" && i + 1 < argc) {
-            port = std::atoi(argv[++i]);
+            int parsed_port = 0;
+            if (!mnp_media::parsePort(argv[++i], parsed_port)) {
+                MNP_LOGE_ERR("Media", "invalid --port %s", argv[i]);
+                return 2;
+            }
+            port = parsed_port;
         } else if (a == "--state" && i + 1 < argc) {
             state_path = argv[++i];
         } else {
@@ -343,7 +368,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     int one = 1;
-    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
+    if (setsockopt(server, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one)) != 0) {
+        MNP_LOGW_ERR("Media", "setsockopt SO_REUSEADDR failed");
+    }
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -383,6 +410,15 @@ int main(int argc, char** argv) {
 #endif
             if (n <= 0) break;
             pending.append(chunk, (size_t)n);
+            // 客户端持续不发 '\n' 时 pending 无上界增长：超过 2*kLineMax 即断开该
+            // 连接并记日志，不等换行（kLineMax 只在切出换行后才检查单行长度）。
+            if (pending.size() > (size_t)2 * kLineMax) {
+                MNP_LOGW_ERR("Media", "client fd=%d pending=%zu exceeded cap, drop",
+                             client, pending.size());
+                reply(client, "ERR -1 buffer overflow");
+                client_open = false;
+                break;
+            }
             size_t nl = 0;
             while ((nl = pending.find('\n')) != std::string::npos) {
                 std::string line = pending.substr(0, nl);

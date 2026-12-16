@@ -12,7 +12,6 @@
 // 参数一律 `void* ctx`（GL 后端传 `api->priv`），这样接口不必暴露 gpu_renderer.h
 // 的内部结构，也不会把 GL 词汇渗进后来的 D3D11 实现。
 extern "C" {
-#include "../video/out/gpu_renderer.h"
 
 // 顶栏 OSD / 底部进度条 / 左下角频谱：CPU 侧已由 SubtitleRenderer 合成成位图，
 // 这里只做上传 + 混合绘制。video_* 是**窗口客户区**尺寸（不是 drawable，见

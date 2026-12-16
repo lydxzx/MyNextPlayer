@@ -602,13 +602,12 @@ set(MNP_TEST_DEPS
 # 标准测试片源（seek/播放类单测用）：优先 bench 生成片，回退标准 4K 片源
 set(MNP_TEST_MEDIA "" CACHE FILEPATH "单测用标准片源")
 if(NOT MNP_TEST_MEDIA)
-    foreach(_c "${CMAKE_SOURCE_DIR}/bench/media/bench_1080p_h264.mp4"
-               "/mnt/d/迅雷下载/1.mkv")
-        if(EXISTS "${_c}")
-            set(MNP_TEST_MEDIA "${_c}")
-            break()
-        endif()
-    endforeach()
+    # 兜底只认仓库内 bench 生成片；历史上曾硬编码 WSL 路径
+    # `/mnt/d/迅雷下载/1.mkv`（Windows 构建机不可见，纯本机残留），已移除。
+    set(_c "${CMAKE_SOURCE_DIR}/bench/media/bench_1080p_h264.mp4")
+    if(EXISTS "${_c}")
+        set(MNP_TEST_MEDIA "${_c}")
+    endif()
 endif()
 
 function(mnp_test_env name value)
@@ -791,6 +790,10 @@ mnp_add_test(test_live_start_align logic tests/test_live_start_align.cpp)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_url_port_parse.cpp")
     mnp_add_test(test_url_port_parse logic tests/test_url_port_parse.cpp)
 endif()
+# MED-9：媒体服务监听端口严格解析（纯头文件，纯函数）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_port_parse.cpp")
+    mnp_add_test(test_media_port_parse logic tests/test_media_port_parse.cpp)
+endif()
 mnp_add_test(test_hw_fallback logic tests/test_hw_fallback.cpp) # HW 回退决策
 mnp_add_test(test_deferred_fallback_packet logic tests/test_deferred_fallback_packet.cpp)
 if(NOT WIN32)
@@ -913,7 +916,7 @@ endif()
 mnp_add_test(test_p3_1 device tests/test_p3_1.cpp ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_p3_2 device tests/test_p3_2.cpp ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_keybind device tests/test_keybind.cpp ARGS "${MNP_TEST_MEDIA}")
-mnp_add_test(test_render_backend plain tests/test_render_backend.cpp)
+mnp_add_test(test_render_backend logic tests/test_render_backend.cpp)
 mnp_add_test(test_playlist_switch device tests/test_playlist_switch.cpp
     ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_subtitle_switch device tests/test_subtitle_switch.cpp
