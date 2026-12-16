@@ -814,6 +814,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_video_rect.cpp")
     mnp_add_test(test_gpu_video_rect logic tests/test_gpu_video_rect.cpp)
 endif()
+# Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
+    mnp_add_test(test_color_map logic tests/test_color_map.cpp)
+endif()
 mnp_add_test(test_hw_fallback logic tests/test_hw_fallback.cpp) # HW 回退决策
 mnp_add_test(test_deferred_fallback_packet logic tests/test_deferred_fallback_packet.cpp)
 if(NOT WIN32)

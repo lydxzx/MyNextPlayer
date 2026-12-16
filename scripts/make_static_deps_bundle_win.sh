@@ -41,6 +41,11 @@ done
 for lic in ffmpeg openssl; do
     if [ -f "$SRC/share/$lic/copyright" ]; then
         cp -f "$SRC/share/$lic/copyright" "$STAGE/licenses/$lic-copyright.txt"
+        # 与根 CMakeLists.txt 静态 Windows dist 分支对齐：许可证仍按 vcpkg 树的
+        # 原路径 `<root>/share/<lic>/copyright` 落包，dist 拷贝该路径取许可证；
+        # 仅归到 `licenses/` 会在解压包根下找不到 `share/ffmpeg/copyright`。
+        mkdir -p "$STAGE/share/$lic"
+        cp -f "$SRC/share/$lic/copyright" "$STAGE/share/$lic/copyright"
     fi
 done
 

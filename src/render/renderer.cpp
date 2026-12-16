@@ -10,6 +10,7 @@
 #include "pipeline/startup_probe.h"  // 【启动分段计时】
 #include "render/gl_overlay.h"       // 覆盖层/探测入口的声明收在一处
 #include "render/render_backend.h"   // "哪个后端在合成"的唯一判据
+#include "render/color_map.h"        // AVFrame 色彩标记 → MNP_CSP/RANGE/TRC 纯映射
 #ifdef _WIN32
 #include "video/out/win_vsync_trace.h"   // GL/Vulkan 的 [MNPPRES] 与 [MNPVBLK]
 #endif
@@ -39,41 +40,8 @@ extern "C" {
 
 namespace jishi { namespace render {
 
-// ─────────────────────────────────────────────────────
-// AVFrame 色彩标记 → MNP_CSP_*/MNP_RANGE_* 映射
-// 未指定 colorspace 时按行业惯例启发式：HD(>=720) 视为 709，SD 视为 601
-// ─────────────────────────────────────────────────────
-static int mapColorSpace(AVColorSpace cs, int height) {
-    switch (cs) {
-        case AVCOL_SPC_BT709:
-            return MNP_CSP_BT709;
-        case AVCOL_SPC_BT2020_NCL:
-        case AVCOL_SPC_BT2020_CL:
-            return MNP_CSP_BT2020;
-        case AVCOL_SPC_BT470BG:
-        case AVCOL_SPC_SMPTE170M:
-            return MNP_CSP_BT601;
-        case AVCOL_SPC_UNSPECIFIED:
-        default:
-            return (height >= 720) ? MNP_CSP_BT709 : MNP_CSP_BT601;
-    }
-}
-
-static int mapColorRange(AVColorRange r) {
-    return (r == AVCOL_RANGE_JPEG) ? MNP_RANGE_FULL : MNP_RANGE_LIMITED;
-}
-
-// AVFrame 传递函数 → MNP_TRC_*（HDR tone mapping 判定）
-static int mapColorTRC(AVColorTransferCharacteristic trc) {
-    switch (trc) {
-        case AVCOL_TRC_SMPTE2084:
-            return MNP_TRC_PQ;
-        case AVCOL_TRC_ARIB_STD_B67:
-            return MNP_TRC_HLG;
-        default:
-            return MNP_TRC_SDR;
-    }
-}
+// 色彩标记纯映射已抽到 render/color_map.h（mapColorSpace/mapColorRange/mapColorTRC），
+// 供逻辑单测直含；本文件各帧上传点按原名调用。
 
 // 逐帧重复的错误限流（AGENTS 规则 4/7）：同一失败首 3 条照发，其后每 30s
 // 发一条带 suppressed=N 的摘要（sws 建失败会按帧重试）。
