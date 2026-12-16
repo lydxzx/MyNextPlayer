@@ -29,9 +29,9 @@ namespace util {
 
 class ThreadFactory {
 public:
-    // 注入用：自定义线程构造器（无参；测试替换为抛错 creator）。
-    // 置空 / reset 恢复默认 std::thread 转发。
-    using ThreadCreator = std::function<std::thread()>;
+    // 注入用：自定义线程构造器。入参是待跑的工作函数（测试可选择同步执行它，
+    // 或直接抛错模拟资源耗尽）；置空 / reset 恢复默认 std::thread 转发。
+    using ThreadCreator = std::function<std::thread(std::function<void()>)>;
 
     // 注入用：自定义异步构造器（R = 工作函数返回值；无参）。
     template <typename R>
@@ -48,10 +48,17 @@ public:
     }
     static void resetAsyncCreator() { async_creator_.reset(); }
 
-    // 构造并返回 std::thread。默认路径 = 裸 std::thread(完美转发...)。
+    // 构造并返回 std::thread。默认路径 = 裸 std::thread(完美转发...)；
+    // 注入路径把工作函数交给 creator（可同步执行，也可抛错）。
     template <typename Fn, typename... Args>
     static std::thread create(Fn&& fn, Args&&... args) {
-        if (thread_creator_) return thread_creator_();
+        if (thread_creator_) {
+            // 类型擦除成 std::function<void()> 再交给 creator：成员指针/可调用体
+            // 先 bind 成无参闭包，避免直接把原始 Fn 传给 operator() 的类型不匹配。
+            std::function<void()> body =
+                std::bind(std::forward<Fn>(fn), std::forward<Args>(args)...);
+            return thread_creator_(std::move(body));
+        }
         return std::thread(std::forward<Fn>(fn), std::forward<Args>(args)...);
     }
 

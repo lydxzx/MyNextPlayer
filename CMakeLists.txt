@@ -716,6 +716,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_thread_factory.cpp")
     mnp_add_test(test_thread_factory logic tests/test_thread_factory.cpp)
 endif()
 
+# Batch 22：DetachedThread 计数在构造抛错路径不泄漏；日志级别解析与门控边界
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_detached_thread.cpp")
+    mnp_add_test(test_detached_thread logic tests/test_detached_thread.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_log_level.cpp")
+    mnp_add_test(test_log_level logic tests/test_log_level.cpp)
+endif()
+
 # P2-S4 / P3-S1：Win32 VK 与 SDL keysym → MnpKey 同表映射对照（Win32 TU 仅 Windows 可编）
 if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_map.cpp")
     mnp_add_test(test_key_map logic tests/test_key_map.cpp

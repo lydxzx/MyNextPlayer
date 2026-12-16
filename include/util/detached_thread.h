@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <thread>
 #include <utility>
 
@@ -42,22 +43,40 @@ public:
     template <typename Fn, typename... Args>
     static void spawn(Fn&& fn, Args&&... args) {
         auto work = std::bind(std::forward<Fn>(fn), std::forward<Args>(args)...);
+        // 先计数、构造失败回退：既避免"先构造后计数"留下子线程先 fetch_sub、
+        // 主线程后 fetch_add 的竞态窗口（计数瞬时为 −1），又保证构造抛
+        // std::system_error（资源耗尽等）时提前的 +1 被回收，不永久偏 1。
         alive_.fetch_add(1, std::memory_order_relaxed);
-        ThreadFactory::create([w = std::move(work)]() mutable {
-            w();
+        try {
+            auto t = ThreadFactory::create([w = std::move(work)]() mutable {
+                w();
+                alive_.fetch_sub(1, std::memory_order_relaxed);
+            });
+            if (t.joinable()) t.detach();
+        } catch (...) {
             alive_.fetch_sub(1, std::memory_order_relaxed);
-        }).detach();
+            throw;
+        }
     }
 
     // 收口已有的 std::thread（如 IoWorker::abandon 的停车线程：对象在成员里，
     // stop/abandon 时才决定不等它）。外层 detached joiner 等其退出后计数 -1。
     static void adopt(std::thread&& t) {
         if (!t.joinable()) return;
+        // 用 shared_ptr 持有被收口线程：捕获 lambda 可拷贝（ThreadCreator 的
+        // 类型擦除要求目标可拷贝），同时避免 joinable 线程被临时对象析构。
+        auto tp = std::make_shared<std::thread>(std::move(t));
         alive_.fetch_add(1, std::memory_order_relaxed);
-        ThreadFactory::create([tt = std::move(t)]() mutable {
-            tt.join();
+        try {
+            auto wrapped = ThreadFactory::create([tp]() mutable {
+                tp->join();
+                alive_.fetch_sub(1, std::memory_order_relaxed);
+            });
+            if (wrapped.joinable()) wrapped.detach();
+        } catch (...) {
             alive_.fetch_sub(1, std::memory_order_relaxed);
-        }).detach();
+            throw;
+        }
     }
 
     // 仍存活（未返回线程函数）的 detached 线程数。粗粒度：joiner 包装的
