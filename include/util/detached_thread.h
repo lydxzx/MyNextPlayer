@@ -75,6 +75,9 @@ public:
             if (wrapped.joinable()) wrapped.detach();
         } catch (...) {
             alive_.fetch_sub(1, std::memory_order_relaxed);
+            // 所有权交还调用方：否则 shared_ptr 持有的 joinable 线程在栈展开
+            // 析构处被 ~std::thread 析构（未 join），直接 std::terminate。
+            t = std::move(*tp);
             throw;
         }
     }

@@ -408,9 +408,17 @@ int mnp_media_add(MnpMediaList* list, const char* url) {
 int mnp_media_add_titled(MnpMediaList* list, const char* url,
                          const char* title) {
     if (!list || !valid_url(url)) return MNP_MEDIA_ERR_INVALID;
+    // 行式持久化格式不支持内嵌换行/回车：与 history_set 写侧拦截同口径，
+    // 早失败，避免条目入列后到 SAVE 才报 ERR_STATE 且不指向哪一条。
+    const std::string u = url;
+    const std::string t = title ? std::string(title) : std::string();
+    if (u.find('\n') != std::string::npos || u.find('\r') != std::string::npos ||
+        t.find('\n') != std::string::npos || t.find('\r') != std::string::npos) {
+        return MNP_MEDIA_ERR_STATE;
+    }
     auto* im = impl_of(list);
     std::lock_guard<std::mutex> lk(im->mu);
-    im->items.push_back({url, title ? std::string(title) : std::string()});
+    im->items.push_back({u, t});
     return static_cast<int>(im->items.size() - 1);
 }
 
@@ -470,12 +478,16 @@ int mnp_media_load_playlist_at(MnpMediaList* list, int index, const char* path) 
 
 int mnp_media_insert(MnpMediaList* list, int index, const char* url) {
     if (!list || !valid_url(url)) return MNP_MEDIA_ERR_INVALID;
+    const std::string u = url;
+    if (u.find('\n') != std::string::npos || u.find('\r') != std::string::npos) {
+        return MNP_MEDIA_ERR_STATE;
+    }
     auto* im = impl_of(list);
     std::lock_guard<std::mutex> lk(im->mu);
     if (index < 0 || index > static_cast<int>(im->items.size())) {
         return MNP_MEDIA_ERR_RANGE;
     }
-    im->items.insert(im->items.begin() + index, MediaEntry{url, {}});
+    im->items.insert(im->items.begin() + index, MediaEntry{u, {}});
     if (im->current >= 0 && index <= im->current) {
         ++im->current;  // 保持原当前项身份
     }
