@@ -13,7 +13,9 @@
 #
 # 默认构建 MNP_STATIC_LIB=ON → 单文件 exe，不需要 FFmpeg DLL。
 
-set -e
+# pipefail（Batch 29）：管道中任一段失败都让脚本失败——否则 `uname -r | grep -qi microsoft`
+# 之外的管道（将来新增）出错会被最后一段的成功吞掉。本脚本各段变量均有定义，可带 -u。
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$SCRIPT_DIR/.." && pwd)"

@@ -420,7 +420,8 @@ EOF
     rpmbuild --define "_topdir $top" --define "_binary_payload w9.xzdio" \
              -bb "$top/SPECS/$NAME.spec" >/dev/null
     local built
-    built="$(find "$top/RPMS" -name '*.rpm' | head -1)"
+    # 不用 `| head -1`：本脚本 set -euo pipefail，find 会因 SIGPIPE 让管道 rc=141（Batch 29 同 build_linux_deps 收口）
+    built="$(find "$top/RPMS" -name '*.rpm' -print -quit)"
     [ -n "$built" ] || { echo "[rpm] rpmbuild 未产出包" >&2; return 1; }
     local out="$OUTDIR/${NAME}-${FULLVER}-1.x86_64.rpm"
     cp "$built" "$out"

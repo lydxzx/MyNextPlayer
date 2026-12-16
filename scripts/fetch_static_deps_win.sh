@@ -11,7 +11,8 @@
 #
 # 校验：必须显式提供 MNP_STATIC_DEPS_SHA256；未提供时拒绝下载。
 
-set -e
+# Batch 29：补 pipefail（管道只有 tr/awk/wc，均读完全部输入）
+set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$SCRIPT_DIR/.." && pwd)"

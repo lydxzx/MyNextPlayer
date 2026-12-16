@@ -10,7 +10,8 @@
 # 版本与 URL 固定：CMakeLists.txt 只认这个目录名；校验和固定，避免静默换包
 # 带来的 ABI/许可漂移（该包为 GPLv3 构建，详见 THIRD_PARTY_NOTICES.md）。
 
-set -e
+# Batch 29：补 pipefail（其余管道 awk/tr/wc 都读完全部输入，不受 SIGPIPE 影响）
+set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -70,7 +71,7 @@ else
     # 这里把各子目录并入规范目录后删掉多余目录。
     SRC_DIR="$DEST/${PKG_ASSET%.zip}"
     if [ ! -d "$SRC_DIR" ]; then
-        SRC_DIR="$(find "$DEST" -maxdepth 1 -type d -name 'ffmpeg-*' ! -name "$PKG_NAME" | head -1)"
+        SRC_DIR="$(find "$DEST" -maxdepth 1 -type d -name 'ffmpeg-*' ! -name "$PKG_NAME" -print -quit)"
     fi
     if [ -n "$SRC_DIR" ] && [ -d "$SRC_DIR" ] && [ "$SRC_DIR" != "$DEST/$PKG_NAME" ]; then
         mkdir -p "$DEST/$PKG_NAME"

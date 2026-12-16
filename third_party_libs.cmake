@@ -53,4 +53,21 @@ else()
 
     # 传递依赖（expat/zlib/png/brotli/lzma）也走同一前缀，避免混用系统旧版
     link_directories("${MNP_DEPS_PREFIX}/lib")
+
+    # ---- 依赖存在性自检（Batch 29）----
+    # 以前缺件要等链接期才报 `cannot find -lass` / undefined reference，信息晚且难追；
+    # 在这里配置期直接点名缺哪个文件、该跑什么。只查本文件自己声明的 5 个主库。
+    if(NOT CMAKE_SCRIPT_MODE_FILE)
+        set(_MNP_MISSING_DEPS "")
+        foreach(_mnp_lib IN ITEMS libass.so libfreetype.so libfribidi.so libharfbuzz.so libfontconfig.so)
+            if(NOT EXISTS "${MNP_DEPS_PREFIX}/lib/${_mnp_lib}")
+                list(APPEND _MNP_MISSING_DEPS "${MNP_DEPS_PREFIX}/lib/${_mnp_lib}")
+            endif()
+        endforeach()
+        if(_MNP_MISSING_DEPS)
+            message(FATAL_ERROR
+                "第三方依赖缺件（MNP_DEPS_PREFIX=${MNP_DEPS_PREFIX}）：\n  ${_MNP_MISSING_DEPS}\n"
+                "先运行 scripts/build_linux_deps.sh 编译依赖，或用 -DMNP_DEPS_PREFIX=<已装前缀> 指向现有安装。")
+        endif()
+    endif()
 endif()

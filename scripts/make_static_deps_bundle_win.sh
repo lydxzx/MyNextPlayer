@@ -12,7 +12,8 @@
 #
 # 为什么不用仓库：avcodec.lib 约 130MB，超过 GitHub 单文件 100MB 硬上限。
 
-set -e
+# Batch 29：补 pipefail（管道只有 sha256sum|awk）
+set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$SCRIPT_DIR/.." && pwd)"

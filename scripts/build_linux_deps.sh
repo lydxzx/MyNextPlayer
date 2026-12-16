@@ -41,8 +41,11 @@ gh_proxy() {
 # GitHub 最新 release 的 tag（去掉前缀 v）。失败时返回空，由调用方报错。
 gh_tag() {
   local repo="$1"
+  # 不用 `| head -1`：本脚本 set -euo pipefail，head 读完首行即关管道会让上游 sed/curl 吃
+  # SIGPIPE，整条管道 rc=141 误退。改 `sed -n '1p'`（读完全部输入、不早退）取第一行。
   curl -sSL -m 60 "$(gh_proxy "https://api.github.com/repos/$repo/releases/latest")" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    | sed -n '1p' \
     | sed 's/^v//'
 }
 
@@ -67,7 +70,9 @@ fetch() {
     *) echo "unsupported archive: $f" >&2; return 1 ;;
   esac
   local d
-  d="$(find "$SRC/$name.extract" -mindepth 1 -maxdepth 1 -type d | head -1)"
+  # 不用 `| head -1`：pipefail 下 find 会因 SIGPIPE 使管道 rc=141。`-print -quit` 找到首个即退。
+  d="$(find "$SRC/$name.extract" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+  [ -n "$d" ] || { echo "解包后找不到目录：$SRC/$name.extract" >&2; return 1; }
   mv "$d" "$SRC/$name"
   rm -rf "$SRC/$name.extract"
   echo "$SRC/$name"
@@ -118,8 +123,12 @@ assert_ffmpeg_features() {
 # 依赖名按前缀匹配（soname 的主版本号会随上游升级变化）。
 assert_needed() {
   local glob="$1"; shift
-  local so need dep names=""
-  so="$(ls -1 $glob 2>/dev/null | head -1)"
+  local so need dep names="" f
+  # 不用 `ls | head -1`：pipefail 下 ls 吃 SIGPIPE → 管道 rc=141 误退。直接按 glob 展开取首个存在项。
+  so=""
+  for f in $glob; do
+    if [ -e "$f" ]; then so="$f"; break; fi
+  done
   [ -n "$so" ] || { echo "产物不存在：$glob" >&2; return 1; }
   need="$(objdump -p "$so" | awk '/NEEDED/{print $2}')"
   for dep in "$@"; do
@@ -249,7 +258,6 @@ build_fontconfig() {
   local d; d="$(fetch "https://www.freedesktop.org/software/fontconfig/release/fontconfig-$v.tar.xz" "fontconfig-$v" "${MNP_FONTCONFIG_SHA256:-6a33dc555cc9ba8b10caf7695878ef134eeb36d0af366041f639b1da9b6ed220}")"
   need meson
   # 强制 expat 后端：jammy 的 libxml2 2.9.13 历史 CVE 多，且不引入 glib
-  meson version >/dev/null 2>&1 || true
   local mver; mver="$(meson --version)"
   case "$mver" in
     1.[0-9].*|1.10.*) echo "fontconfig $v 需要 meson >= 1.11（当前 $mver）" >&2; return 1 ;;
