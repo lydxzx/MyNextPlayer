@@ -130,7 +130,7 @@ bool parseOneRepresentation(const std::string& s, size_t r_start, size_t scan_en
     bool self_closing = (open_end > r_start && s[open_end - 1] == '/');
     std::string attrs = s.substr(r_start, open_end - r_start);
 
-    out->end = self_closing ? open_end + 1 : open_end + 1;
+    out->end = open_end + 1;
     if (!self_closing) {
         size_t ce = s.find("</Representation>", open_end);
         if (ce == std::string::npos || ce >= scan_end) {

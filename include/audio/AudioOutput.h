@@ -181,10 +181,7 @@ private:
     int channels_ = 0;
     AVSampleFormat sample_format_ = AV_SAMPLE_FMT_NONE;
     bool params_ready_ = false;
-    
-    // MPV风格音频速度调整参数
-    double speed_adjust_ = 1.0;
-    
+
     // =====================================================================
     // 【音频时钟·真机修复】设备已消费字节（单调累计）+ 锚定快照
     // audio_time 的物理基准：SDL 回调真实交付给设备的字节数。

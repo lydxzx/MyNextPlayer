@@ -44,14 +44,6 @@ public:
         return slot(k) - slot(k - 1);
     }
 
-    // 漂移修正量：音频时钟与栅格已经差 drift_vsyncs 格（可为小数），需要把整条序列
-    // 平移几格。四舍五入**远离零**（±0.5 都算一格），因为"差半格"意味着下一帧就会
-    // 提前/滞后一个整格，先把锚点挪对更省一次抖动。
-    static long long shiftFor(double drift_vsyncs) {
-        if (drift_vsyncs >= 0.0) return (long long)(drift_vsyncs + 0.5);
-        return (long long)(drift_vsyncs - 0.5);
-    }
-
     // 离线预演：前 n 帧的排布统计（用来在**改循环之前**回答"这样排能不能把
     // 同值游程压下去"）。twos/threes 是停留 2/3 格的帧数，run2plus 是"与前一帧
     // 停留格数相同"的帧占比（#103 的指标同名同算法，可直接与实测 41.6% 比）。
@@ -136,8 +128,6 @@ public:
     // ≤100ms 的那一档——也就是只决定"这一帧落在哪个 vsync 上"，不承担长期跟音频。
     // 真要细调，正确做法是给 target 加一个**亚格**相位偏置（不是整格搬锚点），
     // 那需要单独量，本轮不做。
-    long long vsyncNs() const { return vsync_; }
-    long long frameNs() const { return frame_; }
 
 private:
     long long vsync_;

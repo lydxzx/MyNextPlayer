@@ -742,10 +742,6 @@ public:
         if (gl_ctx_) {
             glXMakeCurrent(dpy_, None, nullptr);
         }
-        if (pbuf_) {
-            glXDestroyPbuffer(dpy_, pbuf_);
-            pbuf_ = 0;
-        }
         if (gl_ctx_) {
             glXDestroyContext(dpy_, gl_ctx_);
             gl_ctx_ = nullptr;
@@ -824,7 +820,6 @@ public:
                     // ---- XDND 协议消息（任务3）----
                     if (mt == a_xdnd_enter_) {
                         xdnd_src_ = (Window)ev.xclient.data.l[0];
-                        xdnd_version_ = (int)(ev.xclient.data.l[1] >> 24);
                         xdnd_types_.clear();
                         // 最多 3 个类型原子在 l[2..4]；更多在源窗口 XdndTypeList
                         bool more = (ev.xclient.data.l[1] & 1) != 0;
@@ -1541,7 +1536,6 @@ private:
     XVisualInfo* vis_info_ = nullptr;
     Colormap cmap_ = 0;
     GLXContext gl_ctx_ = nullptr;
-    GLXPbuffer pbuf_ = 0;
     Atom wm_delete_atom_ = 0;
     Atom wm_protocols_atom_ = 0;
     int win_w_ = 0, win_h_ = 0;
@@ -1564,7 +1558,6 @@ private:
     Atom a_utf8_string_ = 0;
     Window xdnd_src_ = 0;
     Atom xdnd_target_ = 0;
-    int xdnd_version_ = 0;
     bool xdnd_active_ = false;
     std::vector<Atom> xdnd_types_;
     std::vector<MnpEvent> ev_pending_;  // DropFile 解码后待上抛

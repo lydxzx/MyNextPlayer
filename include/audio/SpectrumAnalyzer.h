@@ -30,7 +30,6 @@ public:
 
 private:
     void buildTables();                     // bit-reversal + twiddle + 汉宁窗
-    int  bandBinStart(int band) const;      // 对数分带起 bin
 
     // seqlock 快照（回调唯一写者，渲染读侧校验序号）
     std::atomic<uint32_t> seq_{0};          // 偶=稳定 奇=写入中

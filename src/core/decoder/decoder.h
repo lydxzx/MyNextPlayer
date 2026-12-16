@@ -3,7 +3,6 @@
 
 #include <mutex>
 #include <atomic>
-#include <chrono>
 #include <deque>
 #include <string>
 
@@ -165,8 +164,7 @@ private:
     AVFrame* postProcessHwFrame(AVFrame* hw_frame);
 
     // 从解码器收一帧并做 HW 后处理/预测记录（decode() 公共尾部逻辑）
-    AVFrame* receiveDecodedFrame(std::chrono::steady_clock::time_point decode_start,
-                                AVPacket* current_sent_packet);
+    AVFrame* receiveDecodedFrame(AVPacket* current_sent_packet);
 
     // HW 判死回退：记录会话坏档 + 释放 HW 上下文 + 复用
     // tryInitSwDecoder 重建。receive 错误与 send 错误（如 get_format 协商

@@ -930,8 +930,6 @@ AVFrame* Decoder::decode(AVPacket* pkt) {
 
     if (!codec_ctx_) return nullptr;
 
-    auto decode_start = std::chrono::steady_clock::now();
-
     if (fallback_deferred_) {
         if (!fallbackToSw()) {
             if (fallback_deferred_) cachePendingPacket(pkt);
@@ -995,7 +993,7 @@ AVFrame* Decoder::decode(AVPacket* pkt) {
 
     // 3. 收干解码器输出（循环 receive 到 EAGAIN/EOF），余帧入 out_frames_
     while (true) {
-        AVFrame* f = receiveDecodedFrame(decode_start, current_sent ? pkt : nullptr);
+        AVFrame* f = receiveDecodedFrame(current_sent ? pkt : nullptr);
         if (!f) break;  // EAGAIN/EOF 或传输失败
         out_frames_.push_back(f);
     }
@@ -1022,8 +1020,7 @@ AVFrame* Decoder::decode(AVPacket* pkt) {
 // ─────────────────────────────────────────────────────
 // receiveDecodedFrame(): 收帧 + HW 回退判定 + 预测记录（HW 后处理见 decode() step 4）
 // ─────────────────────────────────────────────────────
-AVFrame* Decoder::receiveDecodedFrame(std::chrono::steady_clock::time_point decode_start,
-                                     AVPacket* current_sent_packet) {
+AVFrame* Decoder::receiveDecodedFrame(AVPacket* current_sent_packet) {
     AVFrame* frame = av_frame_alloc();
     if (!frame) return nullptr;
 

@@ -74,7 +74,6 @@ public:
     bool isFirstAttempt() const { return attempts_ == 0; }  // 用于"只捕获一次续播位置"
     void noteAttemptStarted() { ++attempts_; }              // 仅真实 open 尝试调用
     void noteAttemptSucceeded() { attempts_ = 0; }
-    void resetBudget() { attempts_ = 0; }
     void resetForLoad();
 
     // ── 无进展看门狗 ─────────────────────────────────────────────
