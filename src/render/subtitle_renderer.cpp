@@ -262,11 +262,17 @@ std::string trimLine(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-// "00:00:01,000" → ASS 的 "0:00:01.00"（厘秒）
+// "00:00:01,000" 或 "00:00:01.000" → ASS 的 "0:00:01.00"（厘秒）
+// 必须先试 4 字段（含毫秒）格式：旧写法用 `>= 3` 判成功，圆点毫秒样本
+// 首个 sscanf 读到秒即返回 3 短路，`.500` 的毫秒被丢成 0（时间提前最多 999ms）。
+// 仅当两种 4 字段格式都失败时，才退回旧的"无毫秒 H:M:S"口径（ms=0）。
 std::string srtTimeToAss(const std::string& t) {
     int h = 0, m = 0, s = 0, ms = 0;
-    if (sscanf(t.c_str(), "%d:%d:%d,%d", &h, &m, &s, &ms) >= 3 ||
-        sscanf(t.c_str(), "%d:%d:%d.%d", &h, &m, &s, &ms) >= 3) {
+    int n = sscanf(t.c_str(), "%d:%d:%d,%d", &h, &m, &s, &ms);
+    if (n < 4) {
+        n = sscanf(t.c_str(), "%d:%d:%d.%d", &h, &m, &s, &ms);
+    }
+    if (n >= 3) {
         char buf[32];
         snprintf(buf, sizeof(buf), "%d:%02d:%02d.%02d", h, m, s, ms / 10);
         return buf;
