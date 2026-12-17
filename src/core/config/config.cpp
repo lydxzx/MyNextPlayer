@@ -11,6 +11,15 @@
 #include <limits>
 #include <chrono>
 
+#ifdef _WIN32
+// MoveFileExA(MOVEFILE_REPLACE_EXISTING)：C rename()（UCRT）目标已存在时
+// 返回 -1，旧实现第二次 save() 起必然失败（配置只落盘一次）。
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 // 【Windows 构建适配】MSVC 无 <unistd.h>，目录/存在性检查函数名带下划线前缀。
 #ifdef _WIN32
 #include <io.h>       // _access
@@ -280,10 +289,20 @@ bool ConfigManager::save() {
         return false;
     }
 
+#ifdef _WIN32
+    // Windows：C rename() 不覆盖已存在目标（UCRT 返回 -1）→ 用
+    // MoveFileExA(MOVEFILE_REPLACE_EXISTING) 替换，保持 tmp+rename 原子写语义。
+    if (!MoveFileExA(tmp_path.c_str(), config_path_.c_str(),
+                     MOVEFILE_REPLACE_EXISTING)) {
+        remove(tmp_path.c_str());
+        return false;
+    }
+#else
     if (rename(tmp_path.c_str(), config_path_.c_str()) != 0) {
         remove(tmp_path.c_str());
         return false;
     }
+#endif
     return true;
 }
 
