@@ -40,6 +40,10 @@ public:
 
     uint16_t port() const { return port_; }
 
+    // 同时在线客户端上限（acceptNew 封顶，超出者立即关闭；防止失控客户端
+    // 循环 connect 把 clients_ 撑爆 / 耗尽 fd）。测试直接引用此常量。
+    static constexpr size_t kMaxClients = 32;
+
 private:
     struct Client {
         int fd;

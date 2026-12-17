@@ -146,6 +146,13 @@ void IpcServer::acceptNew() {
     for (int i = 0; i < 8; i++) {  // 每轮最多接 8 个，防饿死主循环
         int c = (int)::accept(listen_fd_, nullptr, nullptr);
         if (c < 0) break;
+        if (clients_.size() >= kMaxClients) {
+            // 连接数封顶（OBS-IPC-CLIENTS）：直接关掉新来者，既不为它分配
+            // 输入/输出缓冲，也不动既有连接；continue 继续排空 backlog
+            //（每轮最多处理 8 个），避免监听队列长期堆满。
+            closeFd(c);
+            continue;
+        }
         setNonBlock(c);
         clients_.push_back({c, {}, {}});
     }
