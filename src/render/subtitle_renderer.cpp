@@ -602,8 +602,20 @@ bool SubtitleRenderer::addSubtitleFile(const std::string& filepath) {
 
 bool SubtitleRenderer::loadSubtitleFile(const std::string& filepath) {
     addSubtitleFile(filepath);
-    // 激活刚注册的（即最后一个）
-    return activateSubtitleFile(subtitle_files_.size() - 1);
+    // 激活指定路径对应的那条：addSubtitleFile 对已注册路径去重不追加，
+    // 此时表尾是别的字幕——必须按路径回查真实索引（旧实现恒取 size()-1，
+    // 重载已注册路径会错激活表尾的另一条字幕）。
+    size_t index = subtitle_files_.size();
+    for (size_t i = 0; i < subtitle_files_.size(); ++i) {
+        if (subtitle_files_[i] == filepath) {
+            index = i;
+            break;
+        }
+    }
+    if (index >= subtitle_files_.size()) {
+        return false;
+    }
+    return activateSubtitleFile(index);
 }
 
 // 循环切换外挂字幕（T 键）
