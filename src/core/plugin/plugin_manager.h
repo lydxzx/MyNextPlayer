@@ -56,6 +56,11 @@ public:
     // free）。队列空返回 nullptr。替代原 SDL 自定义事件传输。
     char* popCommand();
 
+    // 待执行命令队列上限：插件线程经 api->exec_command 洪泛投递时封顶
+    // （每条命令 ≤4KB ⇒ 256 条 = 1MB 上界），超限时 postCommand 返回 -1
+    // 且不分配/不入队；测试引用同一常量。
+    static constexpr size_t kMaxPendingCommands = 256;
+
     size_t count() const { return plugins_.size(); }
     bool empty() const { return plugins_.empty(); }
 
@@ -63,6 +68,8 @@ public:
     void shutdown(const char* reason);
 
 private:
+    friend class PluginManagerCmdQueueTest;
+
     struct Instance {
         void* handle = nullptr;      // 库句柄（平台相关）
         MnpPluginGetInfoFn get_info = nullptr;

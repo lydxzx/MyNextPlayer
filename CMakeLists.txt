@@ -772,6 +772,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_controller_null_pipeline.cpp")
     target_link_libraries(test_controller_null_pipeline ${MNP_SUBTITLE_DEPS})
 endif()
 
+# Batch 32：PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plugin_cmd_queue.cpp")
+    mnp_add_test(test_plugin_cmd_queue engine tests/test_plugin_cmd_queue.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_plugin_cmd_queue ${MNP_SUBTITLE_DEPS})
+endif()
+
 # Batch 7 ③：真实在跑的 SRT→ASS 转换路径（subtitle_renderer.cpp::srtToAssText）
 # 九类坏样本不崩/不越界/干净返回；engine 链 player_core，headless 不开设备。
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_to_ass_renderer.cpp")

@@ -273,6 +273,12 @@ int PluginManager::postCommand(const std::string& cmd) {
     memcpy(copy, cmd.c_str(), cmd.size() + 1);
     {
         std::lock_guard<std::mutex> lk(cmd_mu_);
+        if (cmd_queue_.size() >= kMaxPendingCommands) {
+            // 洪泛封顶：插件线程反复 exec_command 而渲染线程消费不来时，
+            // 拒绝新命令（返回 -1 给插件），队列保持有界。
+            free(copy);
+            return -1;
+        }
         cmd_queue_.push_back(copy);   // popCommand 消费后 free
     }
     return 0;
