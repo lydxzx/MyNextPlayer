@@ -821,6 +821,12 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_video_rect.cpp")
     mnp_add_test(test_gpu_video_rect logic tests/test_gpu_video_rect.cpp)
 endif()
+# Batch 41：视频显示缩放比 gpu_video_scale（纯头文件，从 gpu_video_rect 导出）：
+# 钉住 GL render_compute_scale 在"窗口比视频窄/高"（wa<va）时纵比误用窗口宽高比，
+# 以及 stretch 模式在 wa>va 时横比跟着错。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_scale_ratio.cpp")
+    mnp_add_test(test_gpu_scale_ratio logic tests/test_gpu_scale_ratio.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)

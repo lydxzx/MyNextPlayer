@@ -335,31 +335,15 @@ void gl_set_render_scale(void* ctx, int divisor) {
 
 static void render_compute_scale(GlRendererPriv* priv, int drawable_w, int drawable_h,
                                  float* out_x, float* out_y) {
-    // 显示区尺寸 → 缩放比（lanczos 仅放大时启用；提前计算供 uniform 用）
-    float scale_x = 1.0f, scale_y = 1.0f;
-    {
-        float va = (priv->height > 0) ? (float)priv->width / (float)priv->height : 1.0f;
-        float wa = (drawable_h > 0) ? (float)drawable_w / (float)drawable_h : 1.0f;
-        if (wa > va) {
-            scale_y = (float)drawable_h;
-            scale_x = scale_y * va;
-        } else {
-            scale_x = (float)drawable_w;
-            scale_y = (wa > 0.0f) ? scale_x / wa : scale_x;
-        }
-        scale_x = (priv->width > 0) ? scale_x / (float)priv->width : 1.0f;
-        scale_y = (priv->height > 0) ? scale_y / (float)priv->height : 1.0f;
-        // 填充模式：显示区覆盖整窗，按覆盖尺寸判定放大
-        if (priv->view_mode == 1) {
-            if (wa > va) {
-                scale_y *= (va > 0.0f) ? wa / va : 1.0f;
-            } else {
-                scale_x *= (wa > 0.0f) ? va / wa : 1.0f;
-            }
-        }
-    }
-    *out_x = scale_x;
-    *out_y = scale_y;
+    // 显示区尺寸 → 缩放比（lanczos 核宽按此定 taps；提前计算供 uniform 用）
+    // Batch 41：旧式 else 支把纵向显示高算成 scale_x / wa（窗口宽高比），
+    // 窗口比视频窄/高（wa < va，fit 最常见）时纵比被高估成 dh/vh（> 真值），
+    // lanczos 纵向 taps 偏小、linear-light 判据误触；stretch(mode 2) 在 wa > va
+    // 时横比也错。统一改走 gpu_video_rect 导出，与 D3D11 的
+    // vw/src_w、vh/src_h 同源同值（fill 结果逐式一致）。
+    gpu_video_scale((float)drawable_w, (float)drawable_h,
+                    (float)priv->width, (float)priv->height, priv->view_mode,
+                    out_x, out_y);
 }
 
 static int render_setup_nv12_pass(GlRendererPriv* priv, GLuint plane_y, GLuint plane_uv,

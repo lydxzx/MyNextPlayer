@@ -78,6 +78,23 @@ static inline GpuVideoRect gpu_video_rect(float dx, float dy,
     return r;
 }
 
+// 视频显示缩放比（显示像素 / 源像素），从取景几何 gpu_video_rect 导出。
+// fit/fill 两轴同一个等比 s（等比缩放）；stretch（mode 2）各轴独立 = 目标/源。
+// GL 侧 lanczos 核宽与 linear-light 判据吃这个值；D3D11 侧的等价量是
+// vw/(video_w*uvwin_w) 与 vh/(video_h*uvwin_h)，两者同源同值。
+// 守卫口径与 gpu_video_rect 一致：尺寸非正 ⇒ (1,1)（不做缩放）。
+static inline void gpu_video_scale(float dw, float dh, float vw, float vh, int mode,
+                                   float* out_x, float* out_y) {
+    float sx = 1.0f, sy = 1.0f;
+    if (dw > 0.0f && dh > 0.0f && vw > 0.0f && vh > 0.0f) {
+        GpuVideoRect r = gpu_video_rect(0.0f, 0.0f, dw, dh, vw, vh, mode);
+        sx = r.w / vw;
+        sy = r.h / vh;
+    }
+    if (out_x) *out_x = sx;
+    if (out_y) *out_y = sy;
+}
+
 // 【GPU API 抽象接口】统一的"遥控器"
 typedef struct {
     // 初始化 GPU 上下文（gl_host = MnpGlHost*，窗口+GL 上下文宿主包）
