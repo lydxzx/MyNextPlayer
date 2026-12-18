@@ -1,6 +1,7 @@
 #include "async_pipeline.h"
 #include "core/config/mnp_env.h"
 #include "pipeline/live_start_align.h"
+#include "pipeline/live_pause_policy.h"
 #include "util/log.h"
 #ifdef _WIN32
 #include "util/mnp_home.h"            // 临时目录唯一入口（stall 转储落点，仅 Windows 侧）
@@ -635,10 +636,13 @@ void AsyncPipeline::resumePlayback() {
     }
 
     auto now = std::chrono::steady_clock::now();
-    auto pause_duration_chrono = std::chrono::duration_cast<std::chrono::seconds>(now - pause_.pause_wall_start_);
-    double pause_duration = pause_duration_chrono.count();
+    // Batch 44：旧实现 duration_cast<chrono::seconds> 整秒截断后再比 5.0s，
+    // 暂停 5.0~5.999s 被截成 5s ⇒ 不触发直播长暂停清场（门槛实际被抬到 6s）。
+    // 改毫秒精度直接比 SEEK_THRESHOLD（判据抽到 live_pause_policy.h，可单测）。
+    const long long pause_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - pause_.pause_wall_start_).count();
 
-    if (is_live_stream_ && pause_duration > SEEK_THRESHOLD) {
+    if (is_live_stream_ && mnpLivePauseNeedsSmartSeek(pause_ms, SEEK_THRESHOLD)) {
         resetForLiveSmartSeek();
     }
 

@@ -827,6 +827,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_scale_ratio.cpp")
     mnp_add_test(test_gpu_scale_ratio logic tests/test_gpu_scale_ratio.cpp)
 endif()
+# Batch 44：直播长暂停恢复判据（毫秒精度比较 SEEK_THRESHOLD，钉住整秒截断吞掉 5.0~5.999s）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_pause_policy.cpp")
+    mnp_add_test(test_live_pause_policy logic tests/test_live_pause_policy.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)
