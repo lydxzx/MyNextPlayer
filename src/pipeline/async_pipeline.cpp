@@ -3,6 +3,7 @@
 #include "pipeline/live_start_align.h"
 #include "pipeline/live_pause_policy.h"
 #include "pipeline/live_duration_policy.h"
+#include "pipeline/seek_clamp.h"
 #include "util/log.h"
 #ifdef _WIN32
 #include "util/mnp_home.h"            // 临时目录唯一入口（stall 转储落点，仅 Windows 侧）
@@ -1095,7 +1096,10 @@ void AsyncPipeline::seek(double target_pts) {
     // 落点模式随本拍请求一次性消费（seekBy/拖动预览在调用前写入）。
     const bool req_keyframes = seek_mode_keyframes_.exchange(false, std::memory_order_relaxed);
     constexpr double EPSILON = 0.1;
-    target_pts = clamp(target_pts, 0.0, duration - EPSILON);
+    // Batch 46：旧写 clamp(target, 0.0, duration - EPSILON)——duration 在 (0,0.1)
+    // 时上界为负，clamp 先下限后上界的结果是负数（负时间戳投给 demux）。
+    // 改纯函数 mnpSeekClampTarget：上界不低于 0（极短片段唯一合法落点 0）。
+    target_pts = mnpSeekClampTarget(target_pts, duration, EPSILON);
 
     // 【联合起播】本函数不碰任何 joint 状态：长按（X11 自动重复成对发
     // KeyRelease/KeyPress）时 KeyPress 会走到这里，若在此清 drop/布防，会把
@@ -1157,7 +1161,9 @@ double AsyncPipeline::seekBy(double delta) {
         base = intent;
     }
     constexpr double EPSILON = 0.1;
-    const double t = std::min(std::max(base + delta, 0.0), duration - EPSILON);
+    // Batch 46：同 seek()，旧 `min(max(base+delta,0), duration-EPSILON)` 在
+    // duration < 0.1s 时给出负目标（同源短片段缺陷），统一走纯函数夹取。
+    const double t = mnpSeekClampTarget(base + delta, duration, EPSILON);
     // 相对 seek 的落点模式：默认 exact（步长 5s 与 GOP 接近，关键帧会"按了没动"）；
     // MNP_REL_SEEK=keyframes 时退化为 mpv 的 --hr-seek=default 相对语义。
     seek_mode_keyframes_.store(relSeekKeyframes(), std::memory_order_relaxed);
