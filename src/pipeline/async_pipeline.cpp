@@ -2,6 +2,7 @@
 #include "core/config/mnp_env.h"
 #include "pipeline/live_start_align.h"
 #include "pipeline/live_pause_policy.h"
+#include "pipeline/live_duration_policy.h"
 #include "util/log.h"
 #ifdef _WIN32
 #include "util/mnp_home.h"            // 临时目录唯一入口（stall 转储落点，仅 Windows 侧）
@@ -1365,12 +1366,16 @@ void AsyncPipeline::detectLiveStream(const std::string& path, AVFormatContext* f
         return;
     }
 
-    double duration = fmt_ctx->duration / AV_TIME_BASE;
-    if (duration <= 0 || duration > 3600 * 24) {
+    // Batch 45：旧写 `double duration = fmt_ctx->duration / AV_TIME_BASE;` 是
+    // int64/int 整数除法（AV_TIME_BASE 为 int 宏 1000000），不足 1s 的片段被截成 0
+    // ⇒ 命中 `duration <= 0` 误判直播流。改纯函数毫秒微秒精度（同文件 getDuration
+    // 用的 `/ (double)AV_TIME_BASE` 口径），判据抽到 live_duration_policy.h 可单测。
+    if (mnpDurationSuggestsLive(fmt_ctx->duration)) {
         is_live_stream_ = true;
         MNP_LOGI_OUT("Pipeline",
                      "live.state live=1 boundary=duration_unknown_or_over_24h");
     } else {
+        is_live_stream_ = false;
         MNP_LOGI_OUT("Pipeline",
                      "live.state live=0 boundary=duration_known");
     }

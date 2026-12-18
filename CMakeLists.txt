@@ -831,6 +831,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_pause_policy.cpp")
     mnp_add_test(test_live_pause_policy logic tests/test_live_pause_policy.cpp)
 endif()
+# Batch 45：detectLiveStream 时长判据（AV_TIME_BASE 整数除法截断把 <1s 片段误判直播）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_duration_policy.cpp")
+    mnp_add_test(test_live_duration_policy logic tests/test_live_duration_policy.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)
