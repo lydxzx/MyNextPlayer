@@ -32,6 +32,10 @@
 #endif
 
 #include "vk_renderer_internal.h"
+// 取图结果分类：把 SUBOPTIMAL（图已到手）与 OUT_OF_DATE（没取到图）分开。
+// VERIFY 打开时 header 会把宏里的结果码与上面的真实 VK_* 值做编译期比对。
+#define MNP_VK_ACQUIRE_ACTION_VERIFY 1
+#include "vk_acquire_action.h"
 #include "util/mnp_log_c.h"
 
 // 同一错误状态按帧重复时的限流：首 3 条 + 状态变化立即放行 + 之后每 30s 一条摘要
@@ -1003,7 +1007,12 @@ static int vk_render(void* ctx, int x, int y, int w, int h) {
         &image_index
     );
     
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+    // 处置见 vk_acquire_action.h：SUBOPTIMAL 时图已经在手（image_available[frame]
+    // 已被 signal），必须照常画完并 present —— 当成取图失败会把一个已 signal 的
+    // 二值信号量留在原地，下一帧再拿它 acquire 就是非法操作，而重建交换链只重建
+    // render_finished、救不回它。链已过期这件事由 present 侧统一处理。
+    const MnpVkAcquireAction acq = mnpVkAcquireAction((int)result);
+    if (acq == MNP_VK_ACQ_RETRY) {
         // 尚未提交，不能重置已等待的 fence；丢弃本帧未提交的上传命令。
         if (recording_upload) vk_cancel_frame(priv);
         priv->swapchain_dirty = 1;
@@ -1019,8 +1028,8 @@ static int vk_render(void* ctx, int x, int y, int w, int h) {
             }
         }
         return -1;
-    } else if (result != VK_SUCCESS) {
-        if (result == VK_ERROR_DEVICE_LOST &&
+    } else if (acq != MNP_VK_ACQ_CONTINUE) {
+        if (acq == MNP_VK_ACQ_DEVICE_LOST &&
             vk_on_device_lost(priv, "取图失败（设备丢失）", result) == 0) {
             return -1;   // 会话内重建成功，本帧跳过
         }
@@ -1032,7 +1041,7 @@ static int vk_render(void* ctx, int x, int y, int w, int h) {
                 sup = 0;
             }
         }
-        if (result == VK_ERROR_DEVICE_LOST) vk_set_fault(priv, "取图失败（设备丢失）", (int)result);
+        if (acq == MNP_VK_ACQ_DEVICE_LOST) vk_set_fault(priv, "取图失败（设备丢失）", (int)result);
         return -1;
     }
     if (vkResetFences(priv->device, 1, &priv->in_flight_fence[frame]) != VK_SUCCESS) {

@@ -869,6 +869,10 @@ mnp_add_test(test_path_tag logic tests/test_path_tag.cpp)
 # "CPU 帧之后又回到同一张解码纹理"这一格——旧三元组判据会命中，导致这一帧
 # 采样上一张软解帧的 SRV，或（cpu_srv 为空时）draw_current 返回 -1 丢掉 HW 帧。
 mnp_add_test(test_d3d11_srv_cache logic tests/test_d3d11_srv_cache.cpp)
+# Vulkan 取图结果处置（纯头文件，无 Vulkan 设备）：钉住 VK_SUBOPTIMAL_KHR
+# 必须按"图已到手"继续，不能与 VK_ERROR_OUT_OF_DATE_KHR 一起当取图失败
+# （否则 image_available 信号量留在 signal 态，下一帧 acquire 非法）。
+mnp_add_test(test_vk_acquire_action logic tests/test_vk_acquire_action.cpp)
 # HANG-PEAK：峰值估计器 n=1 修剪边界特征钉（纯头文件内联，无依赖）
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_peak_estimator.cpp")
     mnp_add_test(test_peak_estimator logic tests/test_peak_estimator.cpp)
