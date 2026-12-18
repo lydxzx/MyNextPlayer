@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "d3d11_renderer_internal.h"
+#include "d3d11_srv_cache.h"
 #include "core/config/mnp_env.h"
 #include "pipeline/startup_probe.h"
 #include "util/log.h"
@@ -316,7 +317,14 @@ int bind_frame(D3D11Backend* b, AVFrame* f) {
         b->video_w = f->width;
         b->video_h = f->height;
     }
-    if ((void*)tex == b->tex_key && slice == b->slice_key && b->srv_y && b->srv_c) return 0;
+    // 缓存命中 ⇒ 解码 SRV 已在，直接复用。判据见 d3d11_srv_cache.h：里面必须带
+    // direct_view——CPU 帧路径（软解/降级帧）会把它置 false 而不动键，只比键的话
+    // "SW 帧之后又回到同一张解码纹理"会命中，于是这一帧拿 cpu_srv 去画（或直接丢帧）。
+    if (jishi::gfx::d3d11SrvCacheHit(b->direct_view, b->tex_key, (void*)tex,
+                                     b->slice_key, slice,
+                                     b->srv_y != nullptr, b->srv_c != nullptr)) {
+        return 0;
+    }
 
     release_views(b);
     const DXGI_FORMAT fy = b->ten_bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;

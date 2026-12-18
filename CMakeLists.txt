@@ -865,6 +865,10 @@ endif()
 # 顶栏"解码路径"标签的映射：Windows 默认后端是 D3D11（同 API 直采=mode 3），
 # 而这段映射原来只认 mode 2 为零拷贝 ⇒ 屏幕上常年写着 "HW·DtoH"。纯头文件函数，无依赖。
 mnp_add_test(test_path_tag logic tests/test_path_tag.cpp)
+# D3D11 直采 SRV 缓存命中判定（纯头文件，无 D3D 设备）：钉住
+# "CPU 帧之后又回到同一张解码纹理"这一格——旧三元组判据会命中，导致这一帧
+# 采样上一张软解帧的 SRV，或（cpu_srv 为空时）draw_current 返回 -1 丢掉 HW 帧。
+mnp_add_test(test_d3d11_srv_cache logic tests/test_d3d11_srv_cache.cpp)
 # HANG-PEAK：峰值估计器 n=1 修剪边界特征钉（纯头文件内联，无依赖）
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_peak_estimator.cpp")
     mnp_add_test(test_peak_estimator logic tests/test_peak_estimator.cpp)
