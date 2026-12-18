@@ -839,6 +839,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_seek_clamp.cpp")
     mnp_add_test(test_seek_clamp logic tests/test_seek_clamp.cpp)
 endif()
+# Batch 51：VK 字幕 CPU 合成画布包围盒（maxx/maxy 向零截断 vs ceil）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_sub_canvas.cpp")
+    mnp_add_test(test_vk_sub_canvas logic tests/test_vk_sub_canvas.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)

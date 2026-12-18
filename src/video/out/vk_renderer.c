@@ -1,4 +1,5 @@
 #include "gpu_api.h"
+#include "vk_sub_canvas.h"   // Batch 51：字幕画布包围盒（终点 ceil，纯函数可单测）
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -1492,10 +1493,10 @@ static void vk_render_subtitles(void* ctx, void* vlist) {
     }
     if (!nimg || maxx <= minx || maxy <= miny) return;
 
-    int cx0 = (minx > 0.0f) ? (int)minx : 0;
-    int cy0 = (miny > 0.0f) ? (int)miny : 0;
-    int cx1 = (maxx < (float)dw) ? (int)maxx : dw;
-    int cy1 = (maxy < (float)dh) ? (int)maxy : dh;
+    // Batch 51：旧写 cx1/cy1 = (maxx < dw) ? (int)maxx : dw —— 子像素右/下边界
+    // 向零截断（100.7→100），覆盖 [100,101) 的那列/行被裁掉；改纯函数 ceil。
+    int cx0, cy0, cx1, cy1;
+    mnpSubCanvasRect(minx, miny, maxx, maxy, dw, dh, &cx0, &cy0, &cx1, &cy1);
     int cw = cx1 - cx0, ch = cy1 - cy0;
     if (cw <= 0 || ch <= 0) return;
 
