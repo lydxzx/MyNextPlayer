@@ -843,6 +843,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_sub_canvas.cpp")
     mnp_add_test(test_vk_sub_canvas logic tests/test_vk_sub_canvas.cpp)
 endif()
+# Batch 53：多音轨语言标签匹配（已知语言不做任意前缀匹配，"es" 不能命中 "est"）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lang_match.cpp")
+    mnp_add_test(test_lang_match logic tests/test_lang_match.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)

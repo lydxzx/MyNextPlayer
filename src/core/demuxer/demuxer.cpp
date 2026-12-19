@@ -250,26 +250,9 @@ int Demuxer::watchdogCb(void* opaque) {
     return std::chrono::duration_cast<std::chrono::seconds>(idle).count() >= 5 ? 1 : 0;
 }
 
-namespace {
+#include "lang_match.h"               // 多音轨语言标签匹配（纯函数，可单测）
 
-// 【多音轨自动选择】2 字母系统语言 → 可接受的流语言标签别名。
-// Matroska 官方用 ISO 639-2/B（chi/eng），部分容器用 /T（zho）或 639-1（zh）
-struct LangAlias {
-    const char* sys;
-    const char* tags[3];
-};
-const LangAlias kLangAliases[] = {
-    {"zh", {"chi", "zho", nullptr}},
-    {"en", {"eng", nullptr, nullptr}},
-    {"ja", {"jpn", nullptr, nullptr}},
-    {"ko", {"kor", nullptr, nullptr}},
-    {"fr", {"fre", "fra", nullptr}},
-    {"de", {"ger", "deu", nullptr}},
-    {"es", {"spa", nullptr, nullptr}},
-    {"ru", {"rus", nullptr, nullptr}},
-    {"pt", {"por", nullptr, nullptr}},
-    {"it", {"ita", nullptr, nullptr}},
-};
+namespace {
 
 std::string toLower(std::string s) {
     for (char& c : s) {
@@ -303,19 +286,9 @@ std::string getSystemLanguageCode() {
 #endif
 }
 
-// 流语言标签是否与系统语言匹配
+// 流语言标签是否与系统语言匹配（Batch 53：改调纯函数 lang_match.h::langTagMatches）
 bool languageMatches(const std::string& sys, const char* raw_tag) {
-    if (sys.empty() || !raw_tag || !*raw_tag) return false;
-    std::string tag = toLower(raw_tag);
-    if (tag == "und" || tag == "mis") return false;
-    for (const LangAlias& la : kLangAliases) {
-        if (sys != la.sys) continue;
-        for (const char* t : la.tags) {
-            if (t && tag == t) return true;
-        }
-    }
-    // 未收录语言：2 字母前缀兜底
-    return tag.rfind(sys, 0) == 0;
+    return mnp_demux::langTagMatches(sys, raw_tag);
 }
 
 } // namespace
