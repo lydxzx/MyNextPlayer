@@ -847,6 +847,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lang_match.cpp")
     mnp_add_test(test_lang_match logic tests/test_lang_match.cpp)
 endif()
+# Batch 54：网络源判定与协议白名单同源（rtmps/mmst/mmsh、大小写不敏感）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_open_policy_net.cpp")
+    mnp_add_test(test_open_policy_net logic tests/test_open_policy_net.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)

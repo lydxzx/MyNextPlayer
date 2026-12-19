@@ -337,21 +337,16 @@ bool Demuxer::open(const std::string& path) {
         }
     }
     {
-        static const char* kNetPrefixes[] = {
-            "http://", "https://", "rtsp://", "rtmp://", "rtp://", "udp://", "mms://"};
-        bool is_net = false;
-        for (const char* p : kNetPrefixes) {
-            if (path.rfind(p, 0) == 0) {
-                is_net = true;
-                break;
-            }
-        }
+        // Batch 54：网络判定统一走 mnp_open_policy.h::inputPathIsNetwork
+        // （与协议白名单同一份前缀表，含 rtmps/mmst/mmsh，大小写不敏感）
+        const bool is_net = jishi::media::inputPathIsNetwork(path);
         if (is_net) {
             // TCP 预探测门禁（仅 http/https）：connect 拒绝/超时立即
             // 失败返回，URL 不进 lavf（拒绝路径 lavf 内建重试会把 open/read
             // 拖 34s+ 且中断回调不被查询）。失败语义与 avformat_open_input
             // 失败一致，交上层（重连层 2s 节流 / ABR 切档回滚）处理。
-            if (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0) {
+            if (jishi::media::open_policy_detail::startsWithNoCase(path, "http://") ||
+                jishi::media::open_policy_detail::startsWithNoCase(path, "https://")) {
                 std::string host;
                 int port = 0;
                 if (parseHttpHost(path, &host, &port)) {
@@ -436,16 +431,8 @@ bool Demuxer::open(const std::string& path) {
     // 看门狗——距上次成功 read 超 8s 即中断内部 IO，失败上抛给重连层。
     // 仅网络源 armed（本地 seek/慢盘不受影响）；open 后初始化看门狗基线。
     {
-        static const char* kNetPrefixes2[] = {
-            "http://", "https://", "rtsp://", "rtmp://", "rtp://", "udp://", "mms://"};
-        bool is_net = false;
-        for (const char* p : kNetPrefixes2) {
-            if (path.rfind(p, 0) == 0) {
-                is_net = true;
-                break;
-            }
-        }
-        if (is_net) {
+        // Batch 54：网络判定统一走 mnp_open_policy.h::inputPathIsNetwork
+        if (jishi::media::inputPathIsNetwork(path)) {
             in->watchdog_armed = true;
         }
         // 回调对所有源挂载：网络源走看门狗语义，本地源仅用于

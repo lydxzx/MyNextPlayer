@@ -93,6 +93,20 @@ inline std::string inputProtocolWhitelist(const std::string& path) {
     return "file";
 }
 
+// 顶层输入是否为网络源（Batch 54：网络判定的唯一前缀表）。
+// 与 inputProtocolWhitelist 覆盖的协议对齐：http/https/rtsp/rtp/udp/rtmp/rtmps/
+// mms/mmst/mmsh，大小写不敏感。demuxer.cpp（TCP 预探测门禁 / rw_timeout+watchdog
+// 挂装）与 pipeline_setup.cpp（重连条件 is_network_source_）都改调本函数，
+// 避免三处手抄前缀表各自漂移（旧表漏 rtmps/mmst/mmsh、且大小写敏感）。
+inline bool inputPathIsNetwork(const std::string& path) {
+    using open_policy_detail::startsWithNoCase;
+    return startsWithNoCase(path, "http://") || startsWithNoCase(path, "https://") ||
+           startsWithNoCase(path, "rtsp://") || startsWithNoCase(path, "rtp://") ||
+           startsWithNoCase(path, "udp://") || startsWithNoCase(path, "rtmp://") ||
+           startsWithNoCase(path, "rtmps://") || startsWithNoCase(path, "mms://") ||
+           startsWithNoCase(path, "mmst://") || startsWithNoCase(path, "mmsh://");
+}
+
 }  // namespace media
 }  // namespace jishi
 

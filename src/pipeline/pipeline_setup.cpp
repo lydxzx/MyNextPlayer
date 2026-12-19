@@ -9,6 +9,7 @@
 #include "pipeline/diag_ring.h"
 #include "pipeline/startup_probe.h"
 #include "util/log.h"
+#include "common/mnp_open_policy.h"   // Batch 54：网络源判定与协议白名单同源
 #include "util/mnp_home.h"
 #include "util/thread_factory.h"
 
@@ -910,11 +911,8 @@ void AsyncPipeline::forceLiveSpeedOneX() {
 void AsyncPipeline::recordLoadedSource(const std::string& path) {
     // 网络韧性：记录源 URL + 网络源判定（重连条件）
     source_url_ = path;
-    is_network_source_ =
-        path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0 ||
-        path.rfind("rtsp://", 0) == 0 || path.rfind("rtmp://", 0) == 0 ||
-        path.rfind("rtp://", 0) == 0 || path.rfind("udp://", 0) == 0 ||
-        path.rfind("mms://", 0) == 0;
+    // Batch 54：与协议白名单同一份前缀表（含 rtmps/mmst/mmsh，大小写不敏感）
+    is_network_source_ = jishi::media::inputPathIsNetwork(path);
 
     // 拖动预览：换片源即换预览解码源；旧图/旧请求作废
     control_host_.preview().setSource(path);
