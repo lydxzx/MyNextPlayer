@@ -4,6 +4,7 @@
 // =====================================================================
 #include "media/mnp_media.h"
 
+#include "common/mnp_open_policy.h"   // Batch 63：URL 前缀表唯一出处（inputPathIsNetwork）
 #include "core/config/mnp_env.h"
 #include "util/log.h"
 
@@ -188,16 +189,15 @@ std::string trim_space(const std::string& s) {
     return s.substr(b, e - b);
 }
 
-// 单行条目本身就是网络地址时，不按"相对清单目录"解析。
+// 单行条目本身就是网络/URL 地址时，不按"相对清单目录"解析。
+// Batch 63：与 mnp_open_policy.h::inputPathIsNetwork 同一份 10 前缀（http/https/
+// rtsp/rtp/udp/rtmp/rtmps/mms/mmst/mmsh，大小写不敏感）+ file://。
+// 旧表是手抄 7 前缀且大小写敏感：rtmp:// rtmps:// mmst:// mmsh:// 条目和大写
+// HTTP:// / RTSP:// 会被当相对路径拼上清单目录（build\rtmp://...），URL 直接坏掉；
+// 纯 URL 清单（无 #EXTM3U 头）首行 rtmp:// 时 looks_like_playlist 也判否。
 bool has_url_scheme(const std::string& s) {
-    static const char* const kSchemes[] = {"http://",  "https://", "udp://",
-                                           "rtp://",   "rtsp://",  "mms://",
-                                           "file://"};
-    for (const char* scheme : kSchemes) {
-        const size_t n = std::strlen(scheme);
-        if (s.size() >= n && s.compare(0, n, scheme) == 0) return true;
-    }
-    return false;
+    return jishi::media::inputPathIsNetwork(s) ||
+           jishi::media::open_policy_detail::startsWithNoCase(s, "file://");
 }
 
 // #EXTINF 的标题在第一个**引号外**逗号之后：tvg-id="a,b" 里的逗号不是分隔符。

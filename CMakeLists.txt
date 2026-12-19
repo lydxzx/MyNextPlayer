@@ -855,6 +855,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_playlist_path.cpp")
     mnp_add_test(test_playlist_path logic tests/test_playlist_path.cpp)
 endif()
+# Batch 63：播放列表条目协议前缀同源（rtmp/rtmps/mmst/mmsh、大小写不敏感、file://）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_playlist_schemes.cpp")
+    mnp_add_test(test_playlist_schemes logic tests/test_playlist_schemes.cpp src/media/mnp_media.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)
