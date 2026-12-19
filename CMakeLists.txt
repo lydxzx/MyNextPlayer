@@ -851,6 +851,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_open_policy_net.cpp")
     mnp_add_test(test_open_policy_net logic tests/test_open_policy_net.cpp)
 endif()
+# Batch 56：HLS/DASH 清单源判定同源（.m3u8/.m3u/.mpd，大小写不敏感、只看 ?/# 前路径）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_playlist_path.cpp")
+    mnp_add_test(test_playlist_path logic tests/test_playlist_path.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)

@@ -107,6 +107,16 @@ inline bool inputPathIsNetwork(const std::string& path) {
            startsWithNoCase(path, "mmst://") || startsWithNoCase(path, "mmsh://");
 }
 
+// 是否 HLS/DASH 清单源（Batch 56）：复用 isLocalMpd / isLocalHlsPlaylist 口径
+// —— 大小写不敏感、只看 ?/# 之前的路径段，扩展名 .m3u8 / .m3u / .mpd。
+// demuxer.cpp::open 的 max_reload/seg_max_retry 限次改调本函数；旧实现是
+// 大小写敏感的 4 个 find 子串（漏 .m3u、.M3u8/.Mpd 混合大小写；且 query 里
+// 带 .m3u8 字样的普通媒体 URL 会被误判）。
+inline bool inputIsPlaylistPath(const std::string& path) {
+    return open_policy_detail::isLocalMpd(path) ||
+           open_policy_detail::isLocalHlsPlaylist(path);
+}
+
 }  // namespace media
 }  // namespace jishi
 

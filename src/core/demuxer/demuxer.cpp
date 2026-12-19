@@ -367,10 +367,9 @@ bool Demuxer::open(const std::string& path) {
             // interrupt 回调在 connect 拒绝路径上不被查询 → av_read_frame 长期
             // 不返回。上限调小后错误快速上抛，重连层确定性接管（fresh reopen）。
             // dashdec 认识同名 max_reload；不认识的 demuxer 仅告警，无害。
-            if (path.find(".m3u8") != std::string::npos ||
-                path.find(".M3U8") != std::string::npos ||
-                path.find(".mpd") != std::string::npos ||
-                path.find(".MPD") != std::string::npos) {
+            // Batch 56：清单源判定与 open_policy 同源（大小写不敏感、只看
+            // ?/# 前路径段，.m3u8/.m3u/.mpd；旧 4 个 find 子串漏 .m3u 与混合大小写）
+            if (jishi::media::inputIsPlaylistPath(path)) {
                 av_dict_set(&opts, "max_reload", "2", 0);
                 av_dict_set(&opts, "seg_max_retry", "2", 0);
             }
