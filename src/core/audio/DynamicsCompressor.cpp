@@ -1,4 +1,5 @@
 #include "audio/DynamicsCompressor.h"
+#include "drc_makeup.h"  // 自动补偿增益纯公式（可 logic 单测）
 
 #include <algorithm>
 #include <cmath>
@@ -31,12 +32,8 @@ void DynamicsCompressor::setParams(float threshold_db, float ratio,
     knee_db_ = std::min(24.f, std::max(0.f, knee_db));
     if (sample_rate_ > 0) setSampleRate(sample_rate_);  // 重算系数
 
-    // 自动补偿：经验公式 makeup ≈ |threshold| * (1/ratio - 1) * 0.5，
-    // 上限 +12dB（防止把底噪一起抬起来）
-    if (makeup_on_) {
-        const float m = std::fabs(threshold_db_) * (1.f / ratio_ - 1.f) * 0.5f;
-        makeup_db_ = std::min(12.f, std::max(0.f, m));
-    }
+    // 自动补偿：压掉的电平补回一半，上限 +12dB（公式与钳位见 drc_makeup.h）
+    if (makeup_on_) makeup_db_ = drcAutoMakeupDb(threshold_db_, ratio_);
 }
 
 void DynamicsCompressor::setMakeup(bool on, float manual_db) {

@@ -35,6 +35,7 @@ public:
 
     float thresholdDb() const { return threshold_db_; }
     float ratio() const { return ratio_; }
+    float makeupDb() const { return makeup_db_; }
     float attackMs() const { return attack_ms_; }
     float releaseMs() const { return release_ms_; }
     float currentGainDb() const { return current_gain_db_; }
