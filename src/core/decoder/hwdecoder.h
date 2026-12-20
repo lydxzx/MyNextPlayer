@@ -102,9 +102,10 @@ inline bool isHwPixelFormat(AVPixelFormat fmt) {
         case AV_PIX_FMT_VAAPI:
         case AV_PIX_FMT_D3D11:
         case AV_PIX_FMT_D3D11VA_VLD:
+        case AV_PIX_FMT_DXVA2_VLD:   // Windows DXVA2 后备（findHwConfig 靠它放行）
         case AV_PIX_FMT_CUDA:
-        case AV_PIX_FMT_VDPAU:
         case AV_PIX_FMT_VULKAN:
+        case AV_PIX_FMT_VDPAU:
         case AV_PIX_FMT_VIDEOTOOLBOX:
         case AV_PIX_FMT_MEDIACODEC:
         case AV_PIX_FMT_DRM_PRIME:
