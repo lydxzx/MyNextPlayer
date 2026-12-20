@@ -859,6 +859,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_playlist_schemes.cpp")
     mnp_add_test(test_playlist_schemes logic tests/test_playlist_schemes.cpp src/media/mnp_media.cpp)
 endif()
+# Batch 70：ASS_Image 颜色 → SDL 纹理字节序配对（ARGB8888 小端 B,G,R,A）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ass_sdl_format.cpp")
+    mnp_add_test(test_ass_sdl_format logic tests/test_ass_sdl_format.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)

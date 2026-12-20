@@ -1,6 +1,7 @@
 ﻿// 字幕渲染段：ASS 帧渲染、位图合成、纹理上传与资源释放。
 // 从 subtitle_renderer.cpp 迁出，解析/轨道/样式仍留在原文件。
 #include "subtitle_renderer.h"
+#include "render/ass_image_bytes.h"   // Batch 70：ASS 颜色→SDL 纹理字节/格式（R/B 置换修复）
 #include "util/log.h"
 
 #include <cstdio>
@@ -123,18 +124,17 @@ void SubtitleRenderer::processAssImages(ASS_Image* img_list, SDL_Texture*& textu
 
                 int dst_idx = ((y + row) * width + (x + col)) * 4;
 
-                // libass 颜色格式: 0xAABBGGRR (ASS 标准)
-                // 但实际上 img->color 是 0xAARRGGBB 格式
-                unsigned char r = (img->color >> 24) & 0xFF;  // Red (最高字节)
-                unsigned char g = (img->color >> 16) & 0xFF;  // Green
-                unsigned char b = (img->color >> 8) & 0xFF;   // Blue
-
-                // libass 位图 alpha: 255=不透明, 0=透明
-                // 写入 BGRA 格式（SDL 需要）
-                bgra_buffer[dst_idx + 0] = b;  // Blue
-                bgra_buffer[dst_idx + 1] = g;  // Green
-                bgra_buffer[dst_idx + 2] = r;  // Red
-                bgra_buffer[dst_idx + 3] = alpha;  // Alpha (使用位图的 alpha，不是颜色的)
+                // libass ASS_Image::color 实测位序 0xRRGGBBAA（Batch 70 复核：旧注释所写
+                // 0xAABBGGRR 不成立；R=>>24 G=>>16 B=>>8 与 GL/D3D11/VK 路径一致）。
+                // 像素按 SDL 纹理内存序 B,G,R,A 写入；纹理格式见 ass_image_bytes.h 的
+                // kAssSdlTextureFormat，两者必须配对（旧实现写 B,G,R,A 却建 ABGR8888 纹理
+                // ⇒ 软件 SDL 路径彩色字幕 R/B 互换）。
+                unsigned char px[4];
+                assImageToSdlBytes(img->color, alpha, px);
+                bgra_buffer[dst_idx + 0] = px[0];  // Blue
+                bgra_buffer[dst_idx + 1] = px[1];  // Green
+                bgra_buffer[dst_idx + 2] = px[2];  // Red
+                bgra_buffer[dst_idx + 3] = px[3];  // Alpha (coverage)
             }
         }
     }
@@ -162,7 +162,7 @@ void SubtitleRenderer::processAssImages(ASS_Image* img_list, SDL_Texture*& textu
         int tex_access = 0, tex_w = 0, tex_h = 0;
         bool reusable = texture &&
                         SDL_QueryTexture(texture, &tex_fmt, &tex_access, &tex_w, &tex_h) == 0 &&
-                        tex_fmt == SDL_PIXELFORMAT_ABGR8888 &&
+                        tex_fmt == kAssSdlTextureFormat &&
                         tex_w == width && tex_h == height;
         if (!reusable) {
             if (texture) {
@@ -170,7 +170,7 @@ void SubtitleRenderer::processAssImages(ASS_Image* img_list, SDL_Texture*& textu
                 texture = nullptr;
             }
             texture = SDL_CreateTexture(sdl_renderer_,
-                                        SDL_PIXELFORMAT_ABGR8888,  // BGRA 格式
+                                        kAssSdlTextureFormat,  // 小端内存 B,G,R,A（与写入序配对）
                                         SDL_TEXTUREACCESS_STREAMING,
                                         width, height);
             if (!texture) {
