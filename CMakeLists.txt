@@ -871,6 +871,12 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_drc_makeup.cpp")
     mnp_add_test(test_drc_makeup logic tests/test_drc_makeup.cpp src/core/audio/DynamicsCompressor.cpp)
 endif()
+# Batch 83：续播音量恢复（0..150 全值域 + 经 PlayerController 镜像恢复）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_volume.cpp")
+    mnp_add_test(test_session_volume engine tests/test_session_volume.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_session_volume ${MNP_SUBTITLE_DEPS})
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)

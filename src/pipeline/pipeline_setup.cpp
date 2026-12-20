@@ -8,6 +8,7 @@
 #include "pipeline/render_loop_driver.h"
 #include "pipeline/diag_ring.h"
 #include "pipeline/startup_probe.h"
+#include "pipeline/session_volume_restore.h"
 #include "util/log.h"
 #include "common/mnp_open_policy.h"   // Batch 54：网络源判定与协议白名单同源
 #include "util/mnp_home.h"
@@ -180,10 +181,10 @@ void AsyncPipeline::applySessionSettings() {
     {
         auto& cfg = jishi::config::ConfigManager::getInstance();
         if (cfg.isLoaded()) {
-            int vol = cfg.getInt("volume", -1);
-            if (vol >= 0 && vol <= 100) {
-                setVolume(vol);
-            }
+            // 续播音量：0..150 全值域有效，且必须经控制器镜像恢复
+            //（口径与可达性见 pipeline/session_volume_restore.h）。
+            jishi::pipeline::applyRestoredSessionVolume(cfg.getInt("volume", -1),
+                                                        controller_.get(), *this);
             // MNP_VIEW_MODE 覆盖配置文件那一份：像素门禁必须能钉住某一档画面
             // 模式，而 view_mode 原本只有"按键 + 持久化配置"两个来源——门禁不该去写用户的
             // 配置文件（那是共享状态）。与 MNP_DUMP_PTS / MNP_D3D11_DIAG_CLEAR 同一类：

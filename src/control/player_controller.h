@@ -61,6 +61,9 @@ namespace jishi { namespace control {
         
         // 音量控制方法
         void setVolume(int volume);  // 0-150（>100 为 boost）
+        // 续播音量恢复：与 setVolume 同口径（钳 0..150、同步镜像与管线/设备），
+        // 但启动恢复不是用户操作，不弹 OSD。
+        void restoreVolume(int volume);
         void mute();
         void unmute();
         // 循环切换音频输出设备（默认 → 设备1 → 设备2 → ... → 默认）

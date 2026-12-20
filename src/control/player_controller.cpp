@@ -298,6 +298,16 @@ void PlayerController::setVolume(int volume) {
     showOsd("音量: " + std::to_string(volume_) + "%", 1000, 0);
 }
 
+void PlayerController::restoreVolume(int volume) {
+    if (volume < 0) volume = 0;
+    if (volume > 150) volume = 150;
+    volume_ = volume;
+    muted_ = false;
+    if (pipeline_) {
+        pipeline_->setVolume(volume_);
+    }
+}
+
 // 循环切换音频输出设备
 // 候选序列 = [默认(空串)] + SDL 枚举到的输出设备；播放中可热切换。
 // 设备列表为空（如无声卡的 CI/WSL 环境）时给出明确提示，不做无意义的切换。
