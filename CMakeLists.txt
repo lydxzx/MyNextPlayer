@@ -863,6 +863,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ass_sdl_format.cpp")
     mnp_add_test(test_ass_sdl_format logic tests/test_ass_sdl_format.cpp)
 endif()
+# Batch 73：--gpu-adapter 请求串匹配（#idx / 0xvvvv:dddd 四种写法 / 卡名子串）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hw_adapter_match.cpp")
+    mnp_add_test(test_hw_adapter_match logic tests/test_hw_adapter_match.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)

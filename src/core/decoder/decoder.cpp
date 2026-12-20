@@ -3,6 +3,7 @@
 #include "util/log.h"
 #include "hwdecoder.h"
 #include "hw_fallback_policy.h"  // HW 回退决策（纯逻辑可单测）
+#include "hw_adapter_match.h"    // --gpu-adapter 请求串匹配（纯逻辑可单测）
 #include "cuda_gfx.h"
 #include "vk_video_probe.h"   // Vulkan Video 能力探测
 #include "pipeline/startup_probe_c.h"  // 【定靶】decoder_init 内部分段计时
@@ -80,25 +81,12 @@ int Decoder::countedGetBuffer2(AVCodecContext* ctx, AVFrame* frame, int flags) {
 // =====================================================================
 #ifdef _WIN32
 static bool adapterMatches(const DXGI_ADAPTER_DESC1& d, const std::string& want, UINT idx) {
-    // #索引
-    if (!want.empty() && want[0] == '#') {
-        return static_cast<size_t>(idx) == static_cast<size_t>(strtoul(want.c_str() + 1, nullptr, 10));
-    }
-    // 厂商/设备 id：0x10de、10de、0x8086:5912 都认
-    char ids[48];
-    snprintf(ids, sizeof(ids), "0x%04x:0x%04x", d.VendorId, d.DeviceId);
-    std::string low = want;
-    for (char& c : low) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    if (strstr(ids, low.c_str()) != nullptr) return true;
-    char ids2[32];
-    snprintf(ids2, sizeof(ids2), "%04x", d.VendorId);
-    if (low == ids2) return true;
-    // 卡名子串（UTF-8 比较，大小写不敏感）
+    // 匹配规则收进纯头 hw_adapter_match.h（可 logic 单测）：
+    // #idx、厂商:设备 id（0x8086:0x5912 / 8086:0x5912 / 0x8086:5912 / 8086:5912 四种写法）、
+    // 纯厂商 id（0x10de、10de）、卡名 UTF-8 子串（大小写不敏感）。
     char name[256] = "";
     WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof(name), nullptr, nullptr);
-    std::string nl = name;
-    for (char& c : nl) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    return nl.find(low) != std::string::npos;
+    return jishi::core::hwAdapterRequestMatches(d.VendorId, d.DeviceId, name, want, idx);
 }
 
 std::string listGpuAdapters() {
