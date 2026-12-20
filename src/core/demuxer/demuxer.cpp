@@ -1,6 +1,7 @@
 #include "demuxer.h"
 
 #include "url_parse.h"                // 严格端口后缀解析（空/非数字/越界判非法）
+#include "audio_track_select.h"       // 多音轨自动选择（纯逻辑可单测）
 #include "common/mnp_open_policy.h"   // 协议白名单唯一出处（顶层 + 嵌套）
 #include "util/log.h"
 
@@ -353,6 +354,8 @@ bool Demuxer::open(const std::string& path) {
                     const TcpProbe pr = probeTcp(host, port, 1000);
                     if (!pr.ok) {
                         // 探测失败=本次 open 放弃：确定原因+耗时单列，交给上层重连/ABR。
+                        // opts（白名单字典）尚未交给 avformat_open_input，此处自行释放。
+                        av_dict_free(&opts);
                         MNP_LOGW_ERR("Net",
                                      "net.probe state=fail scope=open host=%s port=%d "
                                      "reason=%s elapsed_ms=%lld -> skip lavf open",
@@ -493,27 +496,25 @@ bool Demuxer::open(const std::string& path) {
             return false;
         }
 
-        // 【多音轨自动选择】优先级：系统语言匹配 > 容器 DEFAULT 标记 > 第一条音轨
+        // 系统语言匹配 > 容器 DEFAULT 标记 > 第一条音轨
         // （如 1.mkv 含 chi(默认)/eng 多条音轨，中文系统应自动选中中文轨）
-        audio_stream_index_ = first_audio;
+        // 判据收进纯头 audio_track_select.h：语言命中的恰好是首条时不得被 DEFAULT 顶掉。
         std::string sys_lang = getSystemLanguageCode();
-        if (audio_stream_index_ >= 0 && !sys_lang.empty()) {
-            for (unsigned int i = 0; i < fc->nb_streams; i++) {
-                AVStream* st = fc->streams[i];
-                if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+        std::vector<bool> lang_match(audio_streams_.size(), false);
+        int default_pos = -1;
+        for (size_t k = 0; k < audio_streams_.size(); ++k) {
+            AVStream* st = fc->streams[audio_streams_[k]];
+            if (!sys_lang.empty()) {
                 const AVDictionaryEntry* lang =
                     av_dict_get(st->metadata, "language", nullptr, 0);
-                if (languageMatches(sys_lang, lang ? lang->value : nullptr)) {
-                    audio_stream_index_ = i;
-                    break;
-                }
+                lang_match[k] = languageMatches(sys_lang, lang ? lang->value : nullptr);
+            }
+            if (default_audio != -1 && audio_streams_[k] == default_audio) {
+                default_pos = static_cast<int>(k);
             }
         }
-        if (audio_stream_index_ >= 0 && audio_stream_index_ == first_audio &&
-            default_audio != -1 && default_audio != first_audio) {
-            // 无语言匹配：退而选择容器标记的默认音轨
-            audio_stream_index_ = default_audio;
-        }
+        audio_stream_index_ = jishi::media::selectAudioTrackIndex(
+            audio_streams_, lang_match, default_pos);
         if (audio_stream_index_ >= 0) {
             const AVDictionaryEntry* lang =
                 av_dict_get(fc->streams[audio_stream_index_]->metadata,

@@ -881,6 +881,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hw_pixfmt.cpp")
     mnp_add_test(test_hw_pixfmt logic tests/test_hw_pixfmt.cpp)
 endif()
+# Batch 89：多音轨自动选择优先级（系统语言 > DEFAULT > 首条）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_track_select.cpp")
+    mnp_add_test(test_audio_track_select logic tests/test_audio_track_select.cpp)
+endif()
 # Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)
