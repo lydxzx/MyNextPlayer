@@ -88,8 +88,8 @@
 | FreeType | 同上（2.15.0） | `gitlab.freedesktop.org/freetype` | FTL / GPLv2 | 0 | 是 | 否（共享） |
 | FriBidi | 同上（1.0.18） | `github.com/fribidi/fribidi` | LGPL-2.1+ | 0 | 是 | 否（共享） |
 | HarfBuzz | 同上（15.1.0） | `github.com/harfbuzz/harfbuzz` | MIT | 0 | 是 | 否（共享） |
-| Fontconfig | 同上（2.18.3，expat 后端） | `gitlab.freedesktop.org/fontconfig` | MIT 风格 | 6.4 KB（仅 `etc/fonts`） | 是 | 否（共享） |
-| Khronos GL | glext/wglext/glxext | `registry.khronos.org` | Khronos/MIT | 0.86 MB | Windows 必需 | N/A |
+| Fontconfig | 同上（2.16.0，expat 后端） | `gitlab.freedesktop.org/fontconfig` | MIT 风格 | 6.4 KB（仅 `etc/fonts`） | 是 | 否（共享） |
+| Khronos GL | glext/wglext | `registry.khronos.org` | Khronos/MIT | 0.86 MB | Windows 必需 | N/A |
 | KHR 头 | khrplatform.h | `registry.khronos.org` | Apache-2.0/MIT | 0.01 MB | 是 | N/A |
 | FFmpeg (Win) | 9.0 BtbN gpl-shared | `github.com/BtbN/FFmpeg-Builds` | GPLv3 | include 1.3 + `.lib` 1.6（DLL 未跟踪） | 是 | 默认共享；静态需 `MNP_STATIC_LIB=ON` |
 | FFmpeg (Linux) | 9.0.2 源码编 | `ffmpeg.org/releases` | GPLv3 | 0（编到 `MNP_DEPS_PREFIX`） | 是 | 否（共享） |
@@ -108,9 +108,7 @@
     `https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-07-12-47/ffmpeg-n9.0.2-48-gd4070a14ce-win64-gpl-shared-9.0.zip`
   - 固定 SHA256（首次下载后写入脚本并人工复核）
   - 解压到 `third_party/ffmpeg-win/`，构建后把 `bin/*.dll` 复制到 `build-win/Release/`
-- 其余库（libass/freetype/fribidi/harfbuzz/fontconfig/sdl2/vulkan-*）由 vcpkg `x64-windows-static-md` 安装，版本锁定方式：
-  - 提供 `vcpkg.json`（manifest 模式）+ `builtin-baseline` 提交哈希，锁定全部传递依赖版本；
-  - 或退化方案：`scripts/setup_windows_deps.sh` 中显式写 `name@version`。
+- 其余库（libass/freetype/fribidi/harfbuzz/fontconfig/sdl2/vulkan-*）由 vcpkg `x64-windows-static-md` 安装；**不使用** `vcpkg.json` / manifest 版本锁（原因见 `docs/BUILD.md` §1.4），`scripts/setup_windows_deps.sh` 按端口名安装（不带版本号），实际版本以 `docs/BUILD.md` §1.4 的实测表为准。
 - 运行时 DLL 与 GPL 合规：随 `dist/` 分发时保留 `LICENSE.txt` 与源码获取说明（GPLv3 义务）。
 - `MNP_STATIC_LIB=ON` 时改用 vcpkg 静态 FFmpeg（首次编译久，不作为默认路径）。
 

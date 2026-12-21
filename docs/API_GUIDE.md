@@ -73,7 +73,7 @@ OSD 图标字体已在构建期编进二进制，SDK 目录不需要 `fonts/`。
 Linux 产物在 `build/sdk/libmnp-1/`，三个 `.so` 名字是同一个库：
 `libmnp.so.1.0.0` 是库体（SONAME `libmnp.so.1`），`libmnp.so.1` 是运行期名字，
 `libmnp.so` 是链接期名字（`-lmnp`）。部署只需 `libmnp.so.1`；编译还需 `libmnp.so`
-与 `include/`。Linux 端仍动态依赖系统 FFmpeg（`libavcodec.so.62` 等）。
+与 `include/`。Linux 端动态依赖 `MNP_DEPS_PREFIX`（默认 `/opt/mnp`）内由 `scripts/build_linux_deps.sh` 源码构建的 FFmpeg 9.0.2 共享库（soname 主版本 `libavcodec.so.63`、`libavformat.so.63`、`libavutil.so.61`、`libswscale.so.10`、`libswresample.so.7`），不是发行版自带的 FFmpeg。
 
 调用方启动时先校验版本，再调用其它接口：
 
@@ -159,7 +159,7 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `EVENT <id> <arg> <str>` | `poll` 有事件 |
 | `NONE` | `poll` 本轮无事件 |
 
-`ERR <原因>` 的取值（`src/control/mnp_ipc.cpp:153-185`）：
+`ERR <原因>` 的取值（`src/control/mnp_ipc.cpp:221-253`）：
 
 | 应答 | 含义 |
 |---|---|
@@ -191,6 +191,7 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `audio_track` | 无 | 循环切换音轨 |
 | `audio_device <名称>` | 设备名原文，可含空格 | 按名称选择音频输出设备；空参数拒绝 |
 | `audio_device_next` | 无 | 循环切换音频输出设备 |
+| `audio_device_default` | 无 | 恢复系统默认音频输出设备 |
 | `frame_step` | 无 | 暂停状态下单帧步进 |
 | `ab_loop` | 无 | A-B 循环标记/清除 |
 | `next` | 无 | 请求下一曲（转发给宿主；宿主没注册 handler 时被忽略） |

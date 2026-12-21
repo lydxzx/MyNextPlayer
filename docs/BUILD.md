@@ -189,7 +189,7 @@ sudo apt-get install -y build-essential cmake ninja-build pkg-config nasm python
 # libva-dev 提供 FFmpeg 的 VAAPI 硬解（Intel/AMD）所需头文件与 libva-drm/libva-x11；
 # libx11-xcb-dev 是 libva 的 VA/X11 后端（X11 display 方式初始化）所需
 # 方式 A：meson 装到系统路径（/usr/local/bin），sudo 的 secure_path 能找到
-sudo pip3 install "meson>=1.11.0"     # fontconfig 2.18 的 meson 下限
+sudo pip3 install "meson>=1.11.0"     # scripts/build_linux_deps.sh 在 fontconfig 阶段要求 meson >= 1.11
 sudo bash scripts/build_linux_deps.sh
 
 # 方式 B：meson 装到 ~/.local/bin，再把用户 PATH 显式带进 sudo
@@ -227,7 +227,7 @@ Linux 侧支持版本（当前产物实测）：
 | freetype | 2.15.0 | | |
 | fribidi | 1.0.18 | | |
 | harfbuzz | 15.1.0 | | |
-| fontconfig | 2.18.3（expat 后端） | libva | 2.22.0 |
+| fontconfig | 2.16.0（expat 后端） | libva | 2.22.0 |
 | libxml2 | 2.13.4 | nv-codec-headers | n13.1.15.0（仅头文件） |
 
 关键构建开关（理由附后）：
@@ -369,7 +369,7 @@ AppImage、DEB/RPM/tar.gz 与 CMake `dist` 都会强制要求并检查 FFmpeg �
 | `fatal error: vulkan/vulkan.h` | 未装 `libvulkan-dev` | `sudo apt-get install libvulkan-dev` |
 | `cannot find -lbz2` | 未装 `libbz2-dev` | `sudo apt-get install libbz2-dev` |
 | `undefined reference to BrotliSharedDictionary*` | brotli 1.2 起 `libbrotlidec` 需要显式链 `libbrotlicommon` | 已在 `CMakeLists.txt` 的 Linux 链接列表补上 |
-| `Meson version is X but project requires >= 1.11.0` | fontconfig 2.18 的构建下限 | `sudo pip3 install -U "meson>=1.11.0"`；不要装到 `~/.local/bin` 后直接 `sudo` 跑脚本（见 2.1） |
+| `Meson version is X but project requires >= 1.11.0` | 脚本 fontconfig 阶段的 meson 下限（脚本固定 2.16.0；覆盖到 2.18 时上游同样要求 >= 1.11） | `sudo pip3 install -U "meson>=1.11.0"`；不要装到 `~/.local/bin` 后直接 `sudo` 跑脚本（见 2.1） |
 | `FFmpeg dependency not satisfied` | pkg-config 找不到 FFmpeg（仓库不预置 FFmpeg，Linux 一律源码编） | 执行 `scripts/build_linux_deps.sh ffmpeg` 并设 `PKG_CONFIG_PATH=/opt/mnp/lib/pkgconfig` |
 | 找不到 `fonts.conf` | `FONTCONFIG_FILE` 指向的配置缺失 | Linux 侧程序会按 exe 相对路径查找，找不到就用系统 `/etc/fonts/fonts.conf` |
 | `error C2226: 意外的 _Clock::rep` | `NOMINMAX`/`WIN32_LEAN_AND_MEAN` 未生效 | 必须用根 `CMakeLists.txt` 的 MSVC 选项，勿手写编译命令 |

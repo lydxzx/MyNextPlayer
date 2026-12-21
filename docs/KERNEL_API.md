@@ -12,7 +12,7 @@
 
 | 层 | 回答的问题 | 入口 | 不负责 |
 |---|---|---|---|
-| 内核 | 如何播放**这一条 URL** | `mnp_player.h`、`mnp_render.h`、`mnp_ctl.h` | 列表、排序、循环、历史、跨会话恢复、下一曲是谁 |
+| 内核 | 如何播放**这一条 URL** | `mnp_player.h`、`mnp_render.h`、`mnp_control.h` | 列表、排序、循环、历史、跨会话恢复、下一曲是谁 |
 | 媒体层 | 播什么、按什么顺序播 | `mnp_media.h`、`mnp_media_service` | 解码、渲染、时钟、音频设备 |
 | 宿主 | 组合两者并处理输入/UI | `src/main.cpp`、C# 示例 | 不重实现播放语义 |
 
@@ -104,9 +104,9 @@ mnp_render_gl_forget_context()
 `src/media/media_service.cpp`，Python 客户端见 `python/mnp_media_client.py`。
 
 原生 `jishi_player` 把位置参数交给媒体层：`.m3u/.m3u8/.txt` 走
-`mnp_media_load_m3u`（其余参数逐条 `mnp_media_add`，见 `src/main.cpp:601-616`），
+`mnp_media_load_m3u`（其余参数逐条 `mnp_media_add`，见 `src/main.cpp:443-462`），
 列表标题用 `mnp_media_get_title`；控制条右侧的播放列表按钮打开列表面板，
-面板内 ↑/↓、PgUp/PgDn、Home/End 选择，Enter 切歌（`src/ui/control_bar.cpp:1157-1197`）。
+面板内 ↑/↓、PgUp/PgDn、Home/End 选择，Enter 切歌（`src/ui/control_bar_events.cpp:129-169`）。
 
 REST 包装：`python/mnp_media_rest.py --listen-port 9191 --service-port 9190`
 把同一服务映射为 HTTP/JSON（`GET /list,/current,/title/<i>`；

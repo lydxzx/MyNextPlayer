@@ -11,11 +11,11 @@
 | FFmpeg | 9.0（`n9.0.2-48-gd4070a14ce`，BtbN autobuild-2026-11-07-12-47） | GPLv3 | https://ffmpeg.org/ · https://github.com/BtbN/FFmpeg-Builds | Windows：`third_party/ffmpeg-win/**/bin/*.dll`（shared）；源码由 `scripts/fetch_ffmpeg_win.sh` 获取的同一包内 `LICENSE.txt` 覆盖 |
 | libxml2 | 2.13.4 | MIT | https://gitlab.gnome.org/GNOME/libxml2 | Linux 源码编为共享库，供 FFmpeg DASH demuxer 解析 MPD |
 | libass | 0.17.5 | ISC | https://github.com/libass/libass | Linux 源码编为共享库；Windows 由 vcpkg 静态链接 |
-| Fontconfig | 2.18.3 | MIT 风格 | https://gitlab.freedesktop.org/fontconfig/fontconfig | Linux 源码编为共享库；Windows 由 vcpkg 静态链接 |
+| Fontconfig | 2.16.0 | MIT 风格 | https://gitlab.freedesktop.org/fontconfig/fontconfig | Linux 源码编为共享库；Windows 由 vcpkg 静态链接 |
 | HarfBuzz | 15.1.0 | MIT | https://github.com/harfbuzz/harfbuzz | Linux 源码编为共享库；Windows 由 vcpkg 静态链接 |
 | FreeType | 2.15.0 | FTL / GPLv2 双许可 | https://gitlab.freedesktop.org/freetype/freetype | Linux 源码编为共享库；Windows 由 vcpkg 静态链接 |
 | FriBidi | 1.0.18 | LGPL-2.1+ | https://github.com/fribidi/fribidi | Linux 源码编为共享库；Windows 由 vcpkg 静态链接 |
-| Khronos GL 头 | glext/wglext/glxext | Khronos/MIT 风格 | https://registry.khronos.org/OpenGL/ | 头文件（`third_party/GL`） |
+| Khronos GL 头 | glext/wglext | Khronos/MIT 风格 | https://registry.khronos.org/OpenGL/ | 头文件（`third_party/GL`） |
 | Khronos KHR 头 | khrplatform.h | Apache-2.0/MIT 风格 | https://registry.khronos.org/ | 头文件（`third_party/KHR`） |
 | DejaVu Serif | 2.37 | Bitstream Vera | https://dejavu-fonts.github.io/ | 构建期由 `cmake/embed_font.py` 编成字节数组**写进可执行文件**（运行时不随包分发字体文件）；许可证文本 `assets/fonts/LICENSE-DejaVu.txt` |
 | SDL2 | 系统/vcpkg | zlib | https://www.libsdl.org/ | 动态/静态系统库 |

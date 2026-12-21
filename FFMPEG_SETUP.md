@@ -58,11 +58,14 @@ cmake --build build-win-off --config Release --target jishi_player
 
 ## Windows 静态 FFmpeg
 
-Windows 默认 `MNP_STATIC_LIB=ON`，产物不需要 FFmpeg DLL。依赖按以下顺序提供：
+Windows 默认 `MNP_STATIC_LIB=ON`，产物不需要 FFmpeg DLL。`CMakeLists.txt` 按以下顺序查找静态 FFmpeg 前缀（`lib/avcodec.lib` 存在即采用，命中即止）：
 
-1. 构建机已有的 `C:/vcpkg/installed/x64-windows-static-md`
-2. `third_party/static-deps-win`
-3. vcpkg 现场编译
+1. 显式 `-DMNP_STATIC_FFMPEG_ROOT=<前缀>`（指定后不再走下面三条）
+2. `third_party/static-deps-win`（`scripts/fetch_static_deps_win.sh` 解压的预编译包）
+3. 本次构建的 vcpkg 安装树 `build-win/vcpkg_installed/<triplet>`
+4. 构建机全局 `C:/vcpkg/installed/x64-windows-static-md`
+
+三条候选都不存在时 configure 直接报错；静态依赖的获取方式（预编译包下载 / vcpkg 现场编译）见 `docs/BUILD.md`。
 
 预编译静态资产下载必须显式提供发布页公布的 SHA256：
 

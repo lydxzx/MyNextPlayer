@@ -8,7 +8,7 @@
 |---|---|---|---|
 | OpenGL | Windows/Linux | 窗口系统 `SwapBuffers` | `gl_renderer.c`、`gl_video_pass.c`、`gl_overlay_gl.c` |
 | D3D11 | Windows | 后端交换链 `Present` | `d3d11_renderer.cpp`、`d3d11_device.cpp`、`d3d11_video_pass.cpp` |
-| Vulkan | Windows/Linux，需显式启用 | `vkQueuePresentKHR` | `vk_renderer.c`、`vk_init.c` |
+| Vulkan | 仅 Windows，需显式启用 | `vkQueuePresentKHR` | `vk_renderer.c`、`vk_init.c` |
 
 `RENDER_BACKEND` 的合法值为 `gl`、`d3d11`、`vk`、`sw`；Windows 默认 D3D11，
 Linux 默认 GL。Vulkan 不参与默认选择或自动回退。
