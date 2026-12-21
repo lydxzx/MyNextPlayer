@@ -982,6 +982,16 @@ mnp_add_test(test_audio_wsola logic tests/test_audio_wsola.cpp
     src/core/audio/Equalizer.cpp src/core/audio/DynamicsCompressor.cpp
     # AudioOutput 的 start/stop/flush 会记 diag 事件，单测须同编
     src/pipeline/diag_ring.cpp)
+# Batch 90：AudioOutput 响度归一化开关（setLoudnessNorm 赋值后不得清零 enabled_）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_loudnorm_switch.cpp")
+    mnp_add_test(test_loudnorm_switch logic tests/test_loudnorm_switch.cpp
+        src/core/audio/AudioOutput.cpp src/core/audio/AudioFrameQueue.cpp
+        src/core/audio/SdlAudioBackend.cpp src/core/audio/PulseAudioBackend.cpp
+        src/core/audio/WasapiAudioBackend.cpp ${_mnp_wasapi_device_sources}
+        src/core/audio/LoudnessNormalizer.cpp src/core/audio/SpectrumAnalyzer.cpp
+        src/core/audio/Equalizer.cpp src/core/audio/DynamicsCompressor.cpp
+        src/pipeline/diag_ring.cpp)
+endif()
 
 # ── 引擎级（demux/解码，无窗口） ──
 if(MNP_TEST_MEDIA)

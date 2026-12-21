@@ -86,10 +86,12 @@ public:
 
     // 响度归一化（MNP_LOUDNORM=1 开启；目标 dBFS 可配）
     void setLoudnessNorm(bool on, float target_dbfs = -20.0f) {
-        loudnorm_.setEnabled(on);
+        // 先按目标重建（LoudnessNormalizer 的 enabled_ 默认 false），再发布开关；
+        // 反过来写会让赋值把刚置的 enabled_ 清零，MNP_LOUDNORM=1 静默不生效。
         if (on) {
             loudnorm_ = jishi::audio::LoudnessNormalizer(target_dbfs);
         }
+        loudnorm_.setEnabled(on);
     }
     bool isLoudnessNormOn() const { return loudnorm_.isEnabled(); }
     float loudnessGain() const { return loudnorm_.currentGain(); }
