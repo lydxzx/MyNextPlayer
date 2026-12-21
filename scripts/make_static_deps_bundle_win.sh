@@ -31,8 +31,14 @@ fi
 rm -rf "$STAGE" "$OUT/$ASSET"
 mkdir -p "$STAGE/lib" "$STAGE/include" "$STAGE/licenses"
 
-for lib in avcodec avformat avutil swscale swresample ssl crypto; do
+for lib in avcodec avformat avutil swscale swresample; do
     cp -f "$SRC/lib/$lib.lib" "$STAGE/lib/"
+done
+# vcpkg 的 openssl 端口在 Windows 落 libssl.lib / libcrypto.lib；而静态 CMake 块
+# （CMakeLists.txt find_library(... ssl / crypto)）与包契约按 ssl.lib / crypto.lib
+# 查找——落包时按目标名改名拷贝，否则 cp 源文件不存在直接失败。
+for pair in libssl:ssl libcrypto:crypto; do
+    cp -f "$SRC/lib/${pair%%:*}.lib" "$STAGE/lib/${pair##*:}.lib"
 done
 for inc in "$SRC"/include/libav*; do
     [ -d "$inc" ] && cp -a "$inc" "$STAGE/include/"
