@@ -42,6 +42,8 @@ inline MnpKey sdlKeyToMnpKey(SDL_Keycode ks) {
         case SDLK_COMMA: return MnpKey::Comma;
         case SDLK_MINUS: return MnpKey::Minus;
         case SDLK_PLUS: return MnpKey::Plus;
+        case SDLK_KP_PLUS: return MnpKey::Plus;    // 小键盘 +（头注三侧对齐契约）
+        case SDLK_KP_MINUS: return MnpKey::Minus;  // 小键盘 -
         case SDLK_EQUALS: return MnpKey::Equals;
         case SDLK_SLASH: return MnpKey::Slash;
         case SDLK_BACKSLASH: return MnpKey::Backslash;

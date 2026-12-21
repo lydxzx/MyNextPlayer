@@ -88,6 +88,7 @@ MnpKey vkToMnpKey(WPARAM key) {
         case VK_OEM_3: return MnpKey::Backquote;    // ` ~
         case VK_OEM_102: return MnpKey::Backslash; // ISO 102 键（\ |）
         case VK_ADD: return MnpKey::Plus;          // 小键盘 +
+        case VK_SUBTRACT: return MnpKey::Minus;    // 小键盘 -（与 SDL SDLK_KP_MINUS 对齐）
         default: break;
     }
     if (key >= VK_F1 && key <= VK_F12) {

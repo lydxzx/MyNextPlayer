@@ -82,6 +82,8 @@ MnpKey keysymToMnpKey(KeySym ks) {
         case XK_comma: return MnpKey::Comma;
         case XK_minus: return MnpKey::Minus;
         case XK_plus: return MnpKey::Plus;
+        case XK_KP_Add: return MnpKey::Plus;        // 小键盘 +（与 Win32 VK_ADD / SDL KP_PLUS 对齐）
+        case XK_KP_Subtract: return MnpKey::Minus;  // 小键盘 -
         case XK_equal: return MnpKey::Equals;
         case XK_slash: return MnpKey::Slash;
         case XK_backslash: return MnpKey::Backslash;

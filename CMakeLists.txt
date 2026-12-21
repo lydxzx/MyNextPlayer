@@ -731,6 +731,13 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_map.cpp")
     target_link_libraries(test_key_map user32)
 endif()
 
+# Batch 91：小键盘 +/- 三后端键位映射（SDL SDLK_KP_PLUS/KP_MINUS、Win32 VK_SUBTRACT）
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_keypad_map.cpp")
+    mnp_add_test(test_keypad_map logic tests/test_keypad_map.cpp
+        src/platform/win32_utils.cpp)
+    target_link_libraries(test_keypad_map user32)
+endif()
+
 # P2-S2 / P2-S6：WGL 坏 proc 哨兵判定（NULL / 1..7 / -1）纯头文件回归钉（Win32 TU）
 if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wgl_proc_sentinel.cpp")
     mnp_add_test(test_wgl_proc_sentinel logic tests/test_wgl_proc_sentinel.cpp)
