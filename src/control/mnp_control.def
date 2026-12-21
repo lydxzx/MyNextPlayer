@@ -1,0 +1,37 @@
+; mnp_control.dll exports: public control/player C ABI (mnp_ctl_* / mnp_player_*)
+; keep in sync with mnp_render.def / libmnp.def
+; ASCII only: UTF-8 CJK bytes in a .def make link.exe drop every export (warning LNK4017)
+EXPORTS
+    mnp_ctl_command
+    mnp_ctl_create
+    mnp_ctl_default
+    mnp_ctl_destroy
+    mnp_ctl_emit
+    mnp_ctl_get_state
+    mnp_ctl_poll
+    mnp_ctl_pump
+    mnp_ctl_reset
+    mnp_ctl_set_state
+    mnp_ctl_set_state_provider
+    mnp_ctl_version
+    mnp_player_ab_loop
+    mnp_player_command
+    mnp_player_default
+    mnp_player_frame_step
+    mnp_player_get_state
+    mnp_player_next_audio_device
+    mnp_player_next_audio_track
+    mnp_player_next_subtitle_track
+    mnp_player_pause
+    mnp_player_play
+    mnp_player_poll_event
+    mnp_player_quit
+    mnp_player_screenshot
+    mnp_player_seek
+    mnp_player_seek_by
+    mnp_player_set_audio_device
+    mnp_player_set_speed
+    mnp_player_set_volume
+    mnp_player_toggle
+    mnp_player_toggle_subtitle
+    mnp_player_version

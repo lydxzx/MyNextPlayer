@@ -303,6 +303,12 @@ set_target_properties(mnp_control PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     OUTPUT_NAME mnp_control
 )
+# 显式导出面（.def）：只导出 mnp_ctl_* / mnp_player_* 公开 C ABI。
+# 不挂 .def 时 MSVC 对无 dllexport 的 DLL 不生成导出表（也无 .exp/.lib），
+# 运行期 ctypes/Qt 按名取符号全部失败；与 mnp_render / mnp_media 同款写法。
+if(WIN32)
+    target_sources(mnp_control PRIVATE ../control/mnp_control.def)
+endif()
 # 【Windows 全目标构建修复】mnp_control 把 mnp_ipc.cpp（跨进程控制通道）打进了
 # 自己的二进制：Winsock2 的 accept/bind/listen/closesocket/ioctlsocket/htonl…
 # 在 MSVC 下不在默认导入库里 → 一串 `__imp_* 无法解析` 的 LNK2019。
