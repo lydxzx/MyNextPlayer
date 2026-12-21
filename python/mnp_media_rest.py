@@ -136,15 +136,19 @@ class MediaRestHandler(BaseHTTPRequestHandler):
         elif path == "/health":
             self._run(lambda: self._json(200, {"ok": True}))
         elif path == "/current":
-            self._run(lambda: self._json(200, {
-                "ok": True,
-                "index": self._media().current(),
-                "url": self._media().request(
-                    "GET %d" % self._media().current())
-                if self._media().current() >= 0 else "",
-                "title": self._media().title(self._media().current()),
-                "position": self._media().position(),
-            }))
+            def current():
+                m = self._media()
+                cur = m.current()
+                self._json(200, {
+                    "ok": True,
+                    "index": cur,
+                    # 空列表（cur=-1）时媒体服务对 GET/TITLE 负下标回 ERR -1：
+                    # 两条都要守卫，否则 GET /current 会被 _run 转成 400。
+                    "url": m.request("GET %d" % cur) if cur >= 0 else "",
+                    "title": m.title(cur) if cur >= 0 else "",
+                    "position": m.position(),
+                })
+            self._run(current)
         elif path.startswith("/title/"):
             def title():
                 i = int(path.rsplit("/", 1)[1])

@@ -26,6 +26,8 @@ SCRIPT_FILES = {
     "scripts/make_static_deps_bundle_win.sh",
     "scripts/make_appimage_linux.sh", "scripts/make_linux_packages.sh",
     "scripts/rebuild_linux_packages.sh",
+    # docs/REPO_POLICY.md §2「卫生门禁」行明确列为必须提交（公开白名单）
+    "scripts/check_repo_hygiene.ps1",
 }
 PYTHON_FILES = {
     "python/mnp_sdk.py", "python/mnp_control.py",
@@ -76,6 +78,7 @@ def selftest() -> int:
         "tests/test_audio.cpp": False,
         "tools/check_repo_policy.py": True,
         "scripts/rebuild_linux_packages.sh": True,
+        "scripts/check_repo_hygiene.ps1": True,
         "THIRD_PARTY_NOTICES.md": True,
         "python/test_mnp.py": False,
         "bench/verify_x.sh": False,
