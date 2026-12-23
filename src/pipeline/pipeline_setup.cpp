@@ -180,11 +180,13 @@ void AsyncPipeline::applySessionSettings() {
     // 恢复上次会话的用户设置（音量/视图模式/倍速）
     {
         auto& cfg = jishi::config::ConfigManager::getInstance();
+        // 音量是全局运行时选项（同 mpv：换台/切源保持当前音量，不回落启动值）：
+        // 每场 start() 都从内存配置恢复"当前音量"并经控制器镜像同步；用户
+        // setVolume 时已写入内存配置，所以这里不依赖 cfg.isLoaded()——启动时
+        // 没有配置文件、本次会话内调过音量，换台也能保持。0..150 全值域有效
+        //（口径与可达性见 pipeline/session_volume_restore.h）。
+        jishi::pipeline::applySessionVolumeFromConfig(cfg, controller_.get(), *this);
         if (cfg.isLoaded()) {
-            // 续播音量：0..150 全值域有效，且必须经控制器镜像恢复
-            //（口径与可达性见 pipeline/session_volume_restore.h）。
-            jishi::pipeline::applyRestoredSessionVolume(cfg.getInt("volume", -1),
-                                                        controller_.get(), *this);
             // MNP_VIEW_MODE 覆盖配置文件那一份：像素门禁必须能钉住某一档画面
             // 模式，而 view_mode 原本只有"按键 + 持久化配置"两个来源——门禁不该去写用户的
             // 配置文件（那是共享状态）。与 MNP_DUMP_PTS / MNP_D3D11_DIAG_CLEAR 同一类：

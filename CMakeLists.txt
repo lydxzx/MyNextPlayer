@@ -884,6 +884,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_volume.cpp")
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_session_volume ${MNP_SUBTITLE_DEPS})
 endif()
+# Batch 97：换台/切源保持当前音量（mpv 语义：全局运行时选项；宿主不重放启动快照，
+# 无配置文件（isLoaded()==false）时本次会话调过的音量换台也保持）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_volume_persist_switch.cpp")
+    mnp_add_test(test_volume_persist_switch engine tests/test_volume_persist_switch.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_volume_persist_switch ${MNP_SUBTITLE_DEPS})
+endif()
 # Batch 88：isHwPixelFormat 硬件帧格式判定（DXVA2_VLD 缺口）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hw_pixfmt.cpp")
     mnp_add_test(test_hw_pixfmt logic tests/test_hw_pixfmt.cpp)

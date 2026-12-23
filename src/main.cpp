@@ -941,9 +941,15 @@ int main(int argc, char* argv[]) {
             MNP_LOGD_OUT("Config", "sharpen = %s", sharp_val.c_str());
         }
     }
-    int volume = cfg.getInt("volume", 100);
-    if (volume != 100) {
-        MNP_LOGD_OUT("Config", "volume = %d", volume);
+    // 音量是全局运行时选项（同 mpv：换台/切源保持当前音量，不回落启动值）。
+    // 启动这里只把配置值打日志；真正的恢复由每场 start() 内的
+    // applySessionSettings 从内存配置读取"当前音量"完成。宿主侧不得再持有一份
+    // 启动快照并在换台时重新下发——那会把用户播放中调过的音量覆盖回旧值。
+    {
+        const int startup_volume = cfg.getInt("volume", 100);
+        if (startup_volume != 100) {
+            MNP_LOGD_OUT("Config", "volume = %d", startup_volume);
+        }
     }
     // 音频输出设备（空 = 系统默认）
     std::string audio_device = cfg.getString(CONFIG_KEY_AUDIO_DEVICE, "");
@@ -1376,7 +1382,8 @@ int main(int argc, char* argv[]) {
         }
         // 没有字幕时不加载 /dev/null 占位符：旧行为会打印一次假的
         // "Failed to open subtitle file: /dev/null"，还会注册一条幽灵字幕。
-        pipeline.setVolume(volume);  // 配置音量
+        // 音量不在这里下发：换台保持当前音量（全局运行时选项，mpv 语义），
+        // 由 start() → applySessionSettings 从内存配置恢复并同步控制器镜像。
 
         // 音频输出设备：播放开始前设定，首次 start() 时按此名打开设备
         if (!audio_device.empty()) {

@@ -26,7 +26,7 @@
 
 | 键 | 类型/默认 | 运行期写入点（唯一 owner） | 写入时机 | 消费方 |
 |---|---|---|---|---|
-| `volume` | int（默认 100） | 内存：`AsyncPipeline::setVolume`（`src/pipeline/async_pipeline.cpp`）；落盘回填：`stopSessionRuntime` | 会话内音量变化（按键/IPC）；stop 回填后随 save 落盘 | `main()` 启动初值（main.cpp，键 `volume`）、`AsyncPipeline::applySessionSettings`（`src/pipeline/pipeline_setup.cpp`） |
+| `volume` | int（默认 100） | 内存：`AsyncPipeline::setVolume`（`src/pipeline/async_pipeline.cpp`）；落盘回填：`stopSessionRuntime` | 会话内音量变化（按键/IPC/控制条）；stop 回填后随 save 落盘。全局运行时选项（同 mpv：换台/切源保持当前音量，不回落启动值） | `AsyncPipeline::applySessionSettings`（`src/pipeline/pipeline_setup.cpp`）：每场 `start()` 经 `applySessionVolumeFromConfig` 从内存配置恢复当前音量并同步控制器镜像，**不依赖 `cfg.isLoaded()`**；`main()` 启动时只读该键打日志，换台循环不再下发启动快照 |
 | `view_mode` | int（默认 0） | 内存：`AsyncPipeline::cycleViewMode`；落盘回填：`stopSessionRuntime` | 会话内视图切换；stop 回填 | `applySessionSettings`（env `MNP_VIEW_MODE` 优先） |
 | `speed` | double（默认 1.0） | 内存：`AsyncPipeline::setSpeed`；落盘回填：`stopSessionRuntime` | stop 回填；**直播会话强制不回填**（有效速度被压成 1x，写回会抹掉用户 VOD 倍速偏好） | `applySessionSettings`（直播会话跳过恢复） |
 | `audio-device` | string（默认 "" = 系统默认） | 内存：`AsyncPipeline::setAudioDevice` | 会话内音频设备切换；靠 stop 时的 save 捎带落盘（自身不调 save） | `main()`（键 `audio-device`，宏 `CONFIG_KEY_AUDIO_DEVICE`） |
