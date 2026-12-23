@@ -1256,6 +1256,13 @@ if(Python3_Interpreter_FOUND)
         LABELS "logic" TIMEOUT 60)
 endif()
 
+# python 客户端回归：控制库平台定位（Windows dll / Linux so）+ 媒体层 SNAPSHOT 解析。
+if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_clients.py")
+    add_test(NAME test_python_clients
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_clients.py)
+    set_tests_properties(test_python_clients PROPERTIES LABELS "logic" TIMEOUT 60)
+endif()
+
 get_property(_mnp_test_names DIRECTORY PROPERTY TESTS)
 foreach(_test IN LISTS _mnp_test_names)
     get_test_property(${_test} ENVIRONMENT _mnp_test_env)

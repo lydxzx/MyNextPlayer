@@ -2,7 +2,9 @@
 # =====================================================================
 # mnp_control.py — MyNextPlayer C ABI 控制接口的 Python（ctypes）绑定
 #
-# 依赖：build/src/core/libmnp_control.so（cmake --build build 产出）
+# 依赖：build/src/core/libmnp_control.so（Linux）或
+#       build-win/src/core/<Config>/mnp_control.dll（Windows），
+#       由 cmake --build build / build-win 产出
 # 命令协议（22 命令，见 include/plugin/mnp_plugin.h）：
 #   play | pause | toggle | quit
 #   seek <秒> | seek_by <秒> | volume <0..150> | speed <0.25..4>
@@ -42,20 +44,49 @@ CTL_ERR_FULL = -3    # 命令队列满
 _ABI_VERSION = 1
 
 
-def _default_lib_path() -> str:
-    """定位 libmnp_control.so（相对本文件向上找 build/）。"""
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for cand in (
-        os.path.join(root, "build", "src", "core", "libmnp_control.so"),
-        os.path.join(root, "build", "libmnp_control.so"),
-        os.path.join(root, "libmnp_control.so"),
-    ):
+def _lib_candidates(root: str, platform: str = sys.platform) -> list:
+    """按平台列出 mnp_control 共享库候选绝对路径（相对仓库根 root）。"""
+    if platform.startswith("win"):
+        rels = (
+            os.path.join("build-win", "src", "core", "Release", "mnp_control.dll"),
+            os.path.join("build-win", "src", "core", "Debug", "mnp_control.dll"),
+            os.path.join("build-win", "src", "core", "mnp_control.dll"),
+            os.path.join("build", "src", "core", "Release", "mnp_control.dll"),
+            os.path.join("build", "src", "core", "mnp_control.dll"),
+            os.path.join("build-win", "mnp_control.dll"),
+            os.path.join("build", "mnp_control.dll"),
+        )
+    else:
+        rels = (
+            os.path.join("build", "src", "core", "libmnp_control.so"),
+            os.path.join("build", "libmnp_control.so"),
+            "libmnp_control.so",
+        )
+    return [os.path.join(root, rel) for rel in rels]
+
+
+def _find_lib(root: str, platform: str = sys.platform) -> Optional[str]:
+    """在仓库根 root 下按平台候选顺序找共享库，找不到返回 None。"""
+    for cand in _lib_candidates(root, platform):
         if os.path.exists(cand):
             return cand
+    return None
+
+
+def _default_lib_path(platform: str = sys.platform) -> str:
+    """定位 mnp_control 共享库（相对本文件向上找 build/ 或 build-win/）。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    found = _find_lib(root, platform)
+    if found:
+        return found
+    if platform.startswith("win"):
+        hint = os.path.join(root, "build-win")
+    else:
+        hint = os.path.join(root, "build")
     raise FileNotFoundError(
-        "libmnp_control.so 未找到，请先构建：cmake --build build（搜索路径：%s）"
-        % os.path.join(root, "build")
+        "mnp_control 共享库未找到，请先构建：cmake --build build / build-win（搜索路径：%s）"
+        % hint
     )
 
 

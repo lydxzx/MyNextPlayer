@@ -699,7 +699,7 @@ r.command("audio_track")  # 循环下一条音轨
 | `get_state()` 返回 `None` | key 拼错（`ERR unknown`）或该 key 当前取不到；连接断开不会返回 `None`，而是抛 `ConnectionError` |
 | seek 后 `pos` 没立刻变 | 命令异步；轮询 `pos` 或等 `EVENT 3` |
 | 日志中文乱码 | 控制台不是 UTF-8：Windows 先 `chcp 65001` |
-| `MnpControl` 在 Windows 加载失败 | 该封装只找 `libmnp_control.so`（Linux 构建）；Windows 请用 IPC 或 `mnp_render.dll` |
+| `MnpControl` 加载共享库失败 | 先按平台构建：Linux 找 `build/src/core/libmnp_control.so`，Windows 找 `build-win/src/core/<Config>/mnp_control.dll`（也可显式传 `lib_path=`） |
 | 双击 exe 后看不到日志/一闪而过 | 原生播放器没有后台日志文件；从 cmd/PowerShell 启动，或设 `MNP_LOG_FILE` 落盘 |
 
 ---

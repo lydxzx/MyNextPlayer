@@ -97,6 +97,12 @@ class MediaClient:
         return "".join(out)
 
     def snapshot(self) -> dict:
+        """拉取完整列表快照。
+
+        条目 dict：index/url/title；服务端缓冲写满截断时（media_service.cpp
+        SNAPSHOT 在行尾追加 "\\ttruncated=1"，该标记不属于标题）额外带
+        "truncated": True。
+        """
         self._sock.sendall(b"SNAPSHOT\n")
         header = self._readline()
         if not header.startswith("OK SNAP "):
@@ -107,11 +113,20 @@ class MediaClient:
             line = self._readline()
             if not line.startswith("ITEM "):
                 raise MediaError(-1, "unexpected snapshot item: " + line)
-            index, url, title = line[5:].split("\t", 2)
+            fields = line[5:].split("\t", 2)
+            if len(fields) != 3:
+                raise MediaError(-1, "unexpected snapshot item: " + line)
+            index, url, title = fields
             if int(index) != len(items):
                 raise MediaError(-1, "snapshot index mismatch")
-            items.append({"index": int(index), "url": self._unescape_field(url),
-                          "title": self._unescape_field(title)})
+            truncated = title.endswith("\ttruncated=1")
+            if truncated:
+                title = title[:-len("\ttruncated=1")]
+            item = {"index": int(index), "url": self._unescape_field(url),
+                    "title": self._unescape_field(title)}
+            if truncated:
+                item["truncated"] = True
+            items.append(item)
         if self._readline() != "END":
             raise MediaError(-1, "snapshot missing END")
         return {"count": int(count), "current": int(current), "repeat": int(repeat),
