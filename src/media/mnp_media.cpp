@@ -42,6 +42,7 @@ std::filesystem::path pathFromUtf8(const std::string& s) {
     if (n > 0) {
         std::wstring w(static_cast<size_t>(n), L'\0');
         if (MultiByteToWideChar(CP_UTF8, 0, p, -1, w.data(), n) > 0) {
+            w.resize(static_cast<size_t>(n - 1));
             return std::filesystem::path(w);
         }
     }
