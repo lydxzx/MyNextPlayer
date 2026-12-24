@@ -408,96 +408,122 @@ int mnp_media_add(MnpMediaList* list, const char* url) {
 
 int mnp_media_add_titled(MnpMediaList* list, const char* url,
                          const char* title) {
-    if (!list || !valid_url(url)) return MNP_MEDIA_ERR_INVALID;
-    // 行式持久化格式不支持内嵌换行/回车：与 history_set 写侧拦截同口径，
-    // 早失败，避免条目入列后到 SAVE 才报 ERR_STATE 且不指向哪一条。
-    const std::string u = url;
-    const std::string t = title ? std::string(title) : std::string();
-    if (u.find('\n') != std::string::npos || u.find('\r') != std::string::npos ||
-        t.find('\n') != std::string::npos || t.find('\r') != std::string::npos) {
-        return MNP_MEDIA_ERR_STATE;
+    try {
+        if (!list || !valid_url(url)) return MNP_MEDIA_ERR_INVALID;
+        // 行式持久化格式不支持内嵌换行/回车：与 history_set 写侧拦截同口径，
+        // 早失败，避免条目入列后到 SAVE 才报 ERR_STATE 且不指向哪一条。
+        const std::string u = url;
+        const std::string t = title ? std::string(title) : std::string();
+        if (u.find('\n') != std::string::npos || u.find('\r') != std::string::npos ||
+            t.find('\n') != std::string::npos || t.find('\r') != std::string::npos) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        // 写侧上限与解析器 kPlaylistMaxEntries 对齐：满 10 万条拒绝追加，避免
+        // "能写进去但读不回来"的持久化裂缝。
+        if (im->items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_STATE;
+        im->items.push_back({u, t});
+        return static_cast<int>(im->items.size() - 1);
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    // 写侧上限与解析器 kPlaylistMaxEntries 对齐：满 10 万条拒绝追加，避免
-    // "能写进去但读不回来"的持久化裂缝。
-    if (im->items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_STATE;
-    im->items.push_back({u, t});
-    return static_cast<int>(im->items.size() - 1);
 }
 
 int mnp_media_load_m3u(MnpMediaList* list, const char* path) {
-    if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
-    std::vector<MediaEntry> added;
-    const ParseStatus st = parse_playlist_file(path, &added);
-    if (st != ParseStatus::Ok) return parse_status_error(st);
+    try {
+        if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
+        std::vector<MediaEntry> added;
+        const ParseStatus st = parse_playlist_file(path, &added);
+        if (st != ParseStatus::Ok) return parse_status_error(st);
 
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    int appended = 0;
-    for (auto& e : added) {
-        if (!e.url.empty()) {
-            im->items.push_back(std::move(e));
-            ++appended;
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        int appended = 0;
+        for (auto& e : added) {
+            if (!e.url.empty()) {
+                im->items.push_back(std::move(e));
+                ++appended;
+            }
         }
+        return appended;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    return appended;
 }
 
 int mnp_media_is_playlist_file(const char* path) {
-    if (!path || !path[0]) return 0;
-    const std::string p(path);
-    // 网络清单（HLS/DASH/UDP/RTP/RTSP/MMS）不是本地 .m3u 播放列表：
-    // 旧逻辑按扩展名把 http(s)://…/master.m3u8 判成本地清单，
-    // mnp_media_load_m3u 用本地文件路径打开必然失败 → "No media file provided"。
-    // URL 交给媒体层（AsyncPipeline 会先抓 master、再选 variant 给 lavf）。
-    // 口径与解析侧 has_url_scheme 一致，不再只拒 http/https。
-    if (has_url_scheme(p)) return 0;
-    // 只看内容：扩展名不参与判定，.txt 与 .m3u 的判定结果必须一致。
-    return looks_like_playlist(p) ? 1 : 0;
+    try {
+        if (!path || !path[0]) return 0;
+        const std::string p(path);
+        // 网络清单（HLS/DASH/UDP/RTP/RTSP/MMS）不是本地 .m3u 播放列表：
+        // 旧逻辑按扩展名把 http(s)://…/master.m3u8 判成本地清单，
+        // mnp_media_load_m3u 用本地文件路径打开必然失败 → "No media file provided"。
+        // URL 交给媒体层（AsyncPipeline 会先抓 master、再选 variant 给 lavf）。
+        // 口径与解析侧 has_url_scheme 一致，不再只拒 http/https。
+        if (has_url_scheme(p)) return 0;
+        // 只看内容：扩展名不参与判定，.txt 与 .m3u 的判定结果必须一致。
+        return looks_like_playlist(p) ? 1 : 0;
+
+    } catch (...) {
+        // OOM 时保守当作非播放列表（不抛出到 C ABI）
+        return 0;
+    }
 }
 
 int mnp_media_load_playlist_at(MnpMediaList* list, int index, const char* path) {
-    if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
-    std::vector<MediaEntry> added;
-    const ParseStatus st = parse_playlist_file(path, &added);
-    if (st != ParseStatus::Ok) return parse_status_error(st);
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    if (index < 0 || index > static_cast<int>(im->items.size())) {
-        return MNP_MEDIA_ERR_RANGE;
+    try {
+        if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
+        std::vector<MediaEntry> added;
+        const ParseStatus st = parse_playlist_file(path, &added);
+        if (st != ParseStatus::Ok) return parse_status_error(st);
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        if (index < 0 || index > static_cast<int>(im->items.size())) {
+            return MNP_MEDIA_ERR_RANGE;
+        }
+        int n = 0;
+        auto it = im->items.begin() + index;
+        for (auto& e : added) {
+            if (e.url.empty()) continue;
+            it = im->items.insert(it, std::move(e)) + 1;
+            ++n;
+        }
+        if (n > 0 && im->current >= 0 && index <= im->current) {
+            im->current += n;   // 保持当前项身份
+        }
+        return n;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    int n = 0;
-    auto it = im->items.begin() + index;
-    for (auto& e : added) {
-        if (e.url.empty()) continue;
-        it = im->items.insert(it, std::move(e)) + 1;
-        ++n;
-    }
-    if (n > 0 && im->current >= 0 && index <= im->current) {
-        im->current += n;   // 保持当前项身份
-    }
-    return n;
 }
 
 int mnp_media_insert(MnpMediaList* list, int index, const char* url) {
-    if (!list || !valid_url(url)) return MNP_MEDIA_ERR_INVALID;
-    const std::string u = url;
-    if (u.find('\n') != std::string::npos || u.find('\r') != std::string::npos) {
-        return MNP_MEDIA_ERR_STATE;
+    try {
+        if (!list || !valid_url(url)) return MNP_MEDIA_ERR_INVALID;
+        const std::string u = url;
+        if (u.find('\n') != std::string::npos || u.find('\r') != std::string::npos) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        if (index < 0 || index > static_cast<int>(im->items.size())) {
+            return MNP_MEDIA_ERR_RANGE;
+        }
+        // 插入同样让条数 +1：满 10 万条拒绝，口径与追加一致。
+        if (im->items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_STATE;
+        im->items.insert(im->items.begin() + index, MediaEntry{u, {}});
+        if (im->current >= 0 && index <= im->current) {
+            ++im->current;  // 保持原当前项身份
+        }
+        return index;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    if (index < 0 || index > static_cast<int>(im->items.size())) {
-        return MNP_MEDIA_ERR_RANGE;
-    }
-    // 插入同样让条数 +1：满 10 万条拒绝，口径与追加一致。
-    if (im->items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_STATE;
-    im->items.insert(im->items.begin() + index, MediaEntry{u, {}});
-    if (im->current >= 0 && index <= im->current) {
-        ++im->current;  // 保持原当前项身份
-    }
-    return index;
 }
 
 int mnp_media_remove(MnpMediaList* list, int index) {
@@ -553,14 +579,19 @@ int mnp_media_get(const MnpMediaList* list, int index,
 
 int mnp_media_get_title(const MnpMediaList* list, int index,
                         char* buf, size_t cap) {
-    if (!list || !buf || cap == 0) return MNP_MEDIA_ERR_INVALID;
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    if (index < 0 || index >= static_cast<int>(im->items.size())) {
-        return MNP_MEDIA_ERR_RANGE;
+    try {
+        if (!list || !buf || cap == 0) return MNP_MEDIA_ERR_INVALID;
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        if (index < 0 || index >= static_cast<int>(im->items.size())) {
+            return MNP_MEDIA_ERR_RANGE;
+        }
+        const MediaEntry& e = im->items[index];
+        return copy_out(e.title.empty() ? base_name(e.url) : e.title, buf, cap);
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    const MediaEntry& e = im->items[index];
-    return copy_out(e.title.empty() ? base_name(e.url) : e.title, buf, cap);
 }
 
 int mnp_media_current(const MnpMediaList* list) {
@@ -639,47 +670,62 @@ int mnp_media_prev(MnpMediaList* list) {
 }
 
 int mnp_media_move(MnpMediaList* list, int from, int to) {
-    if (!list) return MNP_MEDIA_ERR_INVALID;
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    const int n = static_cast<int>(im->items.size());
-    if (from < 0 || from >= n || to < 0 || to >= n) {
-        return MNP_MEDIA_ERR_RANGE;
+    try {
+        if (!list) return MNP_MEDIA_ERR_INVALID;
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        const int n = static_cast<int>(im->items.size());
+        if (from < 0 || from >= n || to < 0 || to >= n) {
+            return MNP_MEDIA_ERR_RANGE;
+        }
+        if (from == to) return MNP_MEDIA_OK;
+        const std::string cur =
+            im->current >= 0 ? im->items[im->current].url : std::string();
+        MediaEntry item = im->items[from];
+        im->items.erase(im->items.begin() + from);
+        im->items.insert(im->items.begin() + to, std::move(item));
+        restore_current(*im, cur);
+        return MNP_MEDIA_OK;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    if (from == to) return MNP_MEDIA_OK;
-    const std::string cur =
-        im->current >= 0 ? im->items[im->current].url : std::string();
-    MediaEntry item = im->items[from];
-    im->items.erase(im->items.begin() + from);
-    im->items.insert(im->items.begin() + to, std::move(item));
-    restore_current(*im, cur);
-    return MNP_MEDIA_OK;
 }
 
 int mnp_media_sort(MnpMediaList* list) {
-    if (!list) return MNP_MEDIA_ERR_INVALID;
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    const std::string cur =
-        im->current >= 0 ? im->items[im->current].url : std::string();
-    std::sort(im->items.begin(), im->items.end(),
-              [](const MediaEntry& a, const MediaEntry& b) {
-                  return a.url < b.url;
-              });
-    restore_current(*im, cur);
-    return MNP_MEDIA_OK;
+    try {
+        if (!list) return MNP_MEDIA_ERR_INVALID;
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        const std::string cur =
+            im->current >= 0 ? im->items[im->current].url : std::string();
+        std::sort(im->items.begin(), im->items.end(),
+                  [](const MediaEntry& a, const MediaEntry& b) {
+                      return a.url < b.url;
+                  });
+        restore_current(*im, cur);
+        return MNP_MEDIA_OK;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
 }
 
 int mnp_media_shuffle(MnpMediaList* list, unsigned int seed) {
-    if (!list) return MNP_MEDIA_ERR_INVALID;
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    const std::string cur =
-        im->current >= 0 ? im->items[im->current].url : std::string();
-    std::mt19937 rng(seed);
-    std::shuffle(im->items.begin(), im->items.end(), rng);
-    restore_current(*im, cur);
-    return MNP_MEDIA_OK;
+    try {
+        if (!list) return MNP_MEDIA_ERR_INVALID;
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        const std::string cur =
+            im->current >= 0 ? im->items[im->current].url : std::string();
+        std::mt19937 rng(seed);
+        std::shuffle(im->items.begin(), im->items.end(), rng);
+        restore_current(*im, cur);
+        return MNP_MEDIA_OK;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
 }
 
 int mnp_media_set_repeat(MnpMediaList* list, int mode) {
@@ -717,92 +763,102 @@ double mnp_media_position(const MnpMediaList* list) {
 }
 
 int mnp_media_save(MnpMediaList* list, const char* path) {
-    if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
-    auto* im = impl_of(list);
-    std::vector<MediaEntry> items;
-    int current = -1;
-    double pos = 0.0;
-    {
-        std::lock_guard<std::mutex> lk(im->mu);
-        items = im->items;
-        current = im->current;
-        pos = im->position;
-    }
-    for (const auto& e : items) {
-        if (e.url.find('\n') != std::string::npos ||
-            e.url.find('\r') != std::string::npos ||
-            e.title.find('\n') != std::string::npos ||
-            e.title.find('\r') != std::string::npos) {
-            return MNP_MEDIA_ERR_STATE;  // 文本格式不支持换行
+    try {
+        if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
+        auto* im = impl_of(list);
+        std::vector<MediaEntry> items;
+        int current = -1;
+        double pos = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            items = im->items;
+            current = im->current;
+            pos = im->position;
         }
-    }
-    const bool ok = writeFileAtomically(path, [&](std::ostream& f) {
-        f << "MNP_MEDIA_V2\n";
-        f << "current=" << current << "\n";
-        char pbuf[64];
-        std::snprintf(pbuf, sizeof(pbuf), "%.6f", pos);
-        f << "position=" << pbuf << "\n";
         for (const auto& e : items) {
-            f << e.url << "\n" << e.title << "\n";
+            if (e.url.find('\n') != std::string::npos ||
+                e.url.find('\r') != std::string::npos ||
+                e.title.find('\n') != std::string::npos ||
+                e.title.find('\r') != std::string::npos) {
+                return MNP_MEDIA_ERR_STATE;  // 文本格式不支持换行
+            }
         }
-        return static_cast<bool>(f);
-    });
-    return ok ? MNP_MEDIA_OK : MNP_MEDIA_ERR_IO;
+        const bool ok = writeFileAtomically(path, [&](std::ostream& f) {
+            f << "MNP_MEDIA_V2\n";
+            f << "current=" << current << "\n";
+            char pbuf[64];
+            std::snprintf(pbuf, sizeof(pbuf), "%.6f", pos);
+            f << "position=" << pbuf << "\n";
+            for (const auto& e : items) {
+                f << e.url << "\n" << e.title << "\n";
+            }
+            return static_cast<bool>(f);
+        });
+        return ok ? MNP_MEDIA_OK : MNP_MEDIA_ERR_IO;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
 }
 
 int mnp_media_load(MnpMediaList* list, const char* path) {
-    if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
-    std::ifstream f(pathFromUtf8(path), std::ios::binary);
-    if (!f) return MNP_MEDIA_ERR_IO;
-    std::string header;
-    std::getline(f, header);
-    header = trim_cr(header);
-    const bool v2 = (header == "MNP_MEDIA_V2");
-    if (!v2 && header != "MNP_MEDIA_V1") {
-        return MNP_MEDIA_ERR_STATE;
-    }
-    std::string cur_line, pos_line;
-    if (!std::getline(f, cur_line) || !std::getline(f, pos_line)) {
-        return MNP_MEDIA_ERR_STATE;
-    }
-    cur_line = trim_cr(cur_line);
-    pos_line = trim_cr(pos_line);
-    if (cur_line.rfind("current=", 0) != 0 || pos_line.rfind("position=", 0) != 0) {
-        return MNP_MEDIA_ERR_STATE;
-    }
-    int current = -1;
-    double pos = 0.0;
     try {
-        current = std::stoi(cur_line.substr(8));
-        pos = std::stod(pos_line.substr(9));
-    } catch (...) {
-        return MNP_MEDIA_ERR_STATE;
-    }
-    std::vector<MediaEntry> items;
-    std::string line;
-    while (std::getline(f, line)) {
-        line = trim_cr(line);
-        if (!v2) {
-            if (!line.empty()) items.push_back({line, {}});
-            continue;
+        if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
+        std::ifstream f(pathFromUtf8(path), std::ios::binary);
+        if (!f) return MNP_MEDIA_ERR_IO;
+        std::string header;
+        std::getline(f, header);
+        header = trim_cr(header);
+        const bool v2 = (header == "MNP_MEDIA_V2");
+        if (!v2 && header != "MNP_MEDIA_V1") {
+            return MNP_MEDIA_ERR_STATE;
         }
-        // V2 成对：URL 行 + 标题行。URL 行为空时也要把成对标题行读掉，
-        // 否则标题行被当成下一条 URL、后续条目整体串位；成对标题缺失即文件结束。
-        std::string title;
-        if (!std::getline(f, title)) break;
-        title = trim_cr(title);
-        if (!line.empty()) items.push_back({line, title});
+        std::string cur_line, pos_line;
+        if (!std::getline(f, cur_line) || !std::getline(f, pos_line)) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        cur_line = trim_cr(cur_line);
+        pos_line = trim_cr(pos_line);
+        if (cur_line.rfind("current=", 0) != 0 || pos_line.rfind("position=", 0) != 0) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        int current = -1;
+        double pos = 0.0;
+        try {
+            current = std::stoi(cur_line.substr(8));
+            pos = std::stod(pos_line.substr(9));
+        } catch (...) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        std::vector<MediaEntry> items;
+        std::string line;
+        while (std::getline(f, line)) {
+            line = trim_cr(line);
+            if (!v2) {
+                if (!line.empty()) items.push_back({line, {}});
+                continue;
+            }
+            // V2 成对：URL 行 + 标题行。URL 行为空时也要把成对标题行读掉，
+            // 否则标题行被当成下一条 URL、后续条目整体串位；成对标题缺失即文件结束。
+            std::string title;
+            if (!std::getline(f, title)) break;
+            title = trim_cr(title);
+            if (!line.empty()) items.push_back({line, title});
+        }
+        if (current < 0 || current >= static_cast<int>(items.size())) {
+            current = -1;
+        }
+        if (pos < 0.0 || !std::isfinite(pos)) pos = 0.0;
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        im->items = std::move(items);
+        im->current = current;
+        im->position = pos;
+        return MNP_MEDIA_OK;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    if (current < 0 || current >= static_cast<int>(items.size())) {
-        current = -1;
-    }
-    if (pos < 0.0 || !std::isfinite(pos)) pos = 0.0;
-    auto* im = impl_of(list);
-    std::lock_guard<std::mutex> lk(im->mu);
-    im->items = std::move(items);
-    im->current = current;
-    im->position = pos;
-    return MNP_MEDIA_OK;
 }
 
 // ── 媒体层历史/续播 ──
@@ -843,45 +899,50 @@ void mnp_media_history_destroy(MnpMediaHistory* h) {
 
 int mnp_media_history_set(MnpMediaHistory* h, const char* url,
                           double seconds) {
-    if (!h || !url || !url[0] || !std::isfinite(seconds)) return MNP_MEDIA_ERR_INVALID;
-    // 线格式（MNP_HISTORY_V1，一行一条）不支持换行/回车：与播放列表保存同口径
-    // 在写侧拦截，避免 url 内嵌 \n/\r 把历史文件拆行、重开后读到截断残段。
-    const std::string u = url;
-    if (u.find('\n') != std::string::npos ||
-        u.find('\r') != std::string::npos) {
-        return MNP_MEDIA_ERR_STATE;
+    try {
+        if (!h || !url || !url[0] || !std::isfinite(seconds)) return MNP_MEDIA_ERR_INVALID;
+        // 线格式（MNP_HISTORY_V1，一行一条）不支持换行/回车：与播放列表保存同口径
+        // 在写侧拦截，避免 url 内嵌 \n/\r 把历史文件拆行、重开后读到截断残段。
+        const std::string u = url;
+        if (u.find('\n') != std::string::npos ||
+            u.find('\r') != std::string::npos) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
+        std::string path;
+        const double pos = seconds > 0.0 ? seconds : 0.0;
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            im->url = url;
+            im->pos = pos;
+            path = im->path;
+        }
+        // 测试/门禁进程禁止落盘（与 stopSessionRuntime 的开关同义）：历史存的是
+        // 带查询串的完整地址，e2e 每开一个流就会把它写进真实历史文件。内存态
+        // 照旧更新，进程内 get 语义不变，只有"跨进程重开"看不到。
+        if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
+        // 写盘在锁外：原子写是磁盘 I/O，持 mu 会把并发的 history_get
+        // 卡到写完为止（磁盘慢时表现为整段卡顿）。快照 pos/url 后写。
+        const bool ok = writeFileAtomically(path, [&](std::ostream& f) {
+            f << "MNP_HISTORY_V1\n";
+            char pbuf[64];
+            std::snprintf(pbuf, sizeof(pbuf), "%.6f", pos);
+            f << pbuf << "\n";
+            f << url << "\n";
+            return static_cast<bool>(f);
+        });
+        if (!ok) return MNP_MEDIA_ERR_IO;
+    #ifndef _WIN32
+        // 历史里存的是带查询串的完整地址：文件只给属主读写。
+        if (chmod(path.c_str(), 0600) != 0) {
+            MNP_LOGW_ERR("Media", "history chmod 0600 failed path=%s", path.c_str());
+        }
+    #endif
+        return MNP_MEDIA_OK;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
-    std::string path;
-    const double pos = seconds > 0.0 ? seconds : 0.0;
-    {
-        std::lock_guard<std::mutex> lk(im->mu);
-        im->url = url;
-        im->pos = pos;
-        path = im->path;
-    }
-    // 测试/门禁进程禁止落盘（与 stopSessionRuntime 的开关同义）：历史存的是
-    // 带查询串的完整地址，e2e 每开一个流就会把它写进真实历史文件。内存态
-    // 照旧更新，进程内 get 语义不变，只有"跨进程重开"看不到。
-    if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
-    // 写盘在锁外：原子写是磁盘 I/O，持 mu 会把并发的 history_get
-    // 卡到写完为止（磁盘慢时表现为整段卡顿）。快照 pos/url 后写。
-    const bool ok = writeFileAtomically(path, [&](std::ostream& f) {
-        f << "MNP_HISTORY_V1\n";
-        char pbuf[64];
-        std::snprintf(pbuf, sizeof(pbuf), "%.6f", pos);
-        f << pbuf << "\n";
-        f << url << "\n";
-        return static_cast<bool>(f);
-    });
-    if (!ok) return MNP_MEDIA_ERR_IO;
-#ifndef _WIN32
-    // 历史里存的是带查询串的完整地址：文件只给属主读写。
-    if (chmod(path.c_str(), 0600) != 0) {
-        MNP_LOGW_ERR("Media", "history chmod 0600 failed path=%s", path.c_str());
-    }
-#endif
-    return MNP_MEDIA_OK;
 }
 
 int mnp_media_history_get(MnpMediaHistory* h, char* url, size_t cap,
@@ -898,22 +959,27 @@ int mnp_media_history_get(MnpMediaHistory* h, char* url, size_t cap,
 }
 
 int mnp_media_history_clear(MnpMediaHistory* h) {
-    if (!h) return MNP_MEDIA_ERR_INVALID;
-    auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
-    std::string path;
-    {
-        std::lock_guard<std::mutex> lk(im->mu);
-        im->url.clear();
-        im->pos = 0.0;
-        path = im->path;
+    try {
+        if (!h) return MNP_MEDIA_ERR_INVALID;
+        auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
+        std::string path;
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            im->url.clear();
+            im->pos = 0.0;
+            path = im->path;
+        }
+        // 文件删除同样移到锁外，与 set 的"锁内只碰内存"一致。
+        std::error_code ec;
+        std::filesystem::remove(pathFromUtf8(path), ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            return MNP_MEDIA_ERR_IO;
+        }
+        return MNP_MEDIA_OK;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    // 文件删除同样移到锁外，与 set 的"锁内只碰内存"一致。
-    std::error_code ec;
-    std::filesystem::remove(pathFromUtf8(path), ec);
-    if (ec && ec != std::errc::no_such_file_or_directory) {
-        return MNP_MEDIA_ERR_IO;
-    }
-    return MNP_MEDIA_OK;
 }
 
 // ── 媒体层协调器：列表决定下一条 URL，回调交给宿主/内核 ──
@@ -936,32 +1002,52 @@ void mnp_media_coordinator_destroy(MnpMediaCoordinator* c) {
 }
 
 int mnp_media_coordinator_play_current(MnpMediaCoordinator* c) {
-    auto* im = reinterpret_cast<MnpMediaCoordinatorImpl*>(c);
-    if (!im || !im->list || !im->play) return MNP_MEDIA_ERR_INVALID;
-    int idx = mnp_media_current(im->list);
-    if (idx < 0) {
-        if (mnp_media_count(im->list) <= 0) return MNP_MEDIA_ERR_STATE;
-        if (mnp_media_set_current(im->list, 0) != 0) return MNP_MEDIA_ERR_STATE;
-        idx = 0;
+    try {
+        auto* im = reinterpret_cast<MnpMediaCoordinatorImpl*>(c);
+        if (!im || !im->list || !im->play) return MNP_MEDIA_ERR_INVALID;
+        int idx = mnp_media_current(im->list);
+        if (idx < 0) {
+            if (mnp_media_count(im->list) <= 0) return MNP_MEDIA_ERR_STATE;
+            if (mnp_media_set_current(im->list, 0) != 0) return MNP_MEDIA_ERR_STATE;
+            idx = 0;
+        }
+        return coord_play_index(im, idx);
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
     }
-    return coord_play_index(im, idx);
 }
 
 int mnp_media_coordinator_next(MnpMediaCoordinator* c) {
-    return coord_advance(c, +1);
+    try {
+        return coord_advance(c, +1);
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
 }
 
 int mnp_media_coordinator_prev(MnpMediaCoordinator* c) {
-    return coord_advance(c, -1);
+    try {
+        return coord_advance(c, -1);
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
 }
 
 int mnp_media_coordinator_on_eof(MnpMediaCoordinator* c) {
-    auto* im = reinterpret_cast<MnpMediaCoordinatorImpl*>(c);
-    if (!im || !im->list || !im->play) return MNP_MEDIA_ERR_INVALID;
-    const int idx = mnp_media_next(im->list);
-    if (idx < 0) return 0;  // 已到末尾：内核保持 EOF 状态
-    if (coord_play_index(im, idx) != 0) return MNP_MEDIA_ERR_STATE;
-    return 1;
+    try {
+        auto* im = reinterpret_cast<MnpMediaCoordinatorImpl*>(c);
+        if (!im || !im->list || !im->play) return MNP_MEDIA_ERR_INVALID;
+        const int idx = mnp_media_next(im->list);
+        if (idx < 0) return 0;  // 已到末尾：内核保持 EOF 状态
+        if (coord_play_index(im, idx) != 0) return MNP_MEDIA_ERR_STATE;
+        return 1;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
 }
 
 }  // extern "C"

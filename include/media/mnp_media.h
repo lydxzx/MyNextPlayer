@@ -26,6 +26,7 @@ extern "C" {
 #define MNP_MEDIA_ERR_IO      (-3)
 #define MNP_MEDIA_ERR_STATE   (-4)
 #define MNP_MEDIA_ERR_LIMIT   (-5)   /* 清单超限（文件 16 MiB / 单行 8 KiB / 10 万条） */
+#define MNP_MEDIA_ERR_NOMEM   (-6)   /* 内存不足：C ABI 边界拦截 std::bad_alloc/length_error 等异常 */
 
 /* 循环模式 */
 #define MNP_MEDIA_REPEAT_OFF  0

@@ -691,6 +691,11 @@ endif()
 # 内核外列表：CRUD/上下曲/循环/排序/随机/持久化/恢复
 mnp_add_test(test_media_list logic tests/test_media_list.cpp
     src/media/mnp_media.cpp)
+# Batch 100（MED-3）：mnp_media C ABI 边界分配失败兜底（全局 operator new 倒计数注入）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_abi_nomem.cpp")
+    mnp_add_test(test_media_abi_nomem logic tests/test_media_abi_nomem.cpp
+        src/media/mnp_media.cpp)
+endif()
 mnp_add_test(test_loudnorm  logic  tests/test_loudnorm.cpp
     src/core/audio/LoudnessNormalizer.cpp)
 mnp_add_test(test_eq_drc logic tests/test_eq_drc.cpp
