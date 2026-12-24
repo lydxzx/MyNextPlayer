@@ -144,6 +144,9 @@ public:
     void resumePlayback();
     void stopPlayback();
     void setVolume(int volume);
+    // 静音/取消静音：只切输出增益（0 / 当前 volume_），不改 volume_、不写配置
+    // volume —— 静音后换台/退出再恢复仍是用户音量，不会归零。
+    void setMuted(bool muted) override;
     void requestImmediateRender();
 
     // ========== 字幕 ==========

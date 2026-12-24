@@ -684,6 +684,13 @@ void AsyncPipeline::setVolume(int volume) {
     jishi::config::ConfigManager::getInstance().setInt("volume", volume_);
 }
 
+void AsyncPipeline::setMuted(bool muted) {
+    // 静音/音量是两个独立属性（同 mpv）：静音只把输出增益切到 0 / 恢复当前
+    // volume_，不改 volume_，也不写配置 volume。旧实现由 PlayerController::mute
+    // 调 setVolume(0)，会把配置写成 0：静音后换台/重启音量就归零。
+    audio_output_.setVolume(muted ? 0 : volume_);
+}
+
 // ──────────────────────────────────────────────────────────
 // 音频输出设备
 // ──────────────────────────────────────────────────────────

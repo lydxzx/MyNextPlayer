@@ -891,6 +891,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_volume_persist_switch.cpp")
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_volume_persist_switch ${MNP_SUBTITLE_DEPS})
 endif()
+# Batch 99：静音不改写音量（静音只切输出增益；静音后换台/重启恢复用户音量而非 0）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mute_preserves_volume.cpp")
+    mnp_add_test(test_mute_preserves_volume engine tests/test_mute_preserves_volume.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_mute_preserves_volume ${MNP_SUBTITLE_DEPS})
+endif()
 # Batch 88：isHwPixelFormat 硬件帧格式判定（DXVA2_VLD 缺口）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hw_pixfmt.cpp")
     mnp_add_test(test_hw_pixfmt logic tests/test_hw_pixfmt.cpp)

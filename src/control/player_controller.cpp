@@ -402,9 +402,11 @@ void PlayerController::mute() {
     if (!muted_) {
         muted_ = true;
         // 状态变化走日志体系（旧实现的 4 条 printf 是调试残留，绕过级别与限流）
-        MNP_LOGI_ERR("Audio", "audio.mute muted=1 volume=0");
+        MNP_LOGI_ERR("Audio", "audio.mute muted=1");
         if (pipeline_) {
-            pipeline_->setVolume(0);
+            // 静音只切输出增益，不改音量镜像/配置 volume（旧实现调 setVolume(0)
+            // 会把配置写 0：静音后换台/退出重启音量归零）。
+            pipeline_->setMuted(true);
             // 【关键修复】立即触发一次渲染，确保OSD立即显示
             pipeline_->requestImmediateRender();
         }
@@ -416,7 +418,7 @@ void PlayerController::unmute() {
     if (muted_) {
         muted_ = false;
         if (pipeline_) {
-            pipeline_->setVolume(volume_);
+            pipeline_->setMuted(false);
             // 【关键修复】立即触发一次渲染，确保OSD立即显示
             pipeline_->requestImmediateRender();
         }
