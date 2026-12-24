@@ -9,6 +9,7 @@
 #include "pipeline/diag_ring.h"
 #include "pipeline/startup_probe.h"
 #include "pipeline/session_volume_restore.h"
+#include "pipeline/session_prefs_restore.h"
 #include "util/log.h"
 #include "common/mnp_open_policy.h"   // Batch 54：网络源判定与协议白名单同源
 #include "util/mnp_home.h"
@@ -186,32 +187,38 @@ void AsyncPipeline::applySessionSettings() {
         // 没有配置文件、本次会话内调过音量，换台也能保持。0..150 全值域有效
         //（口径与可达性见 pipeline/session_volume_restore.h）。
         jishi::pipeline::applySessionVolumeFromConfig(cfg, controller_.get(), *this);
-        if (cfg.isLoaded()) {
-            // MNP_VIEW_MODE 覆盖配置文件那一份：像素门禁必须能钉住某一档画面
-            // 模式，而 view_mode 原本只有"按键 + 持久化配置"两个来源——门禁不该去写用户的
+        // 视图模式与倍速同样是会话内可写的全局偏好（cycleViewMode/setSpeed 写入
+        // 内存配置，stop() 统一落盘）：恢复不能依赖 cfg.isLoaded()——启动时没有
+        // 配置文件时 MNP_VIEW_MODE 门禁要生效，且 VOD 2x → 直播（强制 1x）→ 回
+        // VOD 仍要从内存配置恢复 2x；getter 未加载时返回默认值，无条件读取安全。
+        {
+            // MNP_VIEW_MODE 覆盖配置那一份：像素门禁必须能钉住某一档画面模式，
+            // 而 view_mode 原本只有"按键 + 持久化配置"两个来源——门禁不该去写用户的
             // 配置文件（那是共享状态）。与 MNP_DUMP_PTS / MNP_D3D11_DIAG_CLEAR 同一类：
             // 为验收而存在的诊断开关，不是特性位。
-            const char* vm_env = mnp_env("MNP_VIEW_MODE");
-            int vm = vm_env ? atoi(vm_env) : cfg.getInt("view_mode", 0);
-            if (vm >= 0 && vm <= 2) {
+            int vm = 0;
+            if (jishi::pipeline::resolveSessionViewMode(
+                    mnp_env("MNP_VIEW_MODE"), cfg.getInt("view_mode", 0), vm)) {
                 renderer_.setViewMode(vm);
             }
-            double sp = cfg.getDouble("speed", 1.0);
-            if (sp > 0.05 && sp < 4.05 && std::fabs(sp - 1.0) > 0.01) {
+        }
+        {
+            const double saved = cfg.getDouble("speed", 1.0);
+            double sp = 1.0;
+            const auto act = jishi::pipeline::resolveSessionSpeed(saved, is_live_stream_, sp);
+            if (act == jishi::pipeline::SessionSpeedRestore::kApply) {
+                setSpeed(sp);
+            } else if (act == jishi::pipeline::SessionSpeedRestore::kLiveSkip) {
                 // 【直播边界】直播没有"未来数据"可追赶：2x 只会把已解码
                 // 音频/视频耗尽后失步。配置里的倍速是给 VOD 的偏好，不能
                 // 套到直播上；本会话强制 1x，配置值保留，下一条 VOD 再恢复。
-                if (is_live_stream_) {
-                    MNP_LOGD_STREAM_OUT("Pipeline",
-                        "speed.restore skipped reason=live_stream saved=" << sp);
-                } else {
-                    setSpeed(sp);
-                }
+                MNP_LOGD_STREAM_OUT("Pipeline",
+                    "speed.restore skipped reason=live_stream saved=" << saved);
             }
-            // 字幕字号缩放统一在 SubtitleRenderer::applyStyleOverrides 处理
-            // （subtitle.font_scale 为规范键，subtitle_scale 仅作兼容别名），
-            // 管线不再调用渲染器级 setFontScale，避免两套键相乘。
         }
+        // 字幕字号缩放统一在 SubtitleRenderer::applyStyleOverrides 处理
+        // （subtitle.font_scale 为规范键，subtitle_scale 仅作兼容别名），
+        // 管线不再调用渲染器级 setFontScale，避免两套键相乘。
     }
 
     // 门控激活时音频输出不启动（等首帧视频）；无音频流或门控已释放才立即启动

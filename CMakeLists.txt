@@ -902,6 +902,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mute_preserves_volume.cpp")
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_mute_preserves_volume ${MNP_SUBTITLE_DEPS})
 endif()
+# Batch 101：换台/直播往返恢复视图模式与倍速（不依赖 cfg.isLoaded()，无配置文件也保持）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_prefs_restore.cpp")
+    mnp_add_test(test_session_prefs_restore logic tests/test_session_prefs_restore.cpp)
+endif()
 # Batch 88：isHwPixelFormat 硬件帧格式判定（DXVA2_VLD 缺口）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hw_pixfmt.cpp")
     mnp_add_test(test_hw_pixfmt logic tests/test_hw_pixfmt.cpp)

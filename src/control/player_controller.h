@@ -120,7 +120,7 @@ namespace jishi { namespace control {
         int osd_duration_ms_ = 0;  // 配置覆盖值（0=沿用调用方时长）
         
         // 音量状态
-        int volume_ = 100;  // 0-100
+        int volume_ = 100;  // 0-150（>100 为软件增益 boost，口径见 setVolume）
         bool muted_ = false;
         // 字幕显示镜像（随本控制器/会话存活；不能用函数内 static，否则管线
         // 重建后新会话默认显示，镜像仍记隐藏，T 键首按语义反）
