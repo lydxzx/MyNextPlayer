@@ -170,6 +170,9 @@ namespace jishi { namespace render {
     private:
         // 【方案1】HW 帧（AV_PIX_FMT_CUDA）零拷贝上传：注册 GL 纹理 + CUDA 设备拷贝
         bool uploadCudaFrameZeroCopy(AVFrame* frame);
+        // interop 连续失败计数（VAAPI/CUDA/D3D11 共用）：一次瞬时失败就永久
+        // 降级会把整场 4K 变成同步回拷；达阈值(true)才置 interop_broke_。
+        bool noteInteropFailure(const char* event, const char* reason);
 #ifndef _WIN32
         // 【VAAPI 零拷贝】DRM_PRIME 平面 → EGLImage → GL 纹理（不落 CPU）
         // 返回值：0=成功；>0=帧级解码错误（丢弃本帧，interop 保持）；

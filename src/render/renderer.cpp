@@ -358,6 +358,24 @@ bool Renderer::drawSpectrum(unsigned char* bitmap, int bitmap_w, int bitmap_h) {
     return true;
 }
 
+// interop 连续失败计数（三后端共用：VAAPI / CUDA / D3D11）。
+// 一次瞬时失败就永久降级会把整场 4K 变成同步回拷（VAAPI 实测 50fps → 1.3fps）；
+// 达阈值才置 interop_broke_，由管线改走 CPU 回读。成功一帧后调用方清零 streak。
+bool Renderer::noteInteropFailure(const char* event, const char* reason) {
+    if (interop_broke_) return true;
+    ++interop_fail_streak_;
+    const char* why = (reason && *reason) ? reason : "unknown";
+    if (interop_fail_streak_ >= 3) {
+        interop_broke_ = true;
+        MNP_LOGW_ERR("GL", "%s state=broken reason=%s retries=%d limit=3 "
+                     "action=sync_cpu", event, why, interop_fail_streak_);
+        return true;
+    }
+    MNP_LOGW_ERR("GL", "%s state=retry reason=%s retry=%d limit=3",
+                 event, why, interop_fail_streak_);
+    return false;
+}
+
 bool Renderer::render(AVFrame* frame) {
     if (!frame) {
         return false;
@@ -415,9 +433,17 @@ bool Renderer::render(AVFrame* frame) {
         // ════════════════════════════════════════════════════════
         if (frame->format == AV_PIX_FMT_CUDA) {
             if (!uploadCudaFrameZeroCopy(frame)) {
-                interop_broke_ = true;
+                // 与 VAAPI 同口径：连续 3 次才判破裂（注册/映射/拷贝的瞬时
+                // 失败不应一次性永久关掉零拷贝）
+                const char* ireason = jishi::gfx::cuda_gfx_last_gl_interop_reason();
+                const int iret = jishi::gfx::cuda_gfx_last_gl_interop_error();
+                char rbuf[96];
+                snprintf(rbuf, sizeof(rbuf), "%s_ret=%d",
+                         ireason ? ireason : "cuda_interop", iret);
+                noteInteropFailure("cuda.interop", rbuf);
                 return false;  // 交给管线降级处理（本帧跳过）
             }
+            interop_fail_streak_ = 0;
             return gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_) == 0;
         }
 
@@ -435,20 +461,7 @@ bool Renderer::render(AVFrame* frame) {
             if (urc < 0) {
                 // 真 interop 故障：连续 3 次才判定破裂（一次瞬态失败就永久
                 // 降级会把整场 4K 变成同步 DtoH，实测 50fps → 1.3fps）
-                if (!interop_broke_) {
-                    if (++interop_fail_streak_ >= 3) {
-                        interop_broke_ = true;
-                        MNP_LOGW_ERR("GL", "vaapi.egl interop_broken reason=%s "
-                                     "retries=%d limit=3 action=sync_cpu",
-                                     vaapi_err_.empty() ? "unknown" : vaapi_err_.c_str(),
-                                     interop_fail_streak_);
-                    } else {
-                        MNP_LOGW_ERR("GL", "vaapi.egl interop_fail reason=%s "
-                                     "retry=%d limit=3",
-                                     vaapi_err_.empty() ? "unknown" : vaapi_err_.c_str(),
-                                     interop_fail_streak_);
-                    }
-                }
+                noteInteropFailure("vaapi.egl", vaapi_err_.c_str());
                 return false;
             }
             interop_fail_streak_ = 0;
@@ -469,9 +482,12 @@ bool Renderer::render(AVFrame* frame) {
             // 而 GPU 侧只占 0.55ms ⇒ 大头在 CPU 侧提交，必须先知道是哪一段。
             const auto t_c0 = std::chrono::steady_clock::now();
             if (!uploadD3D11FrameInterop(frame)) {
-                interop_broke_ = true;
+                // 与 VAAPI/CUDA 同口径：keyed mutex 超时、注册/映射抖动都可能是
+                // 瞬时的，连续 3 次才判定 interop 破裂。
+                noteInteropFailure("d3d11.interop", "upload_failed");
                 return false;  // 交给管线降级处理（本帧跳过）
             }
+            interop_fail_streak_ = 0;
             const auto t_c1 = std::chrono::steady_clock::now();
             const int draw_rc = gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_);
             const auto t_c2 = std::chrono::steady_clock::now();
