@@ -32,9 +32,7 @@ bool AsyncPipeline::trySkipRedundantSettle(double target_pts, bool settle) {
         const double landing =
             last_seek_landing_sec_.load(std::memory_order_relaxed);
         if (landing > 0.0 && std::fabs(target_pts - landing) < 0.25) {
-            if (!seek_coord_.seek_req_pending_.load()) {
-                seek_coord_.seek_in_flight_.store(false);
-            }
+            seek_coord_.clearInFlightIfNoPending();
             seek_coord_.noteSeekDone(target_pts);
             return true;
         }
@@ -279,9 +277,8 @@ void AsyncPipeline::finishSeekExecution(double target_pts, bool was_paused) {
         seek_exec_ms_ = ts_e.tv_sec * 1000 + ts_e.tv_nsec / 1000000;
     }
     // 连击时可能又有新请求在等：只在队列清空后才结束"seek 在途"状态
-    if (!seek_coord_.seek_req_pending_.load()) {
-        seek_coord_.seek_in_flight_.store(false);
-    }
+    //（判定与清零在同一把锁内完成，避免投递端交错写入后被留在 true）
+    seek_coord_.clearInFlightIfNoPending();
 
     // SEEK 插件事件延后到渲染线程广播（on_event 契约=渲染线程回调）
     seek_coord_.noteSeekDone(target_pts);   // done_target/flag 记账收进

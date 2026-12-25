@@ -173,13 +173,15 @@ namespace jishi { namespace render {
         // interop 连续失败计数（VAAPI/CUDA/D3D11 共用）：一次瞬时失败就永久
         // 降级会把整场 4K 变成同步回拷；达阈值(true)才置 interop_broke_。
         bool noteInteropFailure(const char* event, const char* reason);
+        // 连续 interop 失败次数（三后端共用，成功即清零）。必须在平台守卫之外：
+        // resetInteropHealth 与 noteInteropFailure/CUDA/D3D11 分支都无守卫引用它。
+        int interop_fail_streak_ = 0;
 #ifndef _WIN32
         // 【VAAPI 零拷贝】DRM_PRIME 平面 → EGLImage → GL 纹理（不落 CPU）
         // 返回值：0=成功；>0=帧级解码错误（丢弃本帧，interop 保持）；
         //         <0=interop 失败（计入连续失败，达阈值才判定破裂）
         int uploadVaapiFrameEgl(AVFrame* frame);
         std::string vaapi_err_;          // 最近一次绑定失败原因（日志用）
-        int interop_fail_streak_ = 0;    // 连续 interop 失败次数（成功即清零）
         struct VaapiEgl* vaapi_egl_ = nullptr;
 #endif
 #ifdef _WIN32

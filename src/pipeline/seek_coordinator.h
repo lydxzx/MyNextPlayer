@@ -207,14 +207,20 @@ public:
     // 返回 true 时 *target = 累积目标（seek_intent_time_，不随落点回写）。
     bool takeSettleRequest(double* target, long long now_ms);
 
-    // seek() 的状态记账（原 seek() 主体状态段）：连击覆盖写请求目标、
-    // 预置显示意图（target/intent/just_seeked）、首个请求记 post_ms、
-    // 置 in_flight。调用方须先完成 video_queue_->clear()（唤醒 demux），
-    // pending 最后置位 ⇒ demux 消费时意图必已可见（原顺序保持）。
+    // seek() 的状态记账：连击覆盖写请求目标、预置显示意图、首个请求记
+    // post_ms、置 in_flight。调用方须先完成 video_queue_->clear()（唤醒 demux）。
+    // pending/in_flight/target/seq 的配对写入在 seek_req_mu_ 内完成：先写目标与
+    // in_flight，最后发布 pending ⇒ demux 消费时意图必已可见。
     void postRequest(double target_pts, bool keyframes_only = false);
 
-    // demuxLoop 顶部消费：pending 在则取目标并清 pending（原 2844-2846）。
+    // demuxLoop 顶部消费：在 seek_req_mu_ 内取走 pending 并读目标（与投递互斥）。
     bool takePendingRequest(double* target);
+
+    // 无未消费 pending 时结束 seek 在途（与 postRequest 同一临界区口径）。
+    // 供 finishSeekExecution / seek 失败回滚 / 冗余跳过三处统一调用，避免
+    // "消费端读到 pending=false 清 in_flight、投递端随后又置 in_flight=true"
+    // 的交错把 in_flight 永久留在 true。
+    void clearInFlightIfNoPending();
 
     // 【控制面】可中断的等拍睡眠（demux 线程用，替代 throttle 的
     // sleep_for(10ms)）：只有请求投递会提前唤醒，稳态等待时长不变。
@@ -273,6 +279,11 @@ public:
 private:
     void seekReadyBit(uint64_t gen, unsigned bit, const char* where);
     mutable std::mutex settle_ready_mu_;
+    // 保护 seek_req_pending_/seek_in_flight_/seek_req_target_/seek_req_seq_
+    // 的一致配对：投递（postRequest）与消费（takePendingRequest）及收尾
+    // （clearInFlightIfNoPending）互斥。临界区只做原子读写、不获取其它锁，
+    // 持锁时长为纳秒级，与 wait_mu_（睡眠等待用）不交叉。
+    std::mutex seek_req_mu_;
     // 【控制面】只用于 sleepUnlessPending 这一个等待点：
     // 谓词读 seek_req_pending_/settle_req_pending_，投递侧 notify_all。
     std::mutex wait_mu_;

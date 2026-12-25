@@ -104,7 +104,11 @@ public:
         return refs_.fetch_add(1, std::memory_order_relaxed) + 1;
     }
     STDMETHODIMP_(ULONG) Release() override {
-        return refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        // COM 契约：引用计数归零必须自销毁，否则每次 open/close 泄漏一个
+        // DefaultDeviceNotify（new 出来、close 时仅 Release 一次）。
+        const ULONG n = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (n == 0) delete this;
+        return n;
     }
     STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
     STDMETHODIMP OnDeviceAdded(LPCWSTR) override { return S_OK; }

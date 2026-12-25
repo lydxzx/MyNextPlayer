@@ -308,10 +308,7 @@ void SeekCoordinator::noteAudioTrimAcked(uint64_t gen) {
 
 void SeekCoordinator::postRequest(double target_pts, bool keyframes_only) {
     // 连击合并：pending 未消费时新请求直接覆盖（最新意图优先，不丢操作）。
-    // 注意顺序契约：req_target 先写、pending 最后置——demux 只在 pending
-    // 为真后读目标，调用方（seek()）已在本次调用前完成队列 clear。
     seek_req_keyframes_.store(keyframes_only, std::memory_order_relaxed);
-    seek_req_target_.store(target_pts);
     seek_target_time_.store(target_pts, std::memory_order_relaxed);
     // 用户请求意图（不随 keyframe 落点回写）：seekBy 的相对基准。
     seek_intent_time_.store(target_pts, std::memory_order_relaxed);
@@ -322,11 +319,19 @@ void SeekCoordinator::postRequest(double target_pts, bool keyframes_only) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const long long post_ms = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
     last_req_ms_.store(post_ms, std::memory_order_relaxed);   // 连击静默窗锚点
-    seek_req_seq_.fetch_add(1, std::memory_order_relaxed);   // 攒拍计数（连击判据）
-    if (!seek_req_pending_.exchange(true)) {
-        seek_post_ms_.store(post_ms);
+    // 请求合并与在途标记在锁内成对更新：先写目标与 in_flight，最后发布 pending。
+    // 与消费端（takePendingRequest 同锁取走 pending）互斥，避免读后清窗口把新
+    // 请求抹掉；in_flight 先于 pending 可见，避免收尾端误清后又被置回 true。
+    {
+        std::lock_guard<std::mutex> lk(seek_req_mu_);
+        seek_req_target_.store(target_pts);
+        seek_req_seq_.fetch_add(1, std::memory_order_relaxed);   // 攒拍计数
+        seek_in_flight_.store(true, std::memory_order_relaxed);
+        if (!seek_req_pending_.load(std::memory_order_relaxed)) {
+            seek_post_ms_.store(post_ms);
+        }
+        seek_req_pending_.store(true, std::memory_order_release);
     }
-    seek_in_flight_.store(true);
     if (seektrace::enabled()) {
         char extra[160];
         snprintf(extra, sizeof(extra), "kind=throttle target=%.3f intent=%.3f mode=%s",
@@ -357,19 +362,23 @@ void SeekCoordinator::sleepUnlessPending(int ms) {
 }
 
 bool SeekCoordinator::takePendingRequest(double* target) {
-    if (!seek_req_pending_.load()) {
-        return false;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lk(seek_req_mu_);
+        if (!seek_req_pending_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        *target = seek_req_target_.load(std::memory_order_relaxed);
+        seq = seek_req_seq_.load(std::memory_order_relaxed);
+        seek_req_pending_.store(false, std::memory_order_release);
     }
-    *target = seek_req_target_.load();
     // 攒拍计数：本次消费对应"自上次消费以来的投递数"。
     // demux 线程单线程触达（seek_consumed_seq_），无需原子。
-    const uint64_t seq = seek_req_seq_.load(std::memory_order_relaxed);
     last_consume_arrivals_ = seq - seek_consumed_seq_;
     seek_consumed_seq_ = seq;
     // 【取证】跨线程快照（仅供诊断打印读取）
     diag_consumed_seq_.store(seek_consumed_seq_, std::memory_order_relaxed);
     diag_last_arrivals_.store(last_consume_arrivals_, std::memory_order_relaxed);
-    seek_req_pending_.store(false);
     if (seektrace::enabled()) {
         char extra[160];
         snprintf(extra, sizeof(extra), "kind=throttle target=%.3f arrivals=%llu",
@@ -378,6 +387,13 @@ bool SeekCoordinator::takePendingRequest(double* target) {
                        seq, extra);
     }
     return true;
+}
+
+void SeekCoordinator::clearInFlightIfNoPending() {
+    std::lock_guard<std::mutex> lk(seek_req_mu_);
+    if (!seek_req_pending_.load(std::memory_order_acquire)) {
+        seek_in_flight_.store(false, std::memory_order_release);
+    }
 }
 
 long long SeekCoordinator::takeQueuedPostMs() {

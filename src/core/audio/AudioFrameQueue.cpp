@@ -154,8 +154,13 @@ int AudioFrameQueue::pop(uint8_t* buffer, int buffer_size) {
         // 暂无数据（回调不等待）。若期间发生 clear，
         // 同步丢弃语义：read_pos 推进到 write_pos（本线程独占写，无竞态）
         if (clear_gen_.load(std::memory_order_acquire) != gen0) {
-            read_pos_.store(write_pos_.load(std::memory_order_acquire),
-                            std::memory_order_release);
+            // 与 pop 开头的惰性清理同口径：抬到 clear_mark_（clear 时是 clear 时刻
+            // 写指针，dropBefore 时是保留块起点），而不是 write_pos——后者会把
+            // dropBefore 保留下来的后缀或 clear 之后新写入的 PCM 一并跳过。
+            const uint64_t mark = clear_mark_.load(std::memory_order_acquire);
+            if (mark > r) {
+                read_pos_.store(mark, std::memory_order_release);
+            }
         }
         return 0;
     }
@@ -173,13 +178,15 @@ int AudioFrameQueue::pop(uint8_t* buffer, int buffer_size) {
         std::memcpy(buffer + first, buffer_, n - first);
     }
 
-    // 【clear 竞态防护】拷贝期间发生 clear：本次数据在 clear 语义下已作废，
-    // 返回 0（调用方填静音）并把 read_pos 推进到 write_pos——绝不返回
-    // 已被 clear 丢弃的旧数据（回归：read_pos 回退导致重读已清数据）。
+    // 【clear 竞态防护】拷贝期间世代变化：本次拷出的数据不作废返回，返回 0
+    //（调用方填静音）并把 read_pos 抬到 clear_mark_（只抬不降）——对 clear
+    // 即丢到 clear 时写指针、对 dropBefore 即丢到保留块起点，绝不跳过保留段。
     // read_pos 仅由消费线程写（本函数），单调前进，无 CAS 必要。
     if (clear_gen_.load(std::memory_order_acquire) != gen0) {
-        read_pos_.store(write_pos_.load(std::memory_order_acquire),
-                        std::memory_order_release);
+        const uint64_t mark = clear_mark_.load(std::memory_order_acquire);
+        if (mark > r) {
+            read_pos_.store(mark, std::memory_order_release);
+        }
         return 0;
     }
 

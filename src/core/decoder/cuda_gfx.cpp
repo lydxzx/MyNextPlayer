@@ -237,22 +237,38 @@ static int g_reg_w = 0, g_reg_h = 0;
 // 既不能映射也不能注销；只比纹理 ID 会把旧资源当成“已注册”。
 static CUcontext g_reg_ctx = nullptr;
 static std::atomic<bool> g_interop_broken{false};
-static bool g_interop_err_logged = false;
+static std::atomic<bool> g_interop_err_logged{false};
 static std::atomic<int> g_last_gl_interop_err{0};
 static const char* g_last_gl_interop_reason = "none";
 
+static std::atomic<int> g_interop_fail_streak{0};   // 连续 interop 失败次数（成功清零）
+
 static void mark_interop_broken(const char* where, CUresult r) {
-    // 记录真实失败环节与返回码：降级日志若只写固定 reason，取证会失真
-    // （曾出现 copy/map 失败却报 register_failed、ret 取到上次成功的 0）。
+    // 记录真实失败环节与返回码：降级日志若只写固定 reason，取证会失真。
+    // 连续 3 次才判定 interop 基础设施破裂（与 Renderer::noteInteropFailure
+    // 同口径）：此前任一瞬时失败即永久置 g_interop_broken，使上层的"3 次
+    // 重试、成功清零"形同虚设，一次抖动就把整场 4K 变成 CPU 回拷。
     g_last_gl_interop_reason = where;
     if (r != 0) g_last_gl_interop_err.store((int)r);
-    bool expected = false;
-    if (g_interop_broken.compare_exchange_strong(expected, true) || !g_interop_err_logged) {
-        g_interop_err_logged = true;
-        MNP_LOGW_STREAM_ERR("Decoder", "cuda.interop state=fallback where=" << where
-                        << " CUresult=" << r << " -> CPU transfer");
+    const int streak = g_interop_fail_streak.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (streak >= 3) {
+        g_interop_broken.store(true, std::memory_order_release);
+        bool expected = false;
+        if (g_interop_err_logged.compare_exchange_strong(expected, true)) {
+            MNP_LOGW_STREAM_ERR("Decoder", "cuda.interop state=broken where=" << where
+                            << " CUresult=" << r << " retries=" << streak
+                            << " limit=3 action=cpu_transfer");
+        }
+        return;
     }
-    g_interop_err_logged = true;
+    MNP_LOGW_STREAM_ERR("Decoder", "cuda.interop state=retry where=" << where
+                    << " CUresult=" << r << " retry=" << streak << " limit=3");
+}
+
+// 输入帧/上下文状态类错误：不视为 interop 基础设施故障、不计入降级计数，
+// 返回 false 让下一帧走重注册或正常路径恢复（仅记录原因供诊断）。
+static void note_interop_nonfatal(const char* where) {
+    g_last_gl_interop_reason = where;
 }
 
 // ─────────────────────────────────────────────────────
@@ -484,8 +500,9 @@ void cuda_gfx_set_context(AVBufferRef* cuda_hw_device_ctx) {
         g_reg_y = g_reg_uv = 0;
         g_reg_w = g_reg_h = 0;
         g_reg_ctx = nullptr;
-        g_interop_broken = false;
-        g_interop_err_logged = false;
+        g_interop_broken.store(false, std::memory_order_release);
+        g_interop_fail_streak.store(0, std::memory_order_relaxed);
+        g_interop_err_logged.store(false, std::memory_order_relaxed);
         g_last_gl_interop_err.store(0);
         g_last_gl_interop_reason = "none";
         {
@@ -837,6 +854,7 @@ bool cuda_gfx_interop_register(unsigned tex_y, unsigned tex_uv, int width, int h
     g_reg_y = tex_y; g_reg_uv = tex_uv;
     g_reg_w = width; g_reg_h = height;
     g_reg_ctx = g_ctx;
+    g_interop_fail_streak.store(0, std::memory_order_relaxed);
     g_last_gl_interop_err.store(0);
     g_last_gl_interop_reason = "none";
     MNP_LOGD_STREAM_OUT("Decoder", "interop textures registered: y=" << tex_y << " uv=" << tex_uv
@@ -865,8 +883,9 @@ void cuda_gfx_interop_invalidate() {
     g_reg_y = g_reg_uv = 0;
     g_reg_w = g_reg_h = 0;
     g_reg_ctx = nullptr;
-    g_interop_broken = false;
-    g_interop_err_logged = false;
+    g_interop_broken.store(false, std::memory_order_release);
+    g_interop_fail_streak.store(0, std::memory_order_relaxed);
+    g_interop_err_logged.store(false, std::memory_order_relaxed);
     g_last_gl_interop_err.store(0);
     g_last_gl_interop_reason = "none";
 }
@@ -875,13 +894,14 @@ bool cuda_gfx_interop_copy(AVFrame* hw_frame) {
     if (g_interop_broken.load()) return false;
     if (!g_res_y || !g_res_uv || !hw_frame ||
         hw_frame->format != AV_PIX_FMT_CUDA || !hw_frame->hw_frames_ctx) {
-        mark_interop_broken("invalid_frame", -1);
+        note_interop_nonfatal("invalid_frame");
         return false;
     }
     if (g_reg_ctx != g_ctx || !g_ctx) {
         // 资源属于另一个（可能已销毁的）CUDA 上下文：映射会失败甚至挂死驱动。
-        // 只有真正“换了上下文”才降级；新的上下文会在下一帧重新注册。
-        mark_interop_broken("context_mismatch", -1);
+        // 不在此降级：仅返回 false，下一帧 cuda_gfx_interop_register 会因
+        // g_reg_ctx != g_ctx 注销旧句柄并重新注册（若置 broken 会把这条路堵死）。
+        note_interop_nonfatal("context_mismatch");
         return false;
     }
 
@@ -964,6 +984,7 @@ bool cuda_gfx_interop_copy(AVFrame* hw_frame) {
         }
         return false;
     }
+    g_interop_fail_streak.store(0, std::memory_order_relaxed);
     return true;
 }
 
@@ -1050,8 +1071,9 @@ bool cuda_gfx_release_session() {
     g_reg_y = g_reg_uv = 0;
     g_reg_w = g_reg_h = 0;
     g_reg_ctx = nullptr;
-    g_interop_broken = false;
-    g_interop_err_logged = false;
+    g_interop_broken.store(false, std::memory_order_release);
+    g_interop_fail_streak.store(0, std::memory_order_relaxed);
+    g_interop_err_logged.store(false, std::memory_order_relaxed);
     g_last_gl_interop_err.store(0);
     g_last_gl_interop_reason = "none";
     g_pinned_shutdown = false;

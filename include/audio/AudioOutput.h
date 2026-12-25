@@ -142,7 +142,7 @@ private:
     //（actualSampleRate / actualChannels / bytesPerSample）。
     std::unique_ptr<jishi::audio::IAudioSystem> backend_;
     AudioFrameQueue* queue_ = nullptr;
-    int volume_ = 100;       // 音量 0-150（>100 为 boost）
+    std::atomic<int> volume_{100};   // 音量 0-150（>100 为 boost）；setVolume 跨线程写、fillAudio 回调线程读
     std::string device_name_;  // 目标音频设备名（空 = 系统默认）
     std::string effective_device_;  // 【前置】实际在用的设备名（回退默认时为空）
     // 单标量状态位，start()/stop() 由门控/暂停路径在不同线程调用，

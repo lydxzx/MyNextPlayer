@@ -714,10 +714,25 @@ std::vector<std::string> AsyncPipeline::listAudioDevices() {
 }
 
 bool AsyncPipeline::setAudioDevice(const std::string& name) {
+    // 切换前采样当前绝对位置与原钟状态：AudioOutput::setDevice 重开设备时
+    // openDevice() 会无条件 invalidateAudioClock()，而本路径不经过门控/首帧
+    // 锚定，切完不补锚会让 audioClockValid 在本会话恒 false，mediaClock 退回
+    // 墙钟导致音画漂移。这里按切换前位置无缝续接新设备时钟。
+    const bool was_clock_valid = audio_output_.audioClockValid();
+    const bool was_paused = pause_.paused_.load(std::memory_order_relaxed);
+    const double abs_pos = getCurrentTime();
     const bool ok = audio_output_.setDevice(name);
     if (ok) {
         // 用户设置入内存配置（stop() 时统一落盘）
         jishi::config::ConfigManager::getInstance().setString("audio-device", name);
+        if (was_clock_valid && !was_paused && !audio_output_.audioClockValid()) {
+            // 绝对位置 = clock_offset_ + 设备钟秒数；锚定后设备钟从 0 起算，
+            // 把 clock_offset_ 对齐到切换前位置即位置连续、不回跳也不前跳。
+            clock_offset_.store(abs_pos, std::memory_order_relaxed);
+            audio_output_.anchorAudioClock(abs_pos);
+            MNP_LOGI_OUT("Audio", "audio.clock_reanchored after_device_switch "
+                         "pos_s=%.3f", abs_pos);
+        }
     }
     return ok;
 }
@@ -1228,9 +1243,7 @@ void AsyncPipeline::executeSeek(double target_pts, bool settle) {
         // 原 2182-2187 六连 store 收进 rollbackOnSeekFailure（顺序不变）
         seek_coord_.rollbackOnSeekFailure();
         audio_decoder_.setTrimUntil(-1.0);
-        if (!seek_coord_.seek_req_pending_.load()) {
-            seek_coord_.seek_in_flight_.store(false);
-        }
+        seek_coord_.clearInFlightIfNoPending();
         return;
     }
 
@@ -2506,11 +2519,14 @@ void AsyncPipeline::adoptSeekLandingClock(double landing_sec, uint64_t gen) {
 // PTS 锚定，否则 clock_offset_ 停在请求目标而内容在别处，视频被判超前、
 // 队列积压、音频饿死，且永不自愈。|delta|>60s 属纪元错位，保持旧锚不动。
 void AsyncPipeline::forceSeekAnchorOnFirstPresented(int64_t frame_pts) {
+    // 先判 PTS 有效性再消费令牌：无 PTS 帧（seek flush 后解码器首帧可能如此）
+    // 不能把本世代一次性兜底令牌用掉，否则后续有效 PTS 帧再进入时已无令牌，
+    // 本世代永不重锚，clock_offset_ 停在请求目标而非实际落点。
+    if (frame_pts == AV_NOPTS_VALUE) return;
     const uint64_t cur_gen =
         seek_coord_.seek_gen_.load(std::memory_order_relaxed);
     if (cur_gen == 0 ||
-        seek_first_frame_gen_.exchange(0, std::memory_order_acq_rel) != cur_gen ||
-        frame_pts == AV_NOPTS_VALUE) {
+        seek_first_frame_gen_.exchange(0, std::memory_order_acq_rel) != cur_gen) {
         return;
     }
     const double sec = frame_pts * av_q2d(time_base_);
