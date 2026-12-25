@@ -906,6 +906,12 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_prefs_restore.cpp")
     mnp_add_test(test_session_prefs_restore logic tests/test_session_prefs_restore.cpp)
 endif()
+# Batch 102：OSD 顶栏按需显示（默认隐藏，i 键切换统计；背景只包内容，不铺全宽黑带）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_osd_stats_toggle.cpp")
+    mnp_add_test(test_osd_stats_toggle engine tests/test_osd_stats_toggle.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_osd_stats_toggle ${MNP_SUBTITLE_DEPS})
+endif()
 # Batch 88：isHwPixelFormat 硬件帧格式判定（DXVA2_VLD 缺口）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hw_pixfmt.cpp")
     mnp_add_test(test_hw_pixfmt logic tests/test_hw_pixfmt.cpp)

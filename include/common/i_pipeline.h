@@ -22,6 +22,9 @@ public:
     // 静音切换（只切输出增益；不得改写用户音量镜像或持久化配置 volume）。
     // 默认空实现，兼容其他 IPipeline 实现；AsyncPipeline 覆写为输出静音/恢复。
     virtual void setMuted(bool muted) { (void)muted; }
+    // 显示/隐藏顶栏性能统计（默认隐藏，i 键切换；同 mpv 按需查看）。
+    // 默认空实现，兼容其他 IPipeline 实现。
+    virtual void toggleStats() {}
     virtual void requestImmediateRender() = 0;
     virtual void requestRepaint() = 0;
 

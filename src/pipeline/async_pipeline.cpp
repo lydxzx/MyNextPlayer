@@ -691,6 +691,20 @@ void AsyncPipeline::setMuted(bool muted) {
     audio_output_.setVolume(muted ? 0 : volume_);
 }
 
+void AsyncPipeline::toggleStats() {
+    const bool enabled = !stats_enabled_.load(std::memory_order_relaxed);
+    stats_enabled_.store(enabled, std::memory_order_relaxed);
+    std::string line;
+    {
+        std::lock_guard<std::mutex> lk(stats_text_mu_);
+        line = last_stats_text_;
+    }
+    // 关闭时立刻清空文本；打开时复用上次结算的统计，暂停中也能立即显示。
+    subtitle_renderer_.setStatsText(enabled ? line : std::string());
+    requestImmediateRender();
+    MNP_LOGD_OUT("OSD", "stats.toggle enabled=%d", enabled ? 1 : 0);
+}
+
 // ──────────────────────────────────────────────────────────
 // 音频输出设备
 // ──────────────────────────────────────────────────────────
@@ -2266,12 +2280,12 @@ void AsyncPipeline::notePresentedFrame() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const long long now = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-    // 即使统计关闭也要记：tickUiMain 用它判断"刚上屏过"的帧间空窗。
+    // 即使统计隐藏也要记：tickUiMain 用它判断"刚上屏过"的帧间空窗。
     last_present_wall_ms_.store(now, std::memory_order_relaxed);
-    if (!stats_enabled_) return;
     double fps = 0.0;
     if (!stats_win_.onFrame(now, &fps)) return;
     // 发布给 demux 线程（DEMUX_LEAD 的帧时长回退）；只在窗口结算时更新。
+    // 统计是否上屏不影响内部帧率采样，切回显示时也已有最新值可用。
     stats_fps_.store(fps, std::memory_order_relaxed);
 
     const double dec = decode_predictor_ ? decode_predictor_->getAvgDecodeTime() : 0.0;
@@ -2290,7 +2304,13 @@ void AsyncPipeline::notePresentedFrame() {
         snprintf(buf, sizeof(buf), "FPS %4.1f DEC %4.1fms [%s]",
                  fps, dec, path_tag);
     }
-    subtitle_renderer_.setStatsText(buf);
+    {
+        std::lock_guard<std::mutex> lk(stats_text_mu_);
+        last_stats_text_ = buf;
+    }
+    if (stats_enabled_.load(std::memory_order_relaxed)) {
+        subtitle_renderer_.setStatsText(buf);
+    }
     // 把 OSD 上的 FPS/DEC 同步进日志（debug 级）：一眼区分「跌到十几帧」
     // 是解码慢、还是队列空/同步等待吃掉了节拍。
     MNP_LOGD_STREAM_ERR("Renderer", "stats fps=" << fps

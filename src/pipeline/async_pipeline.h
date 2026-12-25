@@ -147,6 +147,8 @@ public:
     // 静音/取消静音：只切输出增益（0 / 当前 volume_），不改 volume_、不写配置
     // volume —— 静音后换台/退出再恢复仍是用户音量，不会归零。
     void setMuted(bool muted) override;
+    // 显示/隐藏顶栏性能统计（i 键；默认隐藏，按需查看）。
+    void toggleStats() override;
     void requestImmediateRender();
 
     // ========== 字幕 ==========
@@ -1204,7 +1206,10 @@ private:
     std::unique_ptr<jishi::core::DecodePredictor> decode_predictor_;
 
     // ---- 性能统计（顶栏 OSD）----
-    bool stats_enabled_ = true;         // MNP_STATS=0 关闭
+    std::atomic<bool> stats_enabled_{false};  // 默认隐藏；i 键切换，MNP_STATS=1 启动显示
+    bool stats_env_applied_ = false;          // 环境初值只应用一次，换台不覆盖运行期切换
+    std::mutex stats_text_mu_;
+    std::string last_stats_text_;             // 上次结算的统计文本，切回显示时立即复用
     // 【架构债抽取】窗口累计/结算已迁入 FrameScheduler::StatsWindow（可单测）
     jishi::pipeline::FrameScheduler::StatsWindow stats_win_;
     std::atomic<double> stats_fps_{0.0};   // 渲染线程写、demux 线程读（帧时长回退）

@@ -91,10 +91,16 @@ public:
     void setSubtitleDelay(double sec) { subtitle_delay_ = sec; }
     double getSubtitleDelay() const { return subtitle_delay_; }
 
-    // 性能统计文本（顶栏右侧持续显示；非空时顶栏常驻）
+    // 性能统计文本（顶栏右侧按需显示；空串表示隐藏，i 键由上层切换）
     void setStatsText(const std::string& text) {
         std::lock_guard<std::recursive_mutex> lk(osd_mu_);
+        if (stats_text_ == text) return;
         stats_text_ = text;
+        // 文本变化（含切回隐藏清空）必须触发重合成：否则隐藏后旧统计像素会
+        // 留到下一次 OSD 过期/按键才消失，暂停时甚至一直停在画面上。
+        stats_texture_pixels_.clear();
+        last_stats_update_ms_ = 0;
+        osd_dirty_ = true;
     }
 
     // 【字幕缩放收敛】字号缩放按字幕轨道样式覆盖（subtitle.font_scale）实现，

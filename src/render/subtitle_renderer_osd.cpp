@@ -695,6 +695,61 @@ double SubtitleRenderer::osdStyleFontSize() const {
     return -1.0;
 }
 
+// 单像素 straight-alpha 合成。GPU 覆盖层按 GL_SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+// 混合，缓冲区必须保存未预乘 RGB；旧实现直接输出 r*fa，半透明文字边缘会被
+// GPU 再乘一次 alpha 变暗。这里统一按 "over" 公式还原 straight RGB。
+static void blendPixelToBuffer(uint8_t* dst_buffer, size_t dst_idx,
+                               uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (a == 0) return;
+    const uint8_t bg_r = dst_buffer[dst_idx + 0];
+    const uint8_t bg_g = dst_buffer[dst_idx + 1];
+    const uint8_t bg_b = dst_buffer[dst_idx + 2];
+    const uint8_t bg_a = dst_buffer[dst_idx + 3];
+    const float fa = a / 255.0f;
+    const float fbg_a = bg_a / 255.0f;
+    const float out_a = fa + fbg_a * (1.0f - fa);
+    if (out_a <= 0.0f) return;
+    dst_buffer[dst_idx + 0] =
+        (uint8_t)((r * fa + bg_r * fbg_a * (1.0f - fa)) / out_a + 0.5f);
+    dst_buffer[dst_idx + 1] =
+        (uint8_t)((g * fa + bg_g * fbg_a * (1.0f - fa)) / out_a + 0.5f);
+    dst_buffer[dst_idx + 2] =
+        (uint8_t)((b * fa + bg_b * fbg_a * (1.0f - fa)) / out_a + 0.5f);
+    dst_buffer[dst_idx + 3] = (uint8_t)(255.0f * out_a + 0.5f);
+}
+
+// 内容自适应圆角底衬：只画在文字/图标实际占用的区域，不铺整行全宽黑带。
+static void fillRoundedRect(uint8_t* dst_buffer, int dst_w, int dst_h,
+                            int x, int y, int w, int h, int radius, uint8_t alpha) {
+    if (!dst_buffer || w <= 0 || h <= 0 || alpha == 0) return;
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(dst_w, x + w);
+    const int y1 = std::min(dst_h, y + h);
+    if (x0 >= x1 || y0 >= y1) return;
+    const int r = std::max(0, std::min(radius, std::min(w, h) / 2));
+    const float cx = x + w * 0.5f;
+    const float cy = y + h * 0.5f;
+    const float half_w = w * 0.5f;
+    const float half_h = h * 0.5f;
+    for (int py = y0; py < y1; ++py) {
+        for (int px = x0; px < x1; ++px) {
+            const float qx = std::fabs((px + 0.5f) - cx) - (half_w - r);
+            const float qy = std::fabs((py + 0.5f) - cy) - (half_h - r);
+            const float ax = std::max(qx, 0.0f);
+            const float ay = std::max(qy, 0.0f);
+            const float dist = std::sqrt(ax * ax + ay * ay) +
+                               std::min(std::max(qx, qy), 0.0f) - r;
+            float cov = 0.5f - dist;  // 1px 抗锯齿边
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            const uint8_t a = static_cast<uint8_t>(alpha * cov + 0.5f);
+            const size_t idx = ((size_t)py * dst_w + px) * 4;
+            blendPixelToBuffer(dst_buffer, idx, 0, 0, 0, a);
+        }
+    }
+}
+
 // 辅助函数：将像素混合到RGBA缓冲区
 void blendPixelsToBuffer(const std::vector<uint8_t>& src_pixels, int src_w, int src_h,
                          uint8_t* dst_buffer, int dst_w, int dst_h,
@@ -703,32 +758,17 @@ void blendPixelsToBuffer(const std::vector<uint8_t>& src_pixels, int src_w, int 
         for (int col = 0; col < src_w; col++) {
             int src_idx = (row * src_w + col) * 4;
             uint8_t a = src_pixels[src_idx + 3];
-            
-            if (a > 0) {
-                int dst_col = dst_x + col;
-                int dst_row = dst_y + row;
-                
-                if (dst_col >= 0 && dst_col < dst_w && dst_row >= 0 && dst_row < dst_h) {
-                    int dst_idx = (dst_row * dst_w + dst_col) * 4;
-                    
-                    uint8_t r = src_pixels[src_idx + 0];
-                    uint8_t g = src_pixels[src_idx + 1];
-                    uint8_t b = src_pixels[src_idx + 2];
-                    
-                    uint8_t bg_r = dst_buffer[dst_idx + 0];
-                    uint8_t bg_g = dst_buffer[dst_idx + 1];
-                    uint8_t bg_b = dst_buffer[dst_idx + 2];
-                    uint8_t bg_a = dst_buffer[dst_idx + 3];
-                    
-                    float fa = a / 255.0f;
-                    float fbg_a = bg_a / 255.0f;
-                    
-                    dst_buffer[dst_idx + 0] = (uint8_t)(r * fa + bg_r * fbg_a * (1.0f - fa));
-                    dst_buffer[dst_idx + 1] = (uint8_t)(g * fa + bg_g * fbg_a * (1.0f - fa));
-                    dst_buffer[dst_idx + 2] = (uint8_t)(b * fa + bg_b * fbg_a * (1.0f - fa));
-                    dst_buffer[dst_idx + 3] = (uint8_t)(255.0f * (fa + fbg_a * (1.0f - fa)));
-                }
+            if (a == 0) continue;
+
+            int dst_col = dst_x + col;
+            int dst_row = dst_y + row;
+            if (dst_col < 0 || dst_col >= dst_w || dst_row < 0 || dst_row >= dst_h) {
+                continue;
             }
+            const size_t dst_idx = ((size_t)dst_row * dst_w + dst_col) * 4;
+            blendPixelToBuffer(dst_buffer, dst_idx,
+                               src_pixels[src_idx + 0], src_pixels[src_idx + 1],
+                               src_pixels[src_idx + 2], a);
         }
     }
 }
@@ -1035,48 +1075,70 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
     }
     unsigned char* dst = osd_bitmap_back_;
     
-    // 2. 绘制状态栏背景（半透明黑色）
-    for (int y = 0; y < bitmap_height; y++) {
-        for (int x = 0; x < bitmap_width; x++) {
-            const size_t idx = ((size_t)y * bitmap_width + x) * 4;
-            dst[idx + 0] = 0;
-            dst[idx + 1] = 0;
-            dst[idx + 2] = 0;
-            dst[idx + 3] = 180;
-        }
-    }
-    
-    // 3. 渲染图标/音量到缓冲区（同时记下这一档图标的真实宽度，供时间定位）
-    int icon_y = (statusBarHeight() - osd_static_height_) / 2;
-    int cur_icon_width = 0;
-    
+    // 2. 透明底：不再铺满整条全宽黑带，只给每块实际内容画自适应圆角底
+    std::memset(dst, 0, buffer_size);
+
+    const int side_margin = 30;
+    const int box_pad_x = std::max(10, osdFontSize() / 4);
+    const int box_pad_y = std::max(3, osdFontSize() / 12);
+    const int box_radius = std::max(8, std::min(14, osdFontSize() / 4));
+    const uint8_t box_alpha = 150;   // 约 59% 不透明黑，只包住文字区域
+    auto drawBox = [&](int content_x, int content_y, int content_w, int content_h) {
+        if (content_w <= 0 || content_h <= 0) return;
+        int box_w = content_w + box_pad_x * 2;
+        int box_h = content_h + box_pad_y * 2;
+        if (box_w > bitmap_width) box_w = bitmap_width;
+        if (box_h > bitmap_height) box_h = bitmap_height;
+        int box_x = std::max(0, content_x - box_pad_x);
+        if (box_x + box_w > bitmap_width) box_x = std::max(0, bitmap_width - box_w);
+        const int box_y = std::max(0, (bitmap_height - box_h) / 2);
+        fillRoundedRect(dst, bitmap_width, bitmap_height,
+                        box_x, box_y, box_w, box_h, box_radius, box_alpha);
+    };
+
+    // 3. 图标 / 音量 / 时间：按实际内容宽度画一块圆角底
+    const std::vector<uint8_t>* icon_pixels = nullptr;
+    int icon_w = 0, icon_h = 0;
     if (current_osd_type_ == OSD_PLAY && !play_texture_pixels_.empty()) {
-        cur_icon_width = play_texture_width_;
-        blendPixelsToBuffer(play_texture_pixels_, play_texture_width_, play_texture_height_,
-                          dst, bitmap_width, bitmap_height, 30, icon_y);
+        icon_pixels = &play_texture_pixels_;
+        icon_w = play_texture_width_;
+        icon_h = play_texture_height_;
     } else if (current_osd_type_ == OSD_PAUSE && !pause_texture_pixels_.empty()) {
-        cur_icon_width = pause_texture_width_;
-        blendPixelsToBuffer(pause_texture_pixels_, pause_texture_width_, pause_texture_height_,
-                          dst, bitmap_width, bitmap_height, 30, icon_y);
+        icon_pixels = &pause_texture_pixels_;
+        icon_w = pause_texture_width_;
+        icon_h = pause_texture_height_;
     } else if (current_osd_type_ == OSD_MUTE && !mute_texture_pixels_.empty()) {
-        cur_icon_width = mute_texture_width_;
-        blendPixelsToBuffer(mute_texture_pixels_, mute_texture_width_, mute_texture_height_,
-                          dst, bitmap_width, bitmap_height, 30, icon_y);
-    } else if (current_volume_index_ >= 0 && current_volume_index_ < MAX_VOLUME_LEVELS && !volume_texture_pixels_[current_volume_index_].empty()) {
-        cur_icon_width = volume_texture_width_[current_volume_index_];
-        blendPixelsToBuffer(volume_texture_pixels_[current_volume_index_], volume_texture_width_[current_volume_index_], volume_texture_height_[current_volume_index_],
-                          dst, bitmap_width, bitmap_height, 30, icon_y);
+        icon_pixels = &mute_texture_pixels_;
+        icon_w = mute_texture_width_;
+        icon_h = mute_texture_height_;
+    } else if (current_volume_index_ >= 0 && current_volume_index_ < MAX_VOLUME_LEVELS &&
+               !volume_texture_pixels_[current_volume_index_].empty()) {
+        icon_pixels = &volume_texture_pixels_[current_volume_index_];
+        icon_w = volume_texture_width_[current_volume_index_];
+        icon_h = volume_texture_height_[current_volume_index_];
     }
-    
-    // 4. 渲染时间文本到缓冲区（紧贴当前图标右边缘 + 一个小间隙）
-    // osd_static_width_ 是"所有图标的最大宽度"（音量图标含百分比后远宽于
-    // ▶/▮▮），拿它定位会让暂停态时间被推到音量图标宽度之后，中间空一大段。
-    if (!current_time_text_.empty() && !time_texture_pixels_.empty()) {
-        const int time_gap = cur_icon_width > 0 ? std::max(4, osdFontSize() / 6) : 0;
-        int time_y = (statusBarHeight() - osd_time_height_) / 2;
-        blendPixelsToBuffer(time_texture_pixels_, osd_time_width_, osd_time_height_,
-                          dst, bitmap_width, bitmap_height,
-                          30 + cur_icon_width + time_gap, time_y);
+    const bool has_time = !current_time_text_.empty() && !time_texture_pixels_.empty();
+    const int time_gap = (icon_pixels && has_time)
+                             ? std::max(4, osdFontSize() / 6)
+                             : 0;
+    if (icon_pixels || has_time) {
+        const int content_w = icon_w + (has_time ? time_gap + osd_time_width_ : 0);
+        const int content_h = std::max(icon_pixels ? icon_h : 0,
+                                       has_time ? osd_time_height_ : 0);
+        const int content_y = (bitmap_height - content_h) / 2;
+        drawBox(side_margin, content_y, content_w, content_h);
+        if (icon_pixels) {
+            const int icon_y = (bitmap_height - icon_h) / 2;
+            blendPixelsToBuffer(*icon_pixels, icon_w, icon_h,
+                                dst, bitmap_width, bitmap_height,
+                                side_margin, icon_y);
+        }
+        if (has_time) {
+            const int time_x = side_margin + icon_w + time_gap;
+            const int time_y = (bitmap_height - osd_time_height_) / 2;
+            blendPixelsToBuffer(time_texture_pixels_, osd_time_width_, osd_time_height_,
+                                dst, bitmap_width, bitmap_height, time_x, time_y);
+        }
     }
 
     // 4.6 【接线】分类器五类都不命中时，把 OSD 原文本身画进顶栏。
@@ -1101,13 +1163,14 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
             status_height_ = h;
         }
         if (!status_texture_pixels_.empty()) {
-            int sy = (statusBarHeight() - status_height_) / 2;
+            const int sy = (bitmap_height - status_height_) / 2;
+            drawBox(side_margin, sy, status_width_, status_height_);
             blendPixelsToBuffer(status_texture_pixels_, status_width_, status_height_,
-                              dst, bitmap_width, bitmap_height, 30, sy);
+                                dst, bitmap_width, bitmap_height, side_margin, sy);
         }
     }
 
-    // 4.5 性能统计文本（右侧；500ms 节流重渲）
+    // 4.5 性能统计文本（右侧；只在 i 键打开时显示；500ms 节流重渲）
     if (stats_active) {
         if (stats_texture_pixels_.empty() ||
             (current_time_ms - last_stats_update_ms_) > 500) {
@@ -1125,10 +1188,11 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
             }
         }
         if (!stats_texture_pixels_.empty()) {
-            int sx = bitmap_width - stats_width_ - 20;
-            int sy = (statusBarHeight() - stats_height_) / 2;
+            const int sx = std::max(0, bitmap_width - stats_width_ - side_margin);
+            const int sy = (bitmap_height - stats_height_) / 2;
+            drawBox(sx, sy, stats_width_, stats_height_);
             blendPixelsToBuffer(stats_texture_pixels_, stats_width_, stats_height_,
-                              dst, bitmap_width, bitmap_height, sx, sy);
+                                dst, bitmap_width, bitmap_height, sx, sy);
         }
     }
     

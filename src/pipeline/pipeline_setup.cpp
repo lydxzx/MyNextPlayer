@@ -10,6 +10,7 @@
 #include "pipeline/startup_probe.h"
 #include "pipeline/session_volume_restore.h"
 #include "pipeline/session_prefs_restore.h"
+#include "pipeline/stats_visibility.h"
 #include "util/log.h"
 #include "common/mnp_open_policy.h"   // Batch 54：网络源判定与协议白名单同源
 #include "util/mnp_home.h"
@@ -157,13 +158,15 @@ void AsyncPipeline::startIpcAndIoWorker() {
 }
 
 void AsyncPipeline::applySessionSettings() {
-    // MNP_STATS=0 关闭顶栏性能统计
-    {
-        const char* st = mnp_env("MNP_STATS");
-        stats_enabled_ = !(st && strcmp(st, "0") == 0);
-        if (!stats_enabled_) {
-            subtitle_renderer_.setStatsText("");
-        }
+    // 顶栏性能统计默认隐藏（同 mpv：按 i 键才显示，MNP_STATS=1 启动即显示）。
+    // 环境初值只在首次会话应用：用户运行期按 i 切换后，换台不能被重新覆盖。
+    if (!stats_env_applied_) {
+        stats_enabled_.store(statsVisibleFromEnv(mnp_env("MNP_STATS")),
+                             std::memory_order_relaxed);
+        stats_env_applied_ = true;
+    }
+    if (!stats_enabled_.load(std::memory_order_relaxed)) {
+        subtitle_renderer_.setStatsText("");
     }
 
     // MNP_SPECTRUM=1 或 config spectrum=1 开启（回调旁路 + 渲染循环绘制）

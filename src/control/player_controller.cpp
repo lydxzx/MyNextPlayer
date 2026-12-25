@@ -535,6 +535,10 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
                 nextSubtitleTrack();
                 break;
 
+            case MnpKey::I:  // I：显示/隐藏顶栏性能统计（默认隐藏）
+                if (pipeline_) pipeline_->toggleStats();
+                break;
+
             // 播放控制
             case MnpKey::F:    // F：全屏切换
             case MnpKey::F11:
