@@ -25,8 +25,10 @@ extern "C" {
  *   push() 的"满则丢弃"语义保留给单测/非播放路径
  * - clear() 可从任意线程调用（seek/flush/stop）：仅递增世代计数；pop()
  *   拷贝前后校验世代，期间发生 clear 则作废本次数据（返回 0 = 静音）并
- *   把 read_pos 推进到 write_pos。read_pos 全程仅由消费线程写、单调前进，
- *   结构上不可能回退重读已清数据（旧 CAS 前移方案存在回退竞态，已弃用）
+ *   把 read_pos 抬到 clear_mark_（只抬不降；不清到 write_pos，以免跳过
+ *   dropBefore 保留的后缀或 clear 后新写入的 PCM）。read_pos 全程仅由消费
+ *   线程写、单调前进，结构上不可能回退重读已清数据（旧 CAS 前移方案存在
+ *   回退竞态，已弃用）
  *
  * 线程模型（严格 SPSC + 低频 clear）：
  * - push()/pushBlocking(): 仅音频解码线程（AudioDecodeLoop → AudioDecoder::decode）

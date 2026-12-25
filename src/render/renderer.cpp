@@ -403,8 +403,8 @@ bool Renderer::render(AVFrame* frame) {
 #ifdef _WIN32
         // ════════════════════════════════════════════════════════
         // D3D11 后端：整帧交给后端直采（帧自带的设备 +
-        // 平面 SRV），不经 WGL/interop、不回读 CPU。失败 ⇒ 置降级位并跳过本帧，
-        // 由管线退回 CPU 路径（与 interop 失败同一套处理，不另造机制）。
+        // 平面 SRV），不经 WGL/interop、不回读 CPU。连续 3 次失败才置降级位并
+        // 跳过本帧，由管线退回 CPU 路径（与 VAAPI/CUDA/interop 失败同口径）。
         // ════════════════════════════════════════════════════════
         if (use_d3d11_ && !hw_direct_broke_ &&
             (frame->format == AV_PIX_FMT_D3D11 ||
@@ -417,7 +417,9 @@ bool Renderer::render(AVFrame* frame) {
                                         mapColorRange((AVColorRange)frame->color_range),
                                         mapColorTRC((AVColorTransferCharacteristic)frame->color_trc));
             if (gpu_renderer_present_hw_frame(&gpu_renderer_, frame) != 0) {
-                hw_direct_broke_ = true;
+                if (noteInteropFailure("d3d11.direct", "present_hw_frame_failed")) {
+                    hw_direct_broke_ = true;
+                }
                 // warn 落 stdout（原 cout 口径）：比色门禁按 stdout 日志做
                 // “直采失败必须缺席”的反证，换流会弱化这条判据。
                 MNP_LOG_STREAM(::jishi::log::Level::Warn, ::jishi::log::Sink::Out,
@@ -425,6 +427,7 @@ bool Renderer::render(AVFrame* frame) {
                                "管线按 CPU 路径降级");
                 return false;
             }
+            interop_fail_streak_ = 0;
             return true;
         }
 #endif

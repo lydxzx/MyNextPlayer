@@ -119,6 +119,7 @@ static bool gopDegradeEnabled() {
 void SeekCoordinator::resetForLoad() {
     seek_req_pending_.store(false);
     seek_post_ms_.store(0);   // 排队锚点一并复位，否则新播放的第一跳会拿到旧时刻
+    taken_post_ms_ = 0;
     last_req_ms_.store(0, std::memory_order_relaxed);   // 新会话无连击静默窗
     seek_intent_time_.store(-1.0, std::memory_order_relaxed);   // 新片子的 seek_by 不该继承上一片意图
     // 上一片的松手结算不带进新片（否则新片首帧后补跳一次旧目标）
@@ -362,6 +363,11 @@ void SeekCoordinator::sleepUnlessPending(int ms) {
 }
 
 bool SeekCoordinator::takePendingRequest(double* target) {
+    // 无锁快路径：pending=false 时不要碰 seek_req_mu_。消费端（demux 轮询/单测）
+    // 空转时不参与锁竞争，避免给投递线程增加无谓的锁交接。
+    if (!seek_req_pending_.load(std::memory_order_acquire)) {
+        return false;
+    }
     uint64_t seq = 0;
     {
         std::lock_guard<std::mutex> lk(seek_req_mu_);
@@ -370,6 +376,9 @@ bool SeekCoordinator::takePendingRequest(double* target) {
         }
         *target = seek_req_target_.load(std::memory_order_relaxed);
         seq = seek_req_seq_.load(std::memory_order_relaxed);
+        // 随本次 pending 一起在锁内取走最早投递时刻：锁外再 exchange 会把
+        // 本拍消费后、取时刻前新投递请求的 seek_post_ms_ 误算到旧请求上。
+        taken_post_ms_ = seek_post_ms_.exchange(0, std::memory_order_relaxed);
         seek_req_pending_.store(false, std::memory_order_release);
     }
     // 攒拍计数：本次消费对应"自上次消费以来的投递数"。
@@ -397,7 +406,9 @@ void SeekCoordinator::clearInFlightIfNoPending() {
 }
 
 long long SeekCoordinator::takeQueuedPostMs() {
-    return seek_post_ms_.exchange(0);
+    const long long ms = taken_post_ms_;
+    taken_post_ms_ = 0;
+    return ms;
 }
 
 void SeekCoordinator::bumpGen() {

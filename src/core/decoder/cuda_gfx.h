@@ -76,8 +76,7 @@ bool cuda_gfx_interop_registered(unsigned tex_y, unsigned tex_uv, int width, int
 void cuda_gfx_interop_invalidate();
 // 将 HW 帧（AV_PIX_FMT_CUDA，data[0]/data[1] 为 CUdeviceptr）拷贝进已注册纹理
 bool cuda_gfx_interop_copy(AVFrame* hw_frame);
-// 运行期是否发生过不可恢复错误
-bool cuda_gfx_interop_broken();
+// 是否降级由调用方按连续失败次数决定（本模块只记录 last reason/error，不做全局熔断）
 
 // ---- 清理 ----
 // 释放 interop 资源（Renderer::cleanup 时调用，GL 上下文当前）

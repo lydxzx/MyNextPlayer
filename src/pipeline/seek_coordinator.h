@@ -65,6 +65,7 @@ public:
     std::atomic<uint64_t> seek_req_seq_{0};
     uint64_t seek_consumed_seq_ = 0;   // demux 线程私有（仅 takePendingRequest 触达）
     uint64_t last_consume_arrivals_ = 0;  // 最近一次消费对应的攒拍数（demux 私有，executeSeek 读）
+    long long taken_post_ms_ = 0;         // takePendingRequest 在锁内取走的投递时刻（demux 私有）
     // 【取证】上面两个是 demux 私有；音频锚点自检在渲染/音频线程也要
     // 读"当时的 request/consume 差值"，这里留一份跨线程只读快照（诊断用，不参与决策）。
     std::atomic<uint64_t> diag_consumed_seq_{0};
@@ -229,7 +230,8 @@ public:
     // 请求投递后的唤醒（postRequest / postSettleRequest 尾部调用）。
     void notifyRequestWaiters();
 
-    // 排队时长锚点取走（exchange(0)，原 2859 行）。
+    // 排队时长锚点取走（与 takePendingRequest 锁内取走的投递时刻配对，避免旧请求
+    // 把随后新请求的 seek_post_ms_ 抢走）。
     long long takeQueuedPostMs();
 
     // seek 代数递增（原 executeSeek 首行）：渲染等待循环据此逃逸旧坐标系。

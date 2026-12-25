@@ -1043,7 +1043,7 @@ void cuda_cleanup(RenderImpl* im) {
 }
 
 void cuda_note_failure(RenderImpl* im, const char* why) {
-    if (++im->cuda.failures >= 3 || jishi::gfx::cuda_gfx_interop_broken()) {
+    if (++im->cuda.failures >= 3) {
         MNP_LOGW_ERR("Renderer", "CUDA interop failed 3x (%s) -> CPU upload fallback", why);
         if (im->pipeline) im->pipeline->disableExternalGlInterop();
         im->cuda.available = false;

@@ -295,6 +295,9 @@ bool AudioOutput::setDevice(const std::string& name) {
     // 已打开 → 关闭设备，避免音频线程持有已释放对象
     if (backend_) {
         backend_->close();   // 设备关闭归后端
+        // 设备关闭后时钟不再有效：此前只关后端不清 aclock_valid_，
+        // 暂停态切设备后 audioClockValid() 仍会假报 true（新设备尚未打开）。
+        invalidateAudioClock();
         playing_ = false;
     }
 

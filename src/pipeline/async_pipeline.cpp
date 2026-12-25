@@ -725,13 +725,27 @@ bool AsyncPipeline::setAudioDevice(const std::string& name) {
     if (ok) {
         // 用户设置入内存配置（stop() 时统一落盘）
         jishi::config::ConfigManager::getInstance().setString("audio-device", name);
-        if (was_clock_valid && !was_paused && !audio_output_.audioClockValid()) {
-            // 绝对位置 = clock_offset_ + 设备钟秒数；锚定后设备钟从 0 起算，
-            // 把 clock_offset_ 对齐到切换前位置即位置连续、不回跳也不前跳。
-            clock_offset_.store(abs_pos, std::memory_order_relaxed);
-            audio_output_.anchorAudioClock(abs_pos);
-            MNP_LOGI_OUT("Audio", "audio.clock_reanchored after_device_switch "
-                         "pos_s=%.3f", abs_pos);
+        if (was_clock_valid) {
+            if (was_paused) {
+                // 暂停中换设备：setDevice 只关旧后端，不在此时打开新设备；
+                // 恢复播放时 start()->openDevice() 会重建后端并 invalidateAudioClock()。
+                // 这里预登记待生效锚点（新后端打开时生效），让 restoreAudioAfterResume()
+                // 能走 resumeAudioClockAfterPause() 还原暂停时的冻结秒数。
+                // 不能改 clock_offset_：否则冻结秒会叠加在新偏移上造成位置前跳。
+                // 同名 no-op 时后端仍然打开，无需也不应动锚点。
+                if (!audio_output_.isOpen()) {
+                    audio_output_.anchorAudioClock(abs_pos);
+                    MNP_LOGI_OUT("Audio", "audio.clock_reanchored after_device_switch "
+                                 "paused=1 pos_s=%.3f", abs_pos);
+                }
+            } else if (!audio_output_.audioClockValid()) {
+                // 绝对位置 = clock_offset_ + 设备钟秒数；锚定后设备钟从 0 起算，
+                // 把 clock_offset_ 对齐到切换前位置即位置连续、不回跳也不前跳。
+                clock_offset_.store(abs_pos, std::memory_order_relaxed);
+                audio_output_.anchorAudioClock(abs_pos);
+                MNP_LOGI_OUT("Audio", "audio.clock_reanchored after_device_switch "
+                             "paused=0 pos_s=%.3f", abs_pos);
+            }
         }
     }
     return ok;
