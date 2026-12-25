@@ -27,8 +27,13 @@ const char* mnp_vaapi_egl_info(const VaapiEgl* v);
 /*
  * 把一帧 AV_PIX_FMT_VAAPI 导入到已存在的两张 GL 纹理（Y / UV）。
  * av_frame 是 AVFrame*（擦成 void*，C 头不拉 avcodec 定义）。
- * 返回 0=成功；-1=失败，err 里是确定原因（ASCII，可直接进日志）。
+ * 返回 0=成功；
+ *     -1=interop 失败（导出/EGL/GL 任一环失败，err 里是确定原因）；
+ *     MNP_VAAPI_EGL_FRAME_BAD=该表面自身解码失败（帧级错误，interop 基础设施
+ *     正常）：调用方只能丢弃本帧，**不得**据此判定 interop 破裂。
  */
+#define MNP_VAAPI_EGL_FRAME_BAD (-2)
+
 int mnp_vaapi_egl_bind(VaapiEgl* v, void* av_frame, unsigned tex_y, unsigned tex_uv,
                        int width, int height, int is_p010, char* err, int err_len);
 

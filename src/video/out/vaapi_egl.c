@@ -140,6 +140,23 @@ static void vaapi_egl_log_fail(const char* reason) {
     }
 }
 
+/* 【门禁钩子】MNP_FAKE_VAAPI_DECERR=N：前 N 次绑定伪造"表面解码失败"
+ * （与真实 VA_STATUS_ERROR_DECODING_ERROR 同一出口）。用于验证帧级错误只丢帧、
+ * 不把 interop 判成破裂。headless ctest 不可达，真机带 env 取证。 */
+static int fake_decerr_take(void) {
+    static int left = -1;   /* -1=未解析 */
+    if (left < 0) {
+        const char* s = getenv("MNP_FAKE_VAAPI_DECERR");
+        left = (s && *s) ? atoi(s) : 0;
+        if (left < 0) left = 0;
+    }
+    if (left > 0) {
+        --left;
+        return 1;
+    }
+    return 0;
+}
+
 static int ext_listed(const char* list, const char* name) {
     if (!list || !name || !*name) return 0;
     const size_t n = strlen(name);
@@ -446,9 +463,23 @@ int mnp_vaapi_egl_bind(VaapiEgl* v, void* av_frame, unsigned tex_y, unsigned tex
     VADisplay dpy = vad->display;
     VASurfaceID surface = (VASurfaceID)(uintptr_t)frame->data[3];
 
+    if (fake_decerr_take()) {
+        if (err) snprintf(err, err_len, "fake_surface_decode_error");
+        return MNP_VAAPI_EGL_FRAME_BAD;
+    }
+
     /* 解码写入必须已完成；已完成的表面这里几乎零成本 */
     const VAStatus sync_st = v->va_sync(dpy, surface);
     if (sync_st != VA_STATUS_SUCCESS) {
+        /* VA_STATUS_ERROR_DECODING_ERROR：该表面硬件解码失败（直播沿 GOP 缺
+         * 参考帧 / 丢包 / 换台从半 GOP 起解），是**帧级错误**——导出与 EGL
+         * 基础设施本身没坏。必须与真正的 interop 失败（-1）区分：曾把它一律
+         * 当"interop 破裂"，一次瞬态解码错误就把整场永久降级成同步 DtoH
+         * （4K P010 实测 50fps → 1.3fps，用户可见的卡顿）。 */
+        if (sync_st == VA_STATUS_ERROR_DECODING_ERROR) {
+            if (err) snprintf(err, err_len, "surface_decode_error");
+            return MNP_VAAPI_EGL_FRAME_BAD;
+        }
         if (err) snprintf(err, err_len, "vaSyncSurface_status_%d", (int)sync_st);
         return -1;
     }

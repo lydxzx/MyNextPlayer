@@ -1081,7 +1081,8 @@ mnp_add_test(test_pause_seek_cycle device tests/test_seek_e2e.cpp
 mnp_add_test(test_audio_device device tests/test_audio_device.cpp)
 # B8-09：WASAPI Initialize/CreateEvent/SetEventHandle 失败回收回归（device，需真实端点；
 # 基线无活动渲染端点时测试内部 SKIP）。测试 .cpp 在 gitignored tests/ 内，缺源不登记。
-if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_wasapi_init_fail.cpp")
+# 必须带 WIN32：WasapiAudioBackend 只有 Windows 实现，Linux 侧源码存在时会编不过。
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tests/test_wasapi_init_fail.cpp")
     mnp_add_test(test_wasapi_init_fail device tests/test_wasapi_init_fail.cpp)
 endif()
 # 默认后端的进程内 e2e 变体（仅 Windows：d3d11 是 Windows 后端）

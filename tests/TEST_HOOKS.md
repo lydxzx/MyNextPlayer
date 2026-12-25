@@ -48,6 +48,7 @@
 | `MNP_D3D11_FAIL_INIT` | 设置即启用（含 0） | 强制 D3D11 初始化失败，验证回退 GL | `src/video/out/d3d11_renderer.cpp:340` | 后端回退门禁 |
 | `MNP_D3D11_DIAG_CLEAR` | 设置即启用（含 0） | 清屏色改成可辨颜色 | `src/video/out/d3d11_video_pass.cpp:647` | D3D11 诊断/像素门禁 |
 | `MNP_INTEROP_FAIL` | 设置即启用（含 0） | 强制 GL interop 注册失败 | `src/video/out/gl_renderer.c:1127` | interop 降级门禁 |
+| `MNP_FAKE_VAAPI_DECERR` | 正整数 N | 前 N 次 VAAPI→EGL 绑定伪造"表面解码失败"（与真实 `VA_STATUS_ERROR_DECODING_ERROR` 同一出口），验证帧级错误只丢帧、不误判 interop 破裂 | `src/video/out/vaapi_egl.c:149` | 挂账：headless ctest 不可达（需真 VAAPI 硬解 + EGL）；替代取证=真机 4K 直播带 env 观察 `vaapi.egl frame_bad` 且零拷贝保持 |
 | `MNP_RENDER_INTEROP_FAIL` | 设置即启用（含 0） | 强制嵌入渲染 interop 失败 | `src/control/mnp_render.cpp:942`、`:1063` | 嵌入渲染 interop 门禁 |
 | `MNP_AVDISP_FAKE_MS` | 毫秒 | 给 AVDISP 注入固定偏移 | `src/video/out/present_sync.cpp:64` | AVDISP 门禁 |
 | `MNP_STALL_FAKE_MS` | 毫秒 | 只停一次渲染心跳，触发停摆看门狗 | `src/pipeline/render_loop_driver.cpp:145` | 停摆看门狗门禁 |

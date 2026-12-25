@@ -428,10 +428,30 @@ bool Renderer::render(AVFrame* frame) {
         // 失败 ⇒ 置降级位并跳过本帧，管线下一帧改走同步 DtoH（不会不可播）。
         // ════════════════════════════════════════════════════════
         if (frame->format == AV_PIX_FMT_VAAPI) {
-            if (!uploadVaapiFrameEgl(frame)) {
-                interop_broke_ = true;
+            const int urc = uploadVaapiFrameEgl(frame);
+            if (urc > 0) {
+                return false;   // 帧级解码错误：丢本帧，零拷贝路径保持
+            }
+            if (urc < 0) {
+                // 真 interop 故障：连续 3 次才判定破裂（一次瞬态失败就永久
+                // 降级会把整场 4K 变成同步 DtoH，实测 50fps → 1.3fps）
+                if (!interop_broke_) {
+                    if (++interop_fail_streak_ >= 3) {
+                        interop_broke_ = true;
+                        MNP_LOGW_ERR("GL", "vaapi.egl interop_broken reason=%s "
+                                     "retries=%d limit=3 action=sync_cpu",
+                                     vaapi_err_.empty() ? "unknown" : vaapi_err_.c_str(),
+                                     interop_fail_streak_);
+                    } else {
+                        MNP_LOGW_ERR("GL", "vaapi.egl interop_fail reason=%s "
+                                     "retry=%d limit=3",
+                                     vaapi_err_.empty() ? "unknown" : vaapi_err_.c_str(),
+                                     interop_fail_streak_);
+                    }
+                }
                 return false;
             }
+            interop_fail_streak_ = 0;
             return gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_) == 0;
         }
 #endif
@@ -1043,19 +1063,19 @@ bool Renderer::probeVaapiEglInterop() {
 // vaExportSurfaceHandle(DRM_PRIME_2) → EGLImage → glEGLImageTargetTexture2DOES，
 // 帧全程留在显存，不再 av_hwframe_transfer_data。NV12(R8+RG88) / P010(R16+GR16)。
 // ─────────────────────────────────────────────────────
-bool Renderer::uploadVaapiFrameEgl(AVFrame* frame) {
-    if (!vaapi_egl_ || !frame->hw_frames_ctx) return false;
+int Renderer::uploadVaapiFrameEgl(AVFrame* frame) {
+    if (!vaapi_egl_ || !frame->hw_frames_ctx) return -1;
     AVHWFramesContext* fw = (AVHWFramesContext*)frame->hw_frames_ctx->data;
     const bool is_p010 = (fw->sw_format == AV_PIX_FMT_P010LE ||
                           fw->sw_format == AV_PIX_FMT_P010BE);
-    if (fw->sw_format != AV_PIX_FMT_NV12 && !is_p010) return false;
+    if (fw->sw_format != AV_PIX_FMT_NV12 && !is_p010) return -1;
 
     gpu_renderer_ensure_config(&gpu_renderer_, frame->width, frame->height, 1,
                                is_p010 ? 1 : 0, 0);
 
     unsigned tex_y = 0, tex_uv = 0, tex_u = 0, tex_v = 0;
     gpu_renderer_get_video_textures(&gpu_renderer_, &tex_y, &tex_uv, &tex_u, &tex_v);
-    if (!tex_y || !tex_uv) return false;
+    if (!tex_y || !tex_uv) return -1;
 
     // interop 路径不经 upload_frame，显式推送色彩参数（与 CUDA 路径同口径）
     gpu_renderer_set_colorspace(&gpu_renderer_,
@@ -1063,17 +1083,60 @@ bool Renderer::uploadVaapiFrameEgl(AVFrame* frame) {
                                 mapColorRange((AVColorRange)frame->color_range),
                                 mapColorTRC((AVColorTransferCharacteristic)frame->color_trc));
 
+    // 帧级解码错误的取证计数（跨调用保持）：首次 + 每 30s 摘要 + 恢复闭环，
+    // 同因连续出现时逐帧刷屏会把真正的故障淹掉。
+    static long long s_bad_total = 0;      // 本进程累计
+    static long long s_bad_episode = 0;    // 本次连续故障段内的帧数
+    static long long s_bad_logged = 0;     // 本段内已记到第几帧
+    static std::chrono::steady_clock::time_point s_bad_last{};
+    static std::chrono::steady_clock::time_point s_episode_begin{};
+
     char err[192] = { 0 };
-    if (mnp_vaapi_egl_bind(vaapi_egl_, frame, tex_y, tex_uv,
-                           frame->width, frame->height, is_p010 ? 1 : 0,
-                           err, (int)sizeof(err)) != 0) {
-        // 只报首个失败原因；持续失败由模块内 30s 摘要限流，避免逐帧刷屏
-        static bool logged_fallback = false;
-        if (!logged_fallback) {
-            logged_fallback = true;
-            MNP_LOGW_ERR("GL", "vaapi.egl path=fallback reason=%s", err[0] ? err : "unknown");
+    const auto bind_t0 = std::chrono::steady_clock::now();
+    const int brc = mnp_vaapi_egl_bind(vaapi_egl_, frame, tex_y, tex_uv,
+                                       frame->width, frame->height, is_p010 ? 1 : 0,
+                                       err, (int)sizeof(err));
+    if (brc != 0) {
+        vaapi_err_ = err[0] ? err : "unknown";
+        if (brc == MNP_VAAPI_EGL_FRAME_BAD) {
+            // 帧级解码错误：本帧丢弃即可，绝不标记 interop 破裂
+            ++s_bad_total;
+            ++s_bad_episode;
+            const auto now = std::chrono::steady_clock::now();
+            if (s_bad_episode == 1) s_episode_begin = now;
+            if (s_bad_episode == 1 ||
+                std::chrono::duration_cast<std::chrono::seconds>(now - s_bad_last)
+                        .count() >= 30) {
+                MNP_LOGW_ERR("GL", "vaapi.egl frame_bad state=%s reason=%s "
+                             "frames=%lld total=%lld suppressed=%lld",
+                             s_bad_episode == 1 ? "begin" : "ongoing",
+                             vaapi_err_.c_str(), s_bad_episode, s_bad_total,
+                             s_bad_episode - s_bad_logged - 1 < 0
+                                 ? 0 : s_bad_episode - s_bad_logged - 1);
+                s_bad_logged = s_bad_episode;
+                s_bad_last = now;
+            }
+            return 1;
         }
-        return false;
+        const int elapsed_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - bind_t0).count();
+        MNP_LOGD_ERR("GL", "vaapi.egl bind_failed reason=%s elapsed_ms=%d",
+                     vaapi_err_.c_str(), elapsed_ms);
+        return -1;
+    }
+    // 恢复闭环：单帧闪断只留 begin 一条；连续多帧或持续 ≥1s 时补 end，
+    // 抖动流（一帧坏一帧好）不会刷屏。
+    if (s_bad_episode > 0) {
+        const auto now = std::chrono::steady_clock::now();
+        const long long span_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - s_episode_begin).count();
+        if (s_bad_episode >= 2 || span_ms >= 1000) {
+            MNP_LOGI_ERR("GL", "vaapi.egl frame_bad state=end frames=%lld total=%lld "
+                         "span_ms=%lld",
+                         s_bad_episode, s_bad_total, span_ms);
+        }
+        s_bad_episode = 0;
+        s_bad_logged = 0;
     }
     static bool logged_ok = false;
     if (!logged_ok) {
@@ -1081,7 +1144,7 @@ bool Renderer::uploadVaapiFrameEgl(AVFrame* frame) {
         MNP_LOGI_ERR("GL", "vaapi.egl path=zero-copy surface=%s info=\"%s\"",
                      is_p010 ? "P010" : "NV12", mnp_vaapi_egl_info(vaapi_egl_));
     }
-    return true;
+    return 0;
 }
 #endif  // !_WIN32
 

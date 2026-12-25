@@ -111,7 +111,7 @@ namespace jishi { namespace render {
         // 一次瞬时失败（驱动抖动/显存压力）就让**整个进程余生**都走 CPU 回读，
         // 而 D3D11VA 的回读是 25~43ms/帧。只在 load() 复位（每片一次），
         // 不在帧内或 seek 时复位 ⇒ 不会出现单文件内的每帧重试风暴。
-        void resetInteropHealth() { interop_broke_ = false; hw_direct_broke_ = false; }
+        void resetInteropHealth() { interop_broke_ = false; hw_direct_broke_ = false; interop_fail_streak_ = 0; }
 #ifdef _WIN32
         // D3D11VA interop 零拷贝（WGL_NV_DX_interop2）
         // load 阶段协商用：窗口系统建上下文时的 WGL_NV_DX_interop2 探测结果
@@ -172,7 +172,11 @@ namespace jishi { namespace render {
         bool uploadCudaFrameZeroCopy(AVFrame* frame);
 #ifndef _WIN32
         // 【VAAPI 零拷贝】DRM_PRIME 平面 → EGLImage → GL 纹理（不落 CPU）
-        bool uploadVaapiFrameEgl(AVFrame* frame);
+        // 返回值：0=成功；>0=帧级解码错误（丢弃本帧，interop 保持）；
+        //         <0=interop 失败（计入连续失败，达阈值才判定破裂）
+        int uploadVaapiFrameEgl(AVFrame* frame);
+        std::string vaapi_err_;          // 最近一次绑定失败原因（日志用）
+        int interop_fail_streak_ = 0;    // 连续 interop 失败次数（成功即清零）
         struct VaapiEgl* vaapi_egl_ = nullptr;
 #endif
 #ifdef _WIN32
