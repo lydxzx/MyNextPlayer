@@ -256,11 +256,12 @@ bool insideVolumeIcon(double u, double v, int volume_percent) {
 void SubtitleRenderer::buildVolumeOsdIcon(int volume_percent,
                                           std::vector<uint8_t>& pixels,
                                           int& width, int& height) {
-    // 方形象限：高度取 OSD 字号（1080p=54px），3×3 超采样抗锯齿
+    // 方形象限：高度取 OSD 字号（1080p=54px），3×3 超采样抗锯齿。
+    // 与文字同口径：白色图标外圈加不透明黑描边（紧贴图形边缘，无矩形底），
+    // 这样亮背景上图标也不会糊成一片。纹理四周各加 outline_px 像素留边。
     const int size = osdFontSize();
-    width = size;
-    height = size;
-    pixels.assign((size_t)size * size * 4, 0);
+    const int outline_px = std::max(2, size / 16);
+    std::vector<uint8_t> base((size_t)size * size, 0);
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
             int hit = 0;
@@ -273,14 +274,47 @@ void SubtitleRenderer::buildVolumeOsdIcon(int volume_percent,
                     }
                 }
             }
-            if (hit == 0) {
+            if (hit > 0) {
+                base[(size_t)y * size + x] = (uint8_t)(hit * 255 / 9);
+            }
+        }
+    }
+
+    width = size + outline_px * 2;
+    height = size + outline_px * 2;
+    pixels.assign((size_t)width * height * 4, 0);
+    const int r2 = outline_px * outline_px + outline_px * (outline_px - 1);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const int bx = x - outline_px;
+            const int by = y - outline_px;
+            const size_t out_idx = ((size_t)y * width + x) * 4;
+            uint8_t white_a = 0;
+            if (bx >= 0 && bx < size && by >= 0 && by < size) {
+                white_a = base[(size_t)by * size + bx];
+            }
+            if (white_a > 0) {
+                pixels[out_idx + 0] = 255;
+                pixels[out_idx + 1] = 255;
+                pixels[out_idx + 2] = 255;
+                pixels[out_idx + 3] = white_a;
                 continue;
             }
-            const size_t idx = ((size_t)y * size + x) * 4;
-            pixels[idx + 0] = 255;
-            pixels[idx + 1] = 255;
-            pixels[idx + 2] = 255;
-            pixels[idx + 3] = (uint8_t)(hit * 255 / 9);
+            uint8_t border_a = 0;
+            for (int dy = -outline_px; dy <= outline_px; ++dy) {
+                const int ny = by + dy;
+                if (ny < 0 || ny >= size) continue;
+                for (int dx = -outline_px; dx <= outline_px; ++dx) {
+                    if (dx * dx + dy * dy > r2) continue;
+                    const int nx = bx + dx;
+                    if (nx < 0 || nx >= size) continue;
+                    const uint8_t a = base[(size_t)ny * size + nx];
+                    if (a > border_a) border_a = a;
+                }
+            }
+            if (border_a > 0) {
+                pixels[out_idx + 3] = border_a;  // RGB=0：不透明黑描边
+            }
         }
     }
 }
@@ -456,12 +490,27 @@ SDL_Texture* SubtitleRenderer::renderTextToTexture(const std::string& text, int 
     // (video_width_, statusBarHeight())，FontSize 即实际像素高。
     // 用 osdFontSize()（窗口高 5%，28~80px）——昨日验证过的相对尺寸，
     // 4K/1080p/720p 下观感比例一致（用户实测校准）。
+    //
+    // mpv 风格 OSD（用户实测口径）：白字直接叠在视频上，黑色不透明描边
+    // 紧贴每个字形边缘，不再画四方形底衬；不透明黑边在亮/杂背景上都能
+    // 看清文字，又不遮挡成块画面。描边宽度随字号缩放（54px→3px，28px→2px），
+    // 只在本函数渲染期间借用样式，退出前复原，避免影响控制条文字。
+    ASS_Style* osd_style = &osd_track_->styles[osd_style_index];
+    const auto saved_outline = osd_style->Outline;
+    const auto saved_border_style = osd_style->BorderStyle;
+    const auto saved_shadow = osd_style->Shadow;
+    const auto saved_outline_color = osd_style->OutlineColour;
+    const auto saved_back_color = osd_style->BackColour;
     {
-        ASS_Style* st = &osd_track_->styles[osd_style_index];
-        int font_size = osdFontSize();
-        if (st->FontSize != (double)font_size) {
-            st->FontSize = font_size;
+        const int font_size = osdFontSize();
+        if (osd_style->FontSize != (double)font_size) {
+            osd_style->FontSize = font_size;
         }
+        osd_style->BorderStyle = 1;            // outline + shadow 模式
+        osd_style->Outline = std::max(2, font_size / 16);
+        osd_style->Shadow = 0;
+        osd_style->OutlineColour = 0x00000000u;  // 不透明黑描边（ASS: 00 alpha）
+        osd_style->BackColour = 0xFF000000u;     // 透明底（无矩形背景）
     }
     
     // 使用传入的临时事件 ID，或者创建新的事件
@@ -531,6 +580,13 @@ SDL_Texture* SubtitleRenderer::renderTextToTexture(const std::string& text, int 
 
     int changed = 0;
     ASS_Image* img_list = ass_render_frame(ass_renderer_, osd_track_, system_time_ms, &changed);
+
+    // 复原 OSD_Corner 样式：控制条 renderTextImage 共用此样式，不能继承描边状态。
+    osd_style->Outline = saved_outline;
+    osd_style->BorderStyle = saved_border_style;
+    osd_style->Shadow = saved_shadow;
+    osd_style->OutlineColour = saved_outline_color;
+    osd_style->BackColour = saved_back_color;
 
     // 恢复字幕坐标系（视频尺寸）
     applySubtitleFrame();   /* 字幕坐标系与 OSD 的窗口坐标系分家，见 setSubtitleFrameSize */
@@ -716,38 +772,6 @@ static void blendPixelToBuffer(uint8_t* dst_buffer, size_t dst_idx,
     dst_buffer[dst_idx + 2] =
         (uint8_t)((b * fa + bg_b * fbg_a * (1.0f - fa)) / out_a + 0.5f);
     dst_buffer[dst_idx + 3] = (uint8_t)(255.0f * out_a + 0.5f);
-}
-
-// 内容自适应圆角底衬：只画在文字/图标实际占用的区域，不铺整行全宽黑带。
-static void fillRoundedRect(uint8_t* dst_buffer, int dst_w, int dst_h,
-                            int x, int y, int w, int h, int radius, uint8_t alpha) {
-    if (!dst_buffer || w <= 0 || h <= 0 || alpha == 0) return;
-    const int x0 = std::max(0, x);
-    const int y0 = std::max(0, y);
-    const int x1 = std::min(dst_w, x + w);
-    const int y1 = std::min(dst_h, y + h);
-    if (x0 >= x1 || y0 >= y1) return;
-    const int r = std::max(0, std::min(radius, std::min(w, h) / 2));
-    const float cx = x + w * 0.5f;
-    const float cy = y + h * 0.5f;
-    const float half_w = w * 0.5f;
-    const float half_h = h * 0.5f;
-    for (int py = y0; py < y1; ++py) {
-        for (int px = x0; px < x1; ++px) {
-            const float qx = std::fabs((px + 0.5f) - cx) - (half_w - r);
-            const float qy = std::fabs((py + 0.5f) - cy) - (half_h - r);
-            const float ax = std::max(qx, 0.0f);
-            const float ay = std::max(qy, 0.0f);
-            const float dist = std::sqrt(ax * ax + ay * ay) +
-                               std::min(std::max(qx, qy), 0.0f) - r;
-            float cov = 0.5f - dist;  // 1px 抗锯齿边
-            if (cov <= 0.0f) continue;
-            if (cov > 1.0f) cov = 1.0f;
-            const uint8_t a = static_cast<uint8_t>(alpha * cov + 0.5f);
-            const size_t idx = ((size_t)py * dst_w + px) * 4;
-            blendPixelToBuffer(dst_buffer, idx, 0, 0, 0, a);
-        }
-    }
 }
 
 // 辅助函数：将像素混合到RGBA缓冲区
@@ -1075,28 +1099,13 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
     }
     unsigned char* dst = osd_bitmap_back_;
     
-    // 2. 透明底：不再铺满整条全宽黑带，只给每块实际内容画自适应圆角底
+    // 2. 透明底：文字/图标直接叠在视频上，黑色不透明描边包住字形边缘，
+    //    不再铺整行或内容块的四方形黑底（mpv OSD 风格）
     std::memset(dst, 0, buffer_size);
 
     const int side_margin = 30;
-    const int box_pad_x = std::max(10, osdFontSize() / 4);
-    const int box_pad_y = std::max(3, osdFontSize() / 12);
-    const int box_radius = std::max(8, std::min(14, osdFontSize() / 4));
-    const uint8_t box_alpha = 150;   // 约 59% 不透明黑，只包住文字区域
-    auto drawBox = [&](int content_x, int content_y, int content_w, int content_h) {
-        if (content_w <= 0 || content_h <= 0) return;
-        int box_w = content_w + box_pad_x * 2;
-        int box_h = content_h + box_pad_y * 2;
-        if (box_w > bitmap_width) box_w = bitmap_width;
-        if (box_h > bitmap_height) box_h = bitmap_height;
-        int box_x = std::max(0, content_x - box_pad_x);
-        if (box_x + box_w > bitmap_width) box_x = std::max(0, bitmap_width - box_w);
-        const int box_y = std::max(0, (bitmap_height - box_h) / 2);
-        fillRoundedRect(dst, bitmap_width, bitmap_height,
-                        box_x, box_y, box_w, box_h, box_radius, box_alpha);
-    };
 
-    // 3. 图标 / 音量 / 时间：按实际内容宽度画一块圆角底
+    // 3. 图标 / 音量 / 时间：直接叠加，不画矩形底衬
     const std::vector<uint8_t>* icon_pixels = nullptr;
     int icon_w = 0, icon_h = 0;
     if (current_osd_type_ == OSD_PLAY && !play_texture_pixels_.empty()) {
@@ -1122,11 +1131,6 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
                              ? std::max(4, osdFontSize() / 6)
                              : 0;
     if (icon_pixels || has_time) {
-        const int content_w = icon_w + (has_time ? time_gap + osd_time_width_ : 0);
-        const int content_h = std::max(icon_pixels ? icon_h : 0,
-                                       has_time ? osd_time_height_ : 0);
-        const int content_y = (bitmap_height - content_h) / 2;
-        drawBox(side_margin, content_y, content_w, content_h);
         if (icon_pixels) {
             const int icon_y = (bitmap_height - icon_h) / 2;
             blendPixelsToBuffer(*icon_pixels, icon_w, icon_h,
@@ -1164,7 +1168,6 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
         }
         if (!status_texture_pixels_.empty()) {
             const int sy = (bitmap_height - status_height_) / 2;
-            drawBox(side_margin, sy, status_width_, status_height_);
             blendPixelsToBuffer(status_texture_pixels_, status_width_, status_height_,
                                 dst, bitmap_width, bitmap_height, side_margin, sy);
         }
@@ -1190,7 +1193,6 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
         if (!stats_texture_pixels_.empty()) {
             const int sx = std::max(0, bitmap_width - stats_width_ - side_margin);
             const int sy = (bitmap_height - stats_height_) / 2;
-            drawBox(sx, sy, stats_width_, stats_height_);
             blendPixelsToBuffer(stats_texture_pixels_, stats_width_, stats_height_,
                                 dst, bitmap_width, bitmap_height, sx, sy);
         }
