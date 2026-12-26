@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 class SpectrumAnalyzer {
 public:
@@ -31,16 +32,20 @@ public:
 private:
     void buildTables();                     // bit-reversal + twiddle + 汉宁窗
 
-    // seqlock 快照（回调唯一写者，渲染读侧校验序号）
-    std::atomic<uint32_t> seq_{0};          // 偶=稳定 奇=写入中
-    float snapshot_[FFT_SIZE] = {0};        // 单声道混合（-1..1）
-    bool has_data_ = false;                 // 非 atomic：读侧由 seqlock 保护
+    // 双方均 try_lock 的非阻塞快照锁：回调线程拿不到锁立即放弃本次写入（绝不等待），
+    // 渲染线程拿不到锁立即返回 false 跳过本帧。内部维护连续环形单声道样本历史，
+    // 短回调（<512 帧）也不会把不相邻的时间片拼在同一 FFT 窗内。
+    mutable std::mutex mu_;
+    float ring_[FFT_SIZE] = {0};            // 最近 FFT_SIZE 帧的单声道混音（-1..1）
+    int ring_pos_ = 0;                      // 环形缓冲下一写入位置
+    bool has_data_ = false;                 // 受 mu_ 保护
 
     // FFT 预生成表
     uint32_t rev_[FFT_SIZE];
     float    cos_[FFT_SIZE / 2];
     float    sin_[FFT_SIZE / 2];
     float    hann_[FFT_SIZE];
+    float    hann_sum_ = 1.0f;              // 汉宁窗相干增益分母 sum(hann)
 
     // 分带与平滑状态
     int   n_bars_;

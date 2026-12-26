@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <string>
 
 namespace jishi {
 namespace audio {
@@ -31,7 +32,7 @@ void Equalizer::setSampleRate(int sample_rate) {
 }
 
 bool Equalizer::setBandGain(int band, float db) {
-    if (band < 0 || band >= kBands) return false;
+    if (band < 0 || band >= kBands || !std::isfinite(db)) return false;
     if (db > kMaxGainDb) db = kMaxGainDb;
     if (db < -kMaxGainDb) db = -kMaxGainDb;
     gains_[band] = db;
@@ -46,18 +47,43 @@ float Equalizer::bandGain(int band) const {
 
 bool Equalizer::setBandGainsFromString(const char* csv) {
     if (!csv || !csv[0]) return false;
-    int band = 0;
+    // 先完整解析到临时数组并校验全部 token，任何非法/NaN/inf/空段都整体失败，
+    // 绝不出现“返回成功却把后半段清零或写入 NaN”的半成品状态。
+    float parsed[kBands] = {0.f};
+    int count = 0;
     const char* p = csv;
-    while (*p && band < kBands) {
+    for (;;) {
+        while (*p == ' ' || *p == '\t') ++p;
+        const char* token_begin = p;
+        while (*p && *p != ',') ++p;
+        const char* token_end = p;
+        while (token_end > token_begin &&
+               (token_end[-1] == ' ' || token_end[-1] == '\t')) {
+            --token_end;
+        }
+        if (token_end == token_begin) return false;   // 空段（含空串、",,"、首尾逗号）
+        if (count >= kBands) return false;            // 超过 10 段视为非法配置
+        std::string token(token_begin, token_end);
         char* end = nullptr;
-        float v = strtof(p, &end);
-        if (end == p) break;
-        setBandGain(band, v);
-        ++band;
-        p = end;
-        while (*p == ',' || *p == ' ') ++p;
+        const float v = std::strtof(token.c_str(), &end);
+        if (!end || end == token.c_str() || *end != '\0' || !std::isfinite(v)) {
+            return false;
+        }
+        parsed[count++] = v;
+        if (*p == ',') {
+            ++p;
+            // 允许末尾一个逗号后只有空白（CSV 尾逗号习惯），但不允许空中间段
+            const char* rest = p;
+            while (*rest == ' ' || *rest == '\t') ++rest;
+            if (*rest == '\0') break;
+            continue;
+        }
+        break;   // *p == '\0' 正常结束
     }
-    for (int i = band; i < kBands; ++i) setBandGain(i, 0.f);
+    if (count <= 0) return false;
+    for (int i = 0; i < kBands; ++i) {
+        setBandGain(i, (i < count) ? parsed[i] : 0.f);
+    }
     return true;
 }
 

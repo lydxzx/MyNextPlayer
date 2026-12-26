@@ -694,6 +694,18 @@ function(mnp_add_test name mode)
 endfunction()
 
 # ── 纯逻辑单测（秒级，任何环境可跑） ──
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_decoder_pts.cpp")
+    mnp_add_test(test_audio_decoder_pts logic tests/test_audio_decoder_pts.cpp
+        src/core/audio/AudioDecoder.cpp src/core/audio/AudioFrameQueue.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_synchronizer.cpp")
+    mnp_add_test(test_synchronizer logic tests/test_synchronizer.cpp
+        src/core/synchronizer/synchronizer.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_demuxer_open_cancel.cpp")
+    mnp_add_test(test_demuxer_open_cancel engine tests/test_demuxer_open_cancel.cpp)
+    mnp_test_env(test_demuxer_open_cancel "SDL_AUDIODRIVER=dummy")
+endif()
 mnp_add_test(test_hls_abr   logic  tests/test_hls_abr.cpp
     src/pipeline/hls_abr.cpp)
 # 音画同步纯决策（sync_decision.h + FrameScheduler::classify 组合）
@@ -741,6 +753,11 @@ mnp_add_test(test_loudnorm  logic  tests/test_loudnorm.cpp
     src/core/audio/LoudnessNormalizer.cpp)
 mnp_add_test(test_eq_drc logic tests/test_eq_drc.cpp
     src/core/audio/Equalizer.cpp src/core/audio/DynamicsCompressor.cpp)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_packet_queue.cpp")
+    mnp_add_test(test_audio_packet_queue logic tests/test_audio_packet_queue.cpp
+        src/core/audio/AudioPacketQueue.cpp)
+    target_include_directories(test_audio_packet_queue PRIVATE ${CMAKE_SOURCE_DIR}/src/core/audio)
+endif()
 mnp_add_test(test_net_resilience logic tests/test_net_resilience.cpp
     src/pipeline/network_resilience.cpp)
 # 首帧停摆的形状判据：现场门禁验"链走通了"，这一支验"边界画在哪"

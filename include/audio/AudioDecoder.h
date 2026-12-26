@@ -35,8 +35,12 @@ public:
         trim_until_pts_.store(pts, std::memory_order_relaxed);
     }
     
-    // 解码音频包，结果推送到队列，返回帧的PTS值
-    bool decode(AVPacket* pkt, double* out_pts = nullptr);
+    // 解码音频包并把 PCM 推入队列；返回 true 表示本轮至少有一块 PCM 成功入队。
+    // 返回 true 时 *out_pts 一定被写入：有原始或连续递推 PTS 时写入有效媒体秒，
+    // 并置 *out_pts_valid=true；完全无时间基准时写 AV_NOPTS_VALUE 且置 false，
+    // 调用方不得再把初值 0.0 当首帧锚点。flush()/init() 后递推基准重置。
+    bool decode(AVPacket* pkt, double* out_pts = nullptr,
+                bool* out_pts_valid = nullptr);
     
     // 刷新解码器缓冲区（SEEK 时调用）
     void flush();
@@ -69,6 +73,10 @@ private:
     AudioFrameQueue* queue_ = nullptr;
     std::function<bool()> queue_abort_;
     std::atomic<double> trim_until_pts_{-1.0};
+    // 仅解码线程访问的连续 PTS 递推状态：遇到无 PTS 帧时沿上一有效帧按帧时长推进，
+    // 避免把缺时间戳的 PCM 块伪装成媒体 0s 或造成 seek 裁剪漏裁。
+    bool pts_cursor_valid_ = false;
+    double next_pts_sec_ = 0.0;
 
     // 【seek 音频 PTS 单位错】解码帧继承的是**容器流时基**下的包时间戳
     // （MKV 常见 1/1000），并非 codec_ctx_->time_base（音频常为 1/sample_rate）。

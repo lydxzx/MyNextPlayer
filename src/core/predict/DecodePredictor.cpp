@@ -16,6 +16,7 @@ DecodePredictor::DecodePredictor()
 }
 
 void DecodePredictor::setTargetFps(double fps) {
+    if (!(fps > 0.0) || !std::isfinite(fps)) return;   // 拒绝 0/负/NaN/inf 目标帧率
     std::lock_guard<std::mutex> lock(mutex_);
     target_fps_ = fps;
     frame_interval_ms_ = 1000.0 / fps;
@@ -60,11 +61,18 @@ void DecodePredictor::recordFramePts(int64_t pts, double time_base) {
     
     double current_time = av_gettime_relative() / 1000000.0;  // 转换为秒
     
-    // 计算帧间隔
+    // 计算帧间隔；PTS 跳变/回退/非正时基或解码停顿超 2s 时清空旧窗基线，
+    // 防止跨跳变前后的墙钟样本混在同一窗口把 actual_fps_ 拉到接近 0。
     if (last_pts_ != AV_NOPTS_VALUE && last_pts_time_ > 0) {
         double pts_interval = (pts - last_pts_) * time_base;  // PTS间隔（秒）
-        
-        if (pts_interval > 0 && pts_interval < 1.0) {  // 忽略异常的间隔
+        if (!(time_base > 0.0) || !(pts_interval > 0.0 && pts_interval < 1.0) ||
+            current_time - last_pts_time_ > 2.0) {
+            pts_history_.clear();
+            pts_time_history_.clear();
+            actual_fps_ = 0.0;
+        }
+        if (time_base > 0.0 && pts_interval > 0 && pts_interval < 1.0 &&
+            current_time - last_pts_time_ <= 2.0) {  // 正常间隔入窗
             // 记录到历史
             pts_history_.push_back(pts);
             pts_time_history_.push_back(current_time);
@@ -168,6 +176,7 @@ void DecodePredictor::updateLatency(double latency_ms) {
 }
 
 double DecodePredictor::predictedLatencyLocked() const {
+    if (!(target_fps_ > 0.0) || !std::isfinite(target_fps_)) return latency_ms_;
     // 预测延迟 = 当前延迟 + (目标帧间隔 - 实际帧间隔)
     double predicted_frame_interval = 1000.0 / target_fps_;
     double actual_frame_interval = actual_fps_ > 0 ? 1000.0 / actual_fps_ : predicted_frame_interval;

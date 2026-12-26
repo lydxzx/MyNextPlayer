@@ -6,6 +6,8 @@
 #include "util/log.h"
 #include "util/mnp_home.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -45,6 +47,15 @@ namespace {
 std::string homeDir() {
     return jishi::util::homeDir();
 }
+
+long long nowMonoMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// 当前线程正处于插件回调内的嵌套深度（用于 shutdown 在回调内自调用时防自死锁/自卸载）。
+thread_local int t_plugin_cb_depth = 0;
+
 
 bool isDirectory(const std::string& p) {
 #if defined(_WIN32)
@@ -159,11 +170,31 @@ bool PluginManager::loadOne(const std::string& path) {
     inst.shutdown_fn = shut_fn;
     inst.name = (info->name && *info->name) ? info->name : "unnamed";
     inst.path = path;
-    plugins_.push_back(inst);
+    size_t total_count = 0;
+    {
+        // 只在锁内写注册表，不在锁内调用 init_fn；若恰与 shutdown 卸载重叠，
+        // draining_ 仍为 true（卸载完成前一直为 true），此处回滚而不入表。
+        std::lock_guard<std::mutex> plk(plugins_mu_);
+        if (draining_.load(std::memory_order_acquire)) {
+            total_count = 0;
+        } else {
+            plugins_.push_back(inst);
+            total_count = plugins_.size();
+        }
+    }
+    if (total_count == 0) {
+        if (shut_fn) { try { shut_fn(); } catch (...) {} }
+#if defined(_WIN32)
+        FreeLibrary((HMODULE)h);
+#else
+        dlclose(h);
+#endif
+        return false;
+    }
 
     MNP_LOGI_ERR("SDK", "plugin.loaded name=%s ver=%s path=%s count=%zu",
                  inst.name.c_str(), info->version ? info->version : "-",
-                 path.c_str(), plugins_.size());
+                 path.c_str(), total_count);
     return true;
 }
 
@@ -251,10 +282,105 @@ int PluginManager::loadFromEnvironment() {
 }
 
 void PluginManager::dispatchEvent(int event, double arg, const char* str) {
-    MnpEventData ev{event, arg, str};
-    for (Instance& p : plugins_) {
-        p.on_event(&ev);
+    if (draining_.load(std::memory_order_acquire)) return;
+
+    bool on_render_thread = false;
+    bool overflow_log = false;
+    size_t dropped_window = 0;
+    {
+        std::lock_guard<std::mutex> lk(ev_mu_);
+        if (draining_.load(std::memory_order_acquire)) return;
+        on_render_thread = render_tid_set_ && render_tid_ == std::this_thread::get_id();
+
+        if (ev_queue_.size() >= kMaxPendingEvents) {
+            if (event == MNP_EVENT_TICK) {
+                // 心跳高频可合并：队列满时直接丢弃新 TICK。
+                ++ev_dropped_pending_;
+            } else {
+                // 关键状态事件不被旧积压饿死：淘汰队首最旧项再入队新项。
+                ev_queue_.pop_front();
+                ev_queue_.push_back(PendingEvent{event, arg, str != nullptr,
+                                                 str ? str : ""});
+                ++ev_dropped_pending_;
+            }
+        } else {
+            ev_queue_.push_back(PendingEvent{event, arg, str != nullptr,
+                                             str ? str : ""});
+        }
+
+        const long long now = nowMonoMs();
+        if (ev_dropped_pending_ > 0 && now - last_ev_drop_log_ms_ >= 30000) {
+            overflow_log = true;
+            dropped_window = ev_dropped_pending_;
+            last_ev_drop_log_ms_ = now;
+            ev_dropped_pending_ = 0;
+        }
     }
+    if (overflow_log) {
+        MNP_LOGW_ERR("SDK", "plugin.event_queue.overflow max=%zu suppressed=%zu",
+                     kMaxPendingEvents, dropped_window);
+    }
+    // 只有渲染线程才就地泵出执行 on_event；其他线程仅投递即返回（非阻塞、深拷贝）。
+    if (on_render_thread) pumpEvents();
+}
+
+void PluginManager::pumpEvents() {
+    if (draining_.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard<std::mutex> lk(ev_mu_);
+        if (!render_tid_set_) {
+            render_tid_ = std::this_thread::get_id();
+            render_tid_set_ = true;
+        }
+        // 非登记的渲染线程调用时不泵队列，保证回调只在登记的那个渲染线程执行。
+        if (render_tid_ != std::this_thread::get_id()) return;
+    }
+
+    int budget = kPumpBatchMax;   // 单轮最多泵 64 条，防回调内自投递导致死循环不返回
+    while (budget-- > 0) {
+        PendingEvent pe;
+        {
+            std::lock_guard<std::mutex> lk(ev_mu_);
+            if (ev_queue_.empty() || draining_.load(std::memory_order_acquire)) return;
+            pe = std::move(ev_queue_.front());
+            ev_queue_.pop_front();
+        }
+        // 不持 ev_mu_ 调用插件：回调内重入 dispatchEvent/query_state/exec_command 均无锁冲突。
+        deliverNow(pe.event, pe.arg, pe.has_str ? pe.str.c_str() : nullptr);
+    }
+}
+
+void PluginManager::deliverNow(int event, double arg, const char* str) {
+    std::vector<MnpPluginEventFn> fns;
+    {
+        std::lock_guard<std::mutex> plk(plugins_mu_);
+        fns.reserve(plugins_.size());
+        for (const Instance& p : plugins_) {
+            if (p.on_event) fns.push_back(p.on_event);
+        }
+    }
+    if (fns.empty()) return;
+
+    {
+        std::lock_guard<std::mutex> clk(cb_mu_);
+        if (draining_.load(std::memory_order_acquire)) return;
+        ++active_cbs_;
+        ++t_plugin_cb_depth;
+    }
+
+    for (MnpPluginEventFn fn : fns) {
+        MnpEventData ev{event, arg, str};
+        try {
+            fn(&ev);
+        } catch (...) {
+            MNP_LOGE_ERR("SDK", "plugin.event_exception event=%d", event);
+        }
+    }
+
+    --t_plugin_cb_depth;
+    std::lock_guard<std::mutex> clk(cb_mu_);
+    --active_cbs_;
+    if (active_cbs_ == 0) cb_cv_.notify_all();
 }
 
 void PluginManager::notifyMediaLoaded(const std::string& path) {
@@ -337,8 +463,18 @@ const char* PluginManager::apiQueryTrampoline(void* ud, const char* key,
             if (self->controller_calls_ == 0) self->controller_cv_.notify_all();
         }
     } guard{self};
+    // 已知支持的状态键允许值为空串（如默认音频设备 audio_device=""），
+    // 只有未知键才返回 NULL（与 mnp_plugin.h “未知 key 返回 NULL”一致）。
+    static const char* const kKnownQueryKeys[] = {
+        "pos", "dur", "volume", "speed", "paused", "eof",
+        "audio_device", "width", "height"
+    };
+    bool known = false;
+    for (const char* k : kKnownQueryKeys) {
+        if (strcmp(key, k) == 0) { known = true; break; }
+    }
+    if (!known) return nullptr;
     std::string v = c->queryState(key);
-    if (v.empty()) return nullptr;
     snprintf(buf, buf_size, "%s", v.c_str());
     return buf;
 }
@@ -353,25 +489,69 @@ void PluginManager::drainCommands() {
 }
 
 void PluginManager::shutdown(const char* reason) {
-    if (!plugins_.empty()) {
+    if (t_plugin_cb_depth > 0) {
+        // 在插件回调内自卸载：绝不等待自己退出或卸载正在执行的代码，直接延后
+        // 给外层正常调用点完成（公开 C ABI 不暴露 shutdown，仅防御内部误用）。
+        MNP_LOGW_ERR("SDK", "plugin.shutdown_deferred reason=inside_callback");
+        return;
+    }
+
+    {
+        std::unique_lock<std::mutex> clk(cb_mu_);
+        if (draining_.load(std::memory_order_acquire)) {
+            // 另一个线程正在执行 shutdown：等它收尾完再只补一次命令队列清理。
+            cb_cv_.wait(clk, [&] { return !draining_.load(std::memory_order_acquire); });
+            drainCommands();
+            return;
+        }
+        draining_.store(true, std::memory_order_release);
+    }
+
+    // draining_ 已置 true：不再有任何新回调能进入 deliverNow；丢弃未泵出的旧事件。
+    {
+        std::lock_guard<std::mutex> el(ev_mu_);
+        ev_queue_.clear();
+    }
+    {
+        std::unique_lock<std::mutex> clk(cb_mu_);
+        cb_cv_.wait(clk, [&] { return active_cbs_ == 0; });
+    }
+
+    std::vector<Instance> to_unload;
+    {
+        std::lock_guard<std::mutex> plk(plugins_mu_);
+        to_unload.swap(plugins_);
+    }
+    if (!to_unload.empty()) {
         MNP_LOGI_ERR("SDK", "plugin.shutdown count=%zu reason=%s",
-                     plugins_.size(), reason ? reason : "");
-        // 逆序卸载（后加载先关闭）
-        for (auto it = plugins_.rbegin(); it != plugins_.rend(); ++it) {
-            if (it->shutdown_fn) {
-                it->shutdown_fn();
-            }
+                     to_unload.size(), reason ? reason : "");
+    }
+
+    // 逆序卸载：全程不持任何宿主锁（插件 shutdown_fn 内可能调 query/exec）。
+    for (auto it = to_unload.rbegin(); it != to_unload.rend(); ++it) {
+        if (it->shutdown_fn) {
+            try { it->shutdown_fn(); } catch (...) {}
+        }
+        if (it->handle) {   // 空 handle 允许测试内存桩直接注销函数指针
 #if defined(_WIN32)
             FreeLibrary((HMODULE)it->handle);
 #else
             dlclose(it->handle);
 #endif
         }
-        plugins_.clear();
     }
-    // 卸载插件后排空未消费命令：postCommand 的 malloc 串必须有配对释放，
-    // 否则退出/重载时残留命令随对象泄漏。
+
     drainCommands();
+
+    {
+        std::lock_guard<std::mutex> el(ev_mu_);
+        ev_queue_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> clk(cb_mu_);
+        draining_.store(false, std::memory_order_release);
+        cb_cv_.notify_all();
+    }
 }
 
 }  // namespace plugin

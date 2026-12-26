@@ -3,6 +3,7 @@
 
 #include <string>
 #include <cstdio>
+#include "util/utf8_file.h"
 
 // 遥测：JSON 行格式追加写本地文件（1s 节流由调用方控制）。
 // 默认关闭（MNP_TELEMETRY=1 启用；MNP_TELEMETRY_PATH 覆盖路径）。
@@ -18,7 +19,7 @@ public:
     bool enable(const std::string& path) {
         disable();
         if (path.empty()) return false;
-        f_ = std::fopen(path.c_str(), "a");
+        f_ = jishi::util::openCFileUtf8(path, "ab");
         return f_ != nullptr;
     }
 

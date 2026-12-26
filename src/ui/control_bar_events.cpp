@@ -443,9 +443,9 @@ bool ControlBar::handleMouseWheel(const jishi::platform::MnpEvent& ev,
                                   long long now_ms, ControlBarAction* out) {
     show(now_ms);
     if (!visible_ || fade_alpha_ <= 0) return false;
-    // 【复检】水平滚轮（wheel_x）：歌单面板无横向滚动，忽略不吞；
-    // 普通态 = 相对 seek ∓5s（复用进度条拖拽的 Seek action）。
-    // 竖直分量交给下面的音量/列表逻辑，两轴可独立生效（斜向滚动）。
+    // 水平滚轮（wheel_x）：歌单面板无横向滚动，忽略不吞；普通态 = 相对 seek ∓5s。
+    // 注：一次事件只产出一个 ControlBarAction，斜向滚动同到两轴时优先处理水平 seek，
+    // 本事件不再处理竖直分量（不吞的单击/横向行为保持不变）。
     if (ev.wheel_x != 0) {
         if (menu_ == kMenuPlaylist) return false;
         if (dur > 0) {

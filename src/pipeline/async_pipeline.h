@@ -157,6 +157,7 @@ public:
     bool loadSubtitle(const std::string& filepath);
     void switchSubtitle(int track_index);
     void toggleSubtitle(bool show);
+    bool subtitlesVisible() const override { return subtitle_renderer_.subtitlesVisible(); }
     int getCurrentTrackIndex() const { return subtitle_renderer_.activeSubtitleIndex(); }
     size_t getSubtitleTrackCount() const { return subtitle_renderer_.subtitleFileCount(); }
 

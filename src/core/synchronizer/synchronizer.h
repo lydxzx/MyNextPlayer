@@ -26,20 +26,21 @@ namespace jishi { namespace core {
         double getSyncTime();
 
     private:
-        static uint64_t nowMs() {
-            return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        static int64_t nowMs() {
+            return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                        std::chrono::steady_clock::now().time_since_epoch())
                 .count();
         }
-        mutable std::mutex clock_mutex_;  // 保护音频时钟（mutable 允许在 const 方法中加锁）
-        uint64_t audio_start_time_ = 0;  // 音频开始播放的系统时间（steady ms）
-        double audio_start_pts_ = 0.0;  // 音频开始时的媒体原始 PTS 值
-        bool audio_started_ = false;   // 音频是否已经开始
+        // 要求已持 clock_mutex_：返回当前相对已播秒数（暂停态恒返回冻结值）
+        double relativeClockLocked(int64_t now_ms) const;
 
-        // 暂停状态
-        bool paused_ = false;
-        uint64_t pause_time_ = 0;  // 暂停时刻的系统时间
-        double pause_audio_clock_ = 0.0;  // 暂停时刻的音频时钟
+        mutable std::mutex clock_mutex_;
+        int64_t anchor_wall_ms_ = 0;     // 墙钟基准时刻：此刻相对钟等于 base_rel_sec_（0=未启动）
+        double base_rel_sec_ = 0.0;      // 墙钟基准时刻对应的相对已播秒数
+        double audio_start_pts_ = 0.0;   // 锚点对应的媒体原始 PTS（秒）
+        double paused_rel_sec_ = 0.0;    // 暂停时刻冻结的相对已播秒数
+        bool audio_started_ = false;     // 音频锚点是否已建立
+        bool paused_ = false;            // 暂停标志：仅由 pause()/resume() 改变
     };
 }}
 #endif

@@ -239,10 +239,17 @@ Demuxer::TcpProbe Demuxer::probeTcp(const std::string& host, int port, int timeo
 // 窗口落在重连层接管范围内（实测 lavf 自愈在 ~4s 断连内完成，>5s 必触发）
 int Demuxer::watchdogCb(void* opaque) {
     auto* self = static_cast<Input*>(opaque);
-    // IO worker 主动中断优先（seek 停车/抛弃握手）：立即返回 1，
-    // av_read_frame 随即以 AVERROR_EXIT 返回，在途包被丢弃。
-    if (self->abort.load()) {
+    if (!self) return 0;
+    // 主动中断优先（运行期 IO worker 停车握手或 open 阶段的 close 取消）：立即返回 1。
+    if (self->abort.load() || self->open_abort.load(std::memory_order_acquire)) {
         return 1;
+    }
+    // open/find_stream_info 阶段看总截止预算（此阶段无 readOn 喂狗，不能用 idle 判据）。
+    const long long odl = self->open_deadline_ms.load(std::memory_order_relaxed);
+    if (odl > 0) {
+        const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        return now_ms > odl ? 1 : 0;
     }
     if (!self->watchdog_armed) {
         return 0;
@@ -305,15 +312,20 @@ Demuxer::Input::~Input() {
 }
 
 Demuxer::~Demuxer() {
+    close();          // 通知可能在途的 open 立即中止
     input_.reset();   // 若仍有在途读持有旧会话，由其返回后释放
     format_ctx_ = nullptr;
 }
 
-// 网络韧性：关闭当前输入（重连流程：close → open(url)）
+// 网络韧性：关闭当前输入（重连流程：close → open(url)）；同时取消正在进行的 open。
 void Demuxer::close() {
-    // 【复审重构】先撤发布（ready_）再清镜像/引用：其它线程要么看到"无会话"，
-    // 要么已经持有 SessionView 的 Input 引用（上下文推迟到它用完再关）。
+    // 先撤发布（ready_）再清引用：其它线程要么看到"无会话"，要么已经持有
+    // SessionView 的 Input 引用（上下文推迟到它用完再关）。对仍在 open 的会话
+    // 设置 open_abort，interrupt_callback 在 IO 边界立即返回中断。
     std::lock_guard<std::mutex> lk(input_mu_);
+    if (opening_) {
+        opening_->open_abort.store(true, std::memory_order_release);
+    }
     ready_ = false;
     format_ctx_ = nullptr;
     input_.reset();
@@ -323,6 +335,39 @@ void Demuxer::close() {
 }
 
 bool Demuxer::open(const std::string& path) {
+    // 会话状态在阻塞 IO 开始前就建好并登记到 opening_：close() 可随时通过
+    // open_abort + 已挂载的 interrupt_callback 打断 open/find_stream_info。
+    auto in = std::make_shared<Input>();
+    {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        if (opening_) opening_->open_abort.store(true, std::memory_order_release);
+        opening_ = in;
+    }
+    std::shared_ptr<void> open_scope(reinterpret_cast<void*>(1), [this, in](void*) {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        if (opening_ == in) opening_.reset();
+        in->open_deadline_ms.store(0, std::memory_order_relaxed);
+    });
+    auto now_ms = []() -> long long {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    auto armOpenInterrupt = [&](AVFormatContext* ctx, int budget_ms) {
+        ctx->interrupt_callback.callback = Demuxer::watchdogCb;
+        ctx->interrupt_callback.opaque = in.get();
+        in->open_deadline_ms.store(now_ms() + budget_ms, std::memory_order_relaxed);
+    };
+    auto clearPublishedStateLocked = [&]() {
+        ready_ = false;
+        format_ctx_ = nullptr;
+        input_.reset();
+        video_stream_index_ = -1;
+        audio_stream_index_ = -1;
+        audio_streams_.clear();
+    };
+    constexpr int kOpenIoBudgetMs = 15000;
+    constexpr int kStreamInfoBudgetMs = 15000;
+
     // 网络源 IO 超时：avformat_open_input 不设 rw_timeout 时，lavf hls
     // 在服务器断连后会内建重试并长时间阻塞 av_read_frame（实测 34s+ 不返回），
     // 播放器重连层永远拿不到失败信号。设 5s 无数据即返回错误，交给上层重连。
@@ -361,6 +406,10 @@ bool Demuxer::open(const std::string& path) {
                                      "reason=%s elapsed_ms=%lld -> skip lavf open",
                                      host.c_str(), port, pr.reason.c_str(), pr.elapsed_ms);
                         return false;
+                    } else if (in->open_abort.load(std::memory_order_acquire)) {
+                        av_dict_free(&opts);
+                        MNP_LOGI_OUT("Demuxer", "open.cancelled path=%s stage=probe", path.c_str());
+                        return false;
                     }
                 }
             }
@@ -382,27 +431,52 @@ bool Demuxer::open(const std::string& path) {
             // 拉远端分段。这里不再单独覆盖，避免两处策略漂移。
         }
     }
-    AVFormatContext* fc = nullptr;
+    if (in->open_abort.load(std::memory_order_acquire)) {
+        av_dict_free(&opts);
+        MNP_LOGI_OUT("Demuxer", "open.cancelled path=%s stage=before_open", path.c_str());
+        return false;
+    }
+
+    // avformat_open_input 失败时会自行释放传入上下文并把 fc 置 NULL：因此 in->fmt
+    // 只在成功后接管所有权，杜绝失败路径 double-free 或泄漏。
+    AVFormatContext* fc = avformat_alloc_context();
+    if (!fc) {
+        av_dict_free(&opts);
+        return false;
+    }
+    armOpenInterrupt(fc, kOpenIoBudgetMs);
     const auto open_t0 = std::chrono::steady_clock::now();
     int ret = avformat_open_input(&fc, path.c_str(), nullptr,
                                   opts ? &opts : nullptr);
-    // open 首次失败若是 HTTP 状态错误（直播源对"旧流刚断 + 新请求立刻到"
-    // 反频回 403，实测 ~1s 后同 URL 重试即可成功），同 URL 短退避重试一次，
-    // 把瞬时 403 消化在 open 内部，避免每次切台都向播放列表循环抛 load 失败；
-    // 最终失败仍如实上报（http 状态码 + 总耗时 + 尝试次数）。
-    // 本地文件与连接类失败（无 HTTP 状态码）不重试，行为不变。
+    // HTTP 状态错误（瞬时 403 等）短退避重试一次；退避睡眠可被 open_abort 立即打断。
     int attempts = 1;
-    if (ret < 0 && httpStatusFromAvError(ret) > 0) {
+    if (ret < 0 && httpStatusFromAvError(ret) > 0 &&
+        !in->open_abort.load(std::memory_order_acquire)) {
         MNP_LOGD_OUT("Demuxer", "open.retry http=%d wait_ms=800",
                      httpStatusFromAvError(ret));
-        std::this_thread::sleep_for(std::chrono::milliseconds(800));
-        fc = nullptr;
-        ret = avformat_open_input(&fc, path.c_str(), nullptr,
-                                  opts ? &opts : nullptr);
-        attempts = 2;
+        for (int i = 0; i < 40; ++i) {
+            if (in->open_abort.load(std::memory_order_acquire)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!in->open_abort.load(std::memory_order_acquire)) {
+            fc = avformat_alloc_context();
+            if (fc) {
+                armOpenInterrupt(fc, kOpenIoBudgetMs);
+                ret = avformat_open_input(&fc, path.c_str(), nullptr,
+                                          opts ? &opts : nullptr);
+            } else {
+                ret = AVERROR(ENOMEM);
+            }
+            attempts = 2;
+        }
     }
     av_dict_free(&opts);
-    if (ret < 0) {
+    if (ret < 0 || !fc) {
+        in->open_deadline_ms.store(0, std::memory_order_relaxed);
+        if (in->open_abort.load(std::memory_order_acquire)) {
+            MNP_LOGI_OUT("Demuxer", "open.cancelled path=%s stage=open_input", path.c_str());
+            return false;
+        }
         const int elapsed_ms = (int)std::chrono::duration_cast<
             std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                                        open_t0).count();
@@ -414,17 +488,23 @@ bool Demuxer::open(const std::string& path) {
                      elapsed_ms, attempts);
         return false;
     }
-    // 新连接 = 新 Input；旧会话若仍有在途读，由那份引用续命。
-    // 【复审重构】初始化全部完成前**不发布**（ready_ 保持 false）；本函数内
-    // 一律用局部 fc，读者拿不到半初始化上下文。
-    auto in = std::make_shared<Input>();
+    // 成功后立即由 in 托管上下文；后续所有早退都由 ~Input 关闭 fc。
     in->fmt = fc;
-    in->last_io_ok = std::chrono::steady_clock::now();
+    if (in->open_abort.load(std::memory_order_acquire)) {
+        in->open_deadline_ms.store(0, std::memory_order_relaxed);
+        MNP_LOGI_OUT("Demuxer", "open.cancelled path=%s stage=after_open", path.c_str());
+        return false;
+    }
 
-    // 获取流信息
+    // 获取流信息（独立总预算，期间仍受 open_abort 立即取消）
+    in->open_deadline_ms.store(now_ms() + kStreamInfoBudgetMs, std::memory_order_relaxed);
     ret = avformat_find_stream_info(fc, nullptr);
-    if (ret < 0) {
-        close();   // 旧实现直接 return：context 泄漏且下次 open 覆盖句柄
+    in->open_deadline_ms.store(0, std::memory_order_relaxed);
+    if (ret < 0 || in->open_abort.load(std::memory_order_acquire)) {
+        if (!in->open_abort.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(input_mu_);
+            clearPublishedStateLocked();
+        }
         return false;
     }
 
@@ -463,6 +543,9 @@ bool Demuxer::open(const std::string& path) {
     // 不会读到半初始化的 streams/vector。
     {
         std::lock_guard<std::mutex> lk(input_mu_);
+        if (in->open_abort.load(std::memory_order_acquire)) {
+            return false;
+        }
         ready_ = false;
         // 找到视频流；音频流收集候选（首条 / 容器 DEFAULT 标记）
         int first_audio = -1;

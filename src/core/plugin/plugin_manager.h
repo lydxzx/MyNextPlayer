@@ -1,7 +1,9 @@
 #ifndef JISHI_PLUGIN_MANAGER_H
 #define JISHI_PLUGIN_MANAGER_H
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #include <deque>
 #include <mutex>
@@ -46,8 +48,13 @@ public:
     // + 默认目录 ~/.jishi_player_plugins/（不存在则跳过）。返回成功加载数。
     int loadFromEnvironment();
 
-    // 渲染线程调用：广播事件给全部插件
+    // 事件派发：渲染线程调用立即按 FIFO 泵出；非渲染线程调用把事件（含 str 深拷贝）
+    // 投递到队列后立即返回，由渲染线程 pumpEvents 串行执行——兑现 mnp_plugin.h
+    // “on_event 全部在渲染线程回调”的 ABI 约定。
     void dispatchEvent(int event, double arg, const char* str);
+
+    // 渲染线程调用：登记渲染线程身份并泵出排队事件（节流检查前每帧调用）
+    void pumpEvents();
 
     // 媒体加载完成：记录 path（query_state 的 path/title 来源）+ 广播 LOAD
     void notifyMediaLoaded(const std::string& path);
@@ -61,10 +68,10 @@ public:
     // 且不分配/不入队；测试引用同一常量。
     static constexpr size_t kMaxPendingCommands = 256;
 
-    size_t count() const { return plugins_.size(); }
-    bool empty() const { return plugins_.empty(); }
+    size_t count() const { std::lock_guard<std::mutex> lk(plugins_mu_); return plugins_.size(); }
+    bool empty() const { std::lock_guard<std::mutex> lk(plugins_mu_); return plugins_.empty(); }
 
-    // 逆序调用插件 shutdown 并卸载库
+    // 逆序调用插件 shutdown 并卸载库（先拒绝新回调并等在途回调归零）
     void shutdown(const char* reason);
 
 private:
@@ -86,8 +93,33 @@ private:
     int postCommand(const std::string& cmd);  // 内部队列投递（渲染线程 popCommand 消费）
     void drainCommands();  // 排空残留命令队列（shutdown/析构时释放未消费的 malloc 串）
 
+    // 在所有回调/卸载之外加锁快照函数指针后无锁调用插件，严禁持以下任一把锁
+    // 进入插件代码（插件内部会重入 exec_command/query_state）。
+    void deliverNow(int event, double arg, const char* str);
+
     MnpPlayerApi api_{};
+    mutable std::mutex plugins_mu_;
     std::vector<Instance> plugins_;
+
+    struct PendingEvent {
+        int event = 0;
+        double arg = 0.0;
+        bool has_str = false;
+        std::string str;
+    };
+    static constexpr size_t kMaxPendingEvents = 256;
+    static constexpr int kPumpBatchMax = 64;
+    std::mutex ev_mu_;
+    std::thread::id render_tid_{};
+    bool render_tid_set_ = false;
+    std::deque<PendingEvent> ev_queue_;
+    size_t ev_dropped_pending_ = 0;       // 溢出丢弃累计（在 ev_mu_ 下统计并 30s 摘要上报）
+    long long last_ev_drop_log_ms_ = 0;
+
+    std::mutex cb_mu_;
+    std::condition_variable cb_cv_;
+    int active_cbs_ = 0;                  // 正在执行插件回调的批次数（cb_mu_ 保护）
+    std::atomic<bool> draining_{false};   // shutdown 进行中：拒绝新事件/新回调
     jishi::control::PlayerController* controller_ = nullptr;
     std::mutex controller_mu_;
     std::condition_variable controller_cv_;

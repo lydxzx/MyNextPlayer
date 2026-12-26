@@ -77,11 +77,13 @@ public:
     void resetForLoad();
 
     // ── 无进展看门狗 ─────────────────────────────────────────────
-    // buf_pts = 当前 demux 缓冲终点（kNoPts = 无信息，视为"重建期"不清零也不累计）
-    // 内部按 watchdog_period_ms 节流；返回 StallBegin / StallEnd / None
+    // buf_pts = 当前 demux 缓冲终点（kNoPts = 无信息：视为重建期，无进展毫秒计时
+    // 清零、不算断供；若此前已处于 stalled 状态，保持 stalled 直至缓冲重新推进并
+    // 发出 StallEnd）。内部按 watchdog_period_ms 节流，累计按实际毫秒间隔计，
+    // 任意 watchdog_period_ms 配置下阈值与 stallSeconds() 都是真实秒数。
     Action watchdogTick(int64_t buf_pts, long long now_ms);
     bool isStalled() const { return stalled_; }
-    int stallSeconds() const { return stall_s_; }
+    int stallSeconds() const { return (int)(stall_ms_ / 1000); }
     void resetWatchdog();
 
     // ── ABR 5s 窗口 ─────────────────────────────────────────────
@@ -105,7 +107,7 @@ private:
     // 看门狗
     long long watchdog_last_ms_ = 0;
     int64_t watchdog_last_pts_ = kNoPts;
-    int stall_s_ = 0;
+    long long stall_ms_ = 0;
     bool stalled_ = false;
 
     // ABR 窗口

@@ -32,17 +32,21 @@ NetworkResilience::Action NetworkResilience::watchdogTick(int64_t buf_pts,
         now_ms - watchdog_last_ms_ < cfg_.watchdog_period_ms) {
         return Action::None;
     }
+    const long long dt_ms = (watchdog_last_ms_ > 0 && now_ms > watchdog_last_ms_)
+                                ? (now_ms - watchdog_last_ms_)
+                                : (long long)cfg_.watchdog_period_ms;
     watchdog_last_ms_ = now_ms;
 
     if (buf_pts == kNoPts) {
-        // seek/重建期缓冲终点未重建 —— 不算断供（原实现：清零并记住当前值）
-        stall_s_ = 0;
+        // seek/重建期缓冲终点未重建：不算断供（无进展时长清零，已 stalled 标记
+        // 保留到缓冲重新推进时再发 StallEnd）。
+        stall_ms_ = 0;
         watchdog_last_pts_ = buf_pts;
         return Action::None;
     }
 
     if (buf_pts != watchdog_last_pts_) {
-        stall_s_ = 0;
+        stall_ms_ = 0;
         watchdog_last_pts_ = buf_pts;
         if (stalled_) {
             stalled_ = false;
@@ -51,7 +55,8 @@ NetworkResilience::Action NetworkResilience::watchdogTick(int64_t buf_pts,
         return Action::None;
     }
 
-    if (++stall_s_ >= cfg_.stall_threshold_s && !stalled_) {
+    stall_ms_ += dt_ms;
+    if (stall_ms_ >= (long long)cfg_.stall_threshold_s * 1000 && !stalled_) {
         stalled_ = true;
         return Action::StallBegin;
     }
@@ -61,7 +66,7 @@ NetworkResilience::Action NetworkResilience::watchdogTick(int64_t buf_pts,
 void NetworkResilience::resetWatchdog() {
     watchdog_last_ms_ = 0;
     watchdog_last_pts_ = kNoPts;
-    stall_s_ = 0;
+    stall_ms_ = 0;
     stalled_ = false;
 }
 

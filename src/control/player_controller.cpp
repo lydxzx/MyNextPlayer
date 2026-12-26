@@ -263,8 +263,17 @@ void PlayerController::seek(double timestamp) {
     // 执行 SEEK（Pipeline::seek() 内部会再次 clamp，确保安全）
     pipeline_->seek(timestamp);
 
-    // 显示 SEEK OSD - 显示目标时间 / 总时长
-    std::string target_str = formatTime(timestamp);
+    // 显示 SEEK OSD 的目标与实际投递钳制口径一致（避免片尾显示 110.0/100.0）
+    double shown = timestamp;
+    if (!std::isfinite(shown)) shown = 0.0;
+    if (duration > 0.0) {
+        const double upper = (duration > 0.1) ? (duration - 0.1) : 0.0;
+        if (shown < 0.0) shown = 0.0;
+        if (shown > upper) shown = upper;
+    } else if (shown < 0.0) {
+        shown = 0.0;
+    }
+    std::string target_str = formatTime(shown);
     std::string total_str = formatTime(duration);
     showOsd(" " + target_str + " | " + total_str, 1000, 0);
 }
@@ -427,17 +436,19 @@ void PlayerController::unmute() {
 }
 
 void PlayerController::toggleSubtitle() {
-    // 切换字幕显示/隐藏（镜像状态随本控制器存活，见头文件 subtitle_show_）
+    // 以管线真实字幕可见性为准取反：切轨/加载字幕会由渲染层自动开启字幕，
+    // 私有镜像若独立翻转会在这种情况下首按反向、字幕关不掉。
     if (!pipeline_) return;
-    const bool next = !subtitle_show_.load(std::memory_order_acquire);
-    subtitle_show_.store(next, std::memory_order_release);
+    const bool next = !pipeline_->subtitlesVisible();
     pipeline_->toggleSubtitle(next);
+    subtitle_show_.store(next, std::memory_order_release);
 }
 
 void PlayerController::nextSubtitleTrack() {
     // 循环切换外挂字幕（管线侧完成，OSD 由管线显示）
     if (pipeline_) {
         pipeline_->nextSubtitleTrack();
+        subtitle_show_.store(pipeline_->subtitlesVisible(), std::memory_order_release);
     }
 }
 

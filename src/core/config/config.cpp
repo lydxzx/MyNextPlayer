@@ -1,7 +1,10 @@
 #include "config.h"
 #include "util/log.h"
 #include "util/mnp_home.h"
+#include "util/utf8_file.h"
 
+#include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <cstdlib>
@@ -35,15 +38,6 @@
 namespace jishi {
 namespace config {
 
-namespace {
-#ifdef _WIN32
-inline bool mnp_dir_exists(const std::string& d) { return _access(d.c_str(), 0) == 0; }
-inline int  mnp_mkdir(const std::string& d) { return _mkdir(d.c_str()); }
-#else
-inline bool mnp_dir_exists(const std::string& d) { return access(d.c_str(), F_OK) == 0; }
-inline int  mnp_mkdir(const std::string& d) { return mkdir(d.c_str(), 0755); }
-#endif
-}  // namespace
 
 namespace {
 // INI 值转义：写侧把值包进双引号并转义反斜杠/引号/换行，保证
@@ -115,7 +109,7 @@ bool ConfigManager::load(const std::string& filepath) {
     std::string path = filepath.empty() ? getDefaultConfigPath() : filepath;
     std::lock_guard<std::mutex> lk(mu_);
 
-    std::ifstream file(path);
+    std::ifstream file = jishi::util::openIfstreamUtf8(path, std::ios::in | std::ios::binary);
     if (!file.is_open()) {
         MNP_LOGD_OUT("Config", "No config file found at: %s", path.c_str());
         MNP_LOGD_OUT("Config", "Using default values");
@@ -259,13 +253,13 @@ bool ConfigManager::save() {
         return false;
     }
 
-    // 确保目录存在（~/.jishi_player.conf → ~/.）
-    // Windows 下路径分隔符可能是 '\'，两种都认
+    // 确保目录存在（多级父目录一并创建，宽字符路径兼容中文目录名）。
     size_t slash = config_path_.find_last_of("/\\");
     if (slash != std::string::npos && slash > 0) {
-        std::string dir = config_path_.substr(0, slash);
-        if (!dir.empty() && !mnp_dir_exists(dir)) {
-            mnp_mkdir(dir);
+        const std::string dir = config_path_.substr(0, slash);
+        if (!dir.empty()) {
+            std::error_code dir_ec;
+            std::filesystem::create_directories(jishi::util::pathFromUtf8(dir), dir_ec);
         }
     }
 
@@ -274,12 +268,13 @@ bool ConfigManager::save() {
 #else
     const long long pid = static_cast<long long>(getpid());
 #endif
-    const long long stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    static std::atomic<uint64_t> tmp_seq{0};
+    const long long seq = static_cast<long long>(tmp_seq.fetch_add(1, std::memory_order_relaxed));
     const std::string tmp_path = config_path_ + ".tmp." + std::to_string(pid) +
-                                 "." + std::to_string(stamp);
+                                 "." + std::to_string(seq);
     FILE* f = nullptr;
 #ifdef _WIN32
-    f = fopen(tmp_path.c_str(), "w");
+    f = jishi::util::openCFileUtf8(tmp_path, "wb");
     if (!f) {
         return false;
     }
@@ -287,12 +282,13 @@ bool ConfigManager::save() {
     // 配置可能含带 query token 的地址：临时文件从创建起就是 0600，
     // rename 后目标保持属主读写，不存在先写后 chmod 的暴露窗口。
     {
-        const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        const int fd = ::open(jishi::util::pathFromUtf8(tmp_path).c_str(),
+                              O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (fd < 0) return false;
         f = fdopen(fd, "w");
         if (!f) {
             ::close(fd);
-            remove(tmp_path.c_str());
+            jishi::util::removeFileUtf8(tmp_path);
             return false;
         }
     }
@@ -312,21 +308,23 @@ bool ConfigManager::save() {
 #endif
     if (fclose(f) != 0) ok = false;
     if (!ok) {
-        remove(tmp_path.c_str());
+        jishi::util::removeFileUtf8(tmp_path);
         return false;
     }
 
 #ifdef _WIN32
     // Windows：C rename() 不覆盖已存在目标（UCRT 返回 -1）→ 用
-    // MoveFileExA(MOVEFILE_REPLACE_EXISTING) 替换，保持 tmp+rename 原子写语义。
-    if (!MoveFileExA(tmp_path.c_str(), config_path_.c_str(),
+    // MoveFileExW(MOVEFILE_REPLACE_EXISTING) 宽字符替换，保持原子写语义与中文路径兼容。
+    const std::wstring tmp_w = jishi::util::utf8ToWidePathString(tmp_path);
+    const std::wstring dst_w = jishi::util::utf8ToWidePathString(config_path_);
+    if (!MoveFileExW(tmp_w.c_str(), dst_w.c_str(),
                      MOVEFILE_REPLACE_EXISTING)) {
-        remove(tmp_path.c_str());
+        jishi::util::removeFileUtf8(tmp_path);
         return false;
     }
 #else
-    if (rename(tmp_path.c_str(), config_path_.c_str()) != 0) {
-        remove(tmp_path.c_str());
+    if (std::rename(tmp_path.c_str(), config_path_.c_str()) != 0) {
+        jishi::util::removeFileUtf8(tmp_path);
         return false;
     }
 #endif

@@ -2,6 +2,7 @@
 #include "render/subtitle_color.h"
 #include "core/config/mnp_env.h"
 #include "util/log.h"
+#include "util/utf8_file.h"
 #include "util/thread_factory.h"
 #include "render/render_backend.h"  // "哪个后端在合成"的唯一判据
 #include "pipeline/startup_probe.h"  // 【启动分段计时】字体栈初始化细分
@@ -39,7 +40,7 @@ namespace {
 // 候选——那些会让"删掉字体文件后的行为"取决于环境，无法作为兜底判据。
 std::vector<char> loadOsdFontBytes(std::string* source) {
     if (const char* env = mnp_env("MNP_OSD_ICON_FONT")) {
-        std::ifstream f(env, std::ios::binary | std::ios::ate);
+        std::ifstream f = jishi::util::openIfstreamUtf8(env, std::ios::binary | std::ios::ate);
         if (f.good() && f.tellg() > 0) {
             const std::streamsize size = f.tellg();
             std::vector<char> data(static_cast<size_t>(size));
@@ -892,7 +893,7 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
     // 读取字幕文件内容（外挂字幕来自用户路径：限制 32MB 上限，
     // 超大/畸形文件不再整体读进内存把解析拖死）
     constexpr std::streamoff kMaxSubtitleBytes = 32LL * 1024 * 1024;
-    std::ifstream file(filepath, std::ios::binary);
+    std::ifstream file = jishi::util::openIfstreamUtf8(filepath, std::ios::binary);
     if (!file.is_open()) {
         MNP_LOGE_ERR("Subtitle", "subtitle.file_open_failed path=%s", filepath.c_str());
         return false;

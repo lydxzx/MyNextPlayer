@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 AudioOutput::AudioOutput() {
 }
@@ -466,66 +467,44 @@ static inline int16_t wsolaClampAdd(int16_t acc, float add) {
 // ─────────────────────────────────────────────────────
 // 倍速消费路径：加窗 WSOLA（波形相似重叠相加）
 //
-// 标准加窗 OLA：分析帧长 Na、分析步长 Ha=Na/2；合成步长 Hs=Ha/S。
-// 每个分析帧乘 Hann 窗后按 COLA 缩放累加到累加器，发出一个 Hop(Hs)，
-// 累加器左移——帧贡献持续 Na/Hs 个 Hop，重叠区多帧权重和为常数
-// （Hann 窗在 Hop=Na/m 时 OLA 和恒为 m/2，缩放 2*Hs/Na 补偿）。
-// 全程无重采样 → 音调不变（atempo 语义）。
-//   S∈[0.5,4]：直接 OLA；S<0.5：OLA@0.5 + 输出帧保持（同样不变调）
-// 环形缓冲不足补静音（欠载）。
+// 固定合成步长 Hs=Na/4（重叠因子恒为整数 4，周期 Hann 窗 COLA 和恒为常数，
+// cola_scale=2*Hs/Na 使恒值信号在任何倍速下都保持平坦），分析位置按 Hs*speed
+// 以带小数余数的形式在源时间轴上推进：1 输出秒恰消费 speed 源秒，音调不变。
+// 相位对齐搜索候选起点相对名义源位置 ±D 偏移，新窗仍加到合成累加器固定 [0,Na)
+// 位置，因此输出窗包络不随对齐偏移改变。欠载时游标停在真实源前沿并补静音。
 // ─────────────────────────────────────────────────────
 int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
     const int Na = OLA_N;
-    const int Ha = Na / 2;
-    // 声道口径统一 channels_（init() 一次性赋值，先于任何回调）：契约边界 =
-    // 解码器恒输出 2ch S16（AudioDecoder 的 swr 收敛到立体声），channels_ 实际
-    // 恒为 2。不写死字面量：谁改了输出声道数，WSOLA 状态分配处会显式跟着变。
+    const int Hs = OLA_HOP_S;
     const int ch = channels_ > 0 ? channels_ : 2;
     const int frame_bytes = ch * (int)sizeof(int16_t);
 
-    // 【复审修复】变速点状态重建只发生在回调线程（见 setSpeed）。
     if (speed_dirty_.exchange(false, std::memory_order_acquire)) {
         ola_inited_ = false;
     }
-    const double requested = speed_.load(std::memory_order_relaxed);
-    double s = requested;
-    // 慢速档：OLA 先做到 0.5x，再用**小数**重复比例补足到目标速度。
-    // 旧实现用 round(0.5/s) 取整 ⇒ 0.4x 实际播 0.5x（误差 25%），
-    // 与管线时钟（仍按 0.4 推进）持续漂移。
-    double dup_ratio = 1.0;            // 输出重复倍率（1=不重复）
-    if (s < 0.5) {
-        dup_ratio = 0.5 / std::max(s, 0.25);
-        s = 0.5;
-    }
-    int Hs = (int)std::lround((double)Ha / s);
-    if (Hs < 1) Hs = 1;
-    if (Hs > Na) Hs = Na;
+    double s = speed_.load(std::memory_order_relaxed);
+    if (!std::isfinite(s) || s <= 0.0) s = 1.0;
+    if (s < 0.25) s = 0.25;
+    if (s > 4.0) s = 4.0;
 
     const int out_frames = len / frame_bytes;
     int16_t* dst = reinterpret_cast<int16_t*>(out);
-    ola_starved_ = false;   // 本轮取源是否断供（WSOLA 恒填满 len，需自报）
+    ola_starved_ = false;
 
     if (!ola_inited_ || ola_hs_ != Hs) {
         ola_acc_.assign((size_t)Na * ch, 0);
-        ola_frame_.assign((size_t)Na * ch, 0);
         ola_pos_ = 0;
         ola_ana_next_ = 0;
-        ola_prev_end_ = 0;
+        ola_ana_rem_ = 0.0;
+        ola_prev_start_ = 0;
         ola_has_template_ = false;
         ola_src_.clear();
-        ola_src_off_ = 0;
         ola_src_base_ = 0;
-        ola_hold_acc_ = 0.0;
         ola_hs_ = Hs;
         ola_inited_ = true;
     }
 
-    // Hann 窗（COLA：Hop=Na/m 时 OLA 和 = m/2，缩放 2*Hs/Na 补偿）
     const float cola_scale = 2.0f * (float)Hs / (float)Na;
-
-    // Hann 窗表只算一次：此前每个 hop 重算 Na 次 cos（48k/512 步长下
-    // ~9.6 万次/秒，全部落在音频回调线程）。表与速度无关（只依赖 Na），
-    // 值与原式逐点一致，听感不变。
     static const std::array<float, OLA_N> hann = [] {
         std::array<float, OLA_N> w{};
         for (int i = 0; i < OLA_N; ++i) {
@@ -534,156 +513,114 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
         return w;
     }();
 
+    const int D = 240;
+    const int L_corr = 128;
+
     int produced = 0;
     while (produced < out_frames) {
-        int emit = std::min(Hs - ola_pos_, out_frames - produced);
-        const int16_t* src = ola_acc_.data() + (size_t)ola_pos_ * ch;
-        std::memcpy(dst + (size_t)produced * ch, src, (size_t)emit * frame_bytes);
-
-        // 慢速档：按小数比例重复本块（平均重复率 = 0.5/s，总速精确到目标）
-        if (dup_ratio > 1.0) {
-            ola_hold_acc_ += dup_ratio - 1.0;
-            int extra = 0;
-            if (ola_hold_acc_ >= 1.0 && emit > 0) {
-                const int room = out_frames - (produced + emit);
-                if (room > 0) {
-                    extra = std::min(emit, room);
-                    std::memcpy(dst + (size_t)(produced + emit) * ch, src,
-                                (size_t)extra * frame_bytes);
-                    ola_hold_acc_ -= 1.0;
-                }
-            }
-            produced += emit + extra;
-        } else {
+        const int emit = std::min(Hs - ola_pos_, out_frames - produced);
+        if (emit > 0) {
+            std::memcpy(dst + (size_t)produced * ch,
+                        ola_acc_.data() + (size_t)ola_pos_ * ch,
+                        (size_t)emit * (size_t)frame_bytes);
             produced += emit;
+            ola_pos_ += emit;
         }
-        ola_pos_ += emit;
-
         if (ola_pos_ < Hs) {
-            break;  // 本回调结束，剩余待下一回调
+            break;  // 本回调剩余空间不足一个合成 hop，余量留到下一拍
         }
 
-        // ── 一个 Hop 发完：累加器左移，加入下一个加窗分析帧 ──
-        // 左移 Hs 帧（丢已发部分，尾部补零）
-        if (Hs < Na) {
-            std::memmove(ola_acc_.data(), ola_acc_.data() + (size_t)Hs * ch,
-                         (size_t)(Na - Hs) * ch * sizeof(int16_t));
-        }
+        // 一个合成 hop 发完：累加器左移 Hs 帧并清尾部重叠槽。
+        ola_pos_ = 0;
+        std::memmove(ola_acc_.data(), ola_acc_.data() + (size_t)Hs * ch,
+                     (size_t)(Na - Hs) * (size_t)frame_bytes);
         std::memset(ola_acc_.data() + (size_t)(Na - Hs) * ch, 0,
-                    (size_t)Hs * ch * sizeof(int16_t));
+                    (size_t)Hs * (size_t)frame_bytes);
 
-        // 拉取源帧：覆盖搜索区间 [p-D, p+D+Na)（含模板与帧长）
-        {
-            int64_t p = ola_ana_next_;
-            int64_t need_end = p + Ha / 2 + Na;
-            if (p - ola_src_base_ > (1 << 20)) {
-                // 【崩溃修复 2026-11】压缩必须按**实际可用帧数**钳制：欠载时
-                // ola_src_ 为空/远短于 drop（ana_next 仍按 Hop 推进），旧实现
-                // erase(begin, begin + drop*ch) 直接越过 vector 尾部 →
-                // memmove 读野指针（现场 0xc0000005，栈 AudioOutput.cpp:502）。
-                // drop >= avail 时等价于"整段丢"，clear() 后 base 对齐 p 语义不变。
-                // 改为读游标：drop 只推进 ola_src_off_，不再搬移剩余样本。
-                const size_t avail_frames =
-                    ola_src_.size() / (size_t)ch - ola_src_off_;
-                const size_t drop = (size_t)(p - ola_src_base_);
-                if (drop >= avail_frames) {
-                    ola_src_.clear();
-                    ola_src_off_ = 0;
-                } else {
-                    ola_src_off_ += drop;
-                }
-                ola_src_base_ = p;
+        const int64_t p = ola_ana_next_;
+        const int64_t need_end = p + D + Na;
+        int64_t avail_end = ola_src_base_ + (int64_t)(ola_src_.size() / (size_t)ch);
+
+        bool starved = false;
+        while (avail_end < need_end) {
+            uint8_t tmp[8192];
+            const int got = queue_ ? queue_->pop(tmp, (int)sizeof(tmp)) : 0;
+            const size_t got_frames = got > 0 ? ((size_t)got / (size_t)frame_bytes) : 0;
+            if (got_frames == 0) {
+                starved = true;
+                break;
             }
-            while ((int64_t)(ola_src_.size() / (size_t)ch - ola_src_off_) +
-                       ola_src_base_ < need_end) {
-                uint8_t tmp[4096];
-                int got = queue_->pop(tmp, sizeof(tmp));
-                if (got <= 0) {
-                    ola_starved_ = true;
-                    break;  // 欠载：补静音
-                }
-                // 被读掉的头部每累计 ≥64KB 才压实一次（摊还 O(1)），
-                // 取代原来每次丢帧都从头 memmove 剩余样本。
-                if (ola_src_off_ > 0 &&
-                    ola_src_off_ * (size_t)ch * sizeof(int16_t) >= (64u << 10)) {
-                    const size_t keep =
-                        ola_src_.size() - ola_src_off_ * (size_t)ch;
-                    if (keep) {
-                        std::memmove(ola_src_.data(),
-                                     ola_src_.data() + ola_src_off_ * (size_t)ch,
-                                     keep * sizeof(int16_t));
-                    }
-                    ola_src_.resize(keep);
-                    ola_src_off_ = 0;
-                }
-                size_t old = ola_src_.size();
-                ola_src_.resize(old + got / (int)sizeof(int16_t));
-                std::memcpy(ola_src_.data() + old, tmp, got);
-            }
+            const size_t old_elems = ola_src_.size();
+            ola_src_.resize(old_elems + got_frames * (size_t)ch);
+            std::memcpy(ola_src_.data() + old_elems, tmp,
+                        got_frames * (size_t)frame_bytes);
+            avail_end += (int64_t)got_frames;
         }
-        int64_t avail = (int64_t)(ola_src_.size() / (size_t)ch - ola_src_off_) +
-                        ola_src_base_;
+        ola_starved_ = starved;
 
-        // ── 【WSOLA】波形相似搜索：在新帧名义位置 p 附近（±Ha/2）找与
-        //    上一分析段自然延续（模板）相位最对齐的起点 δ ──
-        //    这是音调保持的关键：相位连续则相邻帧无拍频失真。
-        const int D = Ha / 2;                    // 搜索半径
-        const int L_corr = std::min(Hs, 256);    // 相关长度
-        int64_t frame_start = ola_ana_next_;
+        // 模板 = 上一窗在累加器重叠区对应的源片段（起点 ola_prev_start_+Hs）：
+        // 它与新窗头部落在相同的合成输出位置，相关峰对应的偏移才能使波形连续。
+        int best_d = 0;
         if (ola_has_template_) {
-            int64_t tpl = ola_prev_end_;
-            int best_d = 0;
-            double best_corr = -1e30;
-            bool tpl_ok = (tpl >= ola_src_base_) && (tpl + L_corr <= avail);
-            if (tpl_ok) {
-                const int16_t* tdata = ola_src_.data() +
-                    ((size_t)(tpl - ola_src_base_) + ola_src_off_) * (size_t)ch;
-                for (int d = -D; d <= D; d++) {
-                    int64_t s0 = ola_ana_next_ + d;
-                    if (s0 < ola_src_base_ || s0 + L_corr > avail) continue;
-                    const int16_t* sdata = ola_src_.data() +
-                        ((size_t)(s0 - ola_src_base_) + ola_src_off_) * (size_t)ch;
+            const int64_t tpl = ola_prev_start_ + Hs;
+            if (tpl >= ola_src_base_ && tpl + L_corr <= avail_end) {
+                const int16_t* tdata =
+                    ola_src_.data() + (size_t)(tpl - ola_src_base_) * (size_t)ch;
+                int64_t best_corr = std::numeric_limits<int64_t>::min();
+                for (int d = -D; d <= D; ++d) {
+                    const int64_t s0 = p + d;
+                    if (s0 < ola_src_base_ || s0 + L_corr > avail_end) continue;
+                    const int16_t* sdata =
+                        ola_src_.data() + (size_t)(s0 - ola_src_base_) * (size_t)ch;
                     int64_t corr = 0;
-                    // 双声道相关和（ch>=2 守卫：越界读 1 个样本会算错相关系数；
-                    // 单声道回退左通道，ch 为奇数时末样本不越界）
-                    const int corr_ch = (ch >= 2) ? 2 : ch;
-                    if (corr_ch >= 1) {
-                        for (int i = 0; i < L_corr; i++) {
-                            for (int c = 0; c < corr_ch; c++) {
-                                corr += (int64_t)tdata[(size_t)i * ch + c] *
-                                        sdata[(size_t)i * ch + c];
-                            }
-                        }
+                    for (int i = 0; i < L_corr; ++i) {
+                        corr += (int64_t)tdata[(size_t)i * ch] *
+                                sdata[(size_t)i * ch];
                     }
                     if (corr > best_corr) {
-                        best_corr = (double)corr;
+                        best_corr = corr;
                         best_d = d;
                     }
                 }
             }
-            frame_start = ola_ana_next_ + best_d;
         }
-        ola_prev_end_ = frame_start + Na;
-        ola_has_template_ = true;
+        const int64_t frame_start = p + best_d;
 
-        // 加窗累加：acc[i] += cola_scale * hann(i) * A[i]（A 取自对齐位置）
-        for (int i = 0; i < Na; i++) {
-            float w = hann[(size_t)i];
-            float g = w * cola_scale;
-            int64_t gframe = frame_start + i;
-            if (gframe < avail && gframe >= ola_src_base_) {
-                size_t idx = ((size_t)(gframe - ola_src_base_) + ola_src_off_) *
-                             (size_t)ch;
-                // 按实际声道数累加：硬编码双声道时单声道会写到下一帧的
-                // 槽位（帧间污染），>2 声道的第 3 声道起永远不累加。
-                for (int c = 0; c < ch; c++) {
+        for (int i = 0; i < Na; ++i) {
+            const int64_t gframe = frame_start + i;
+            if (gframe >= ola_src_base_ && gframe < avail_end) {
+                const size_t idx =
+                    (size_t)(gframe - ola_src_base_) * (size_t)ch;
+                const float g = hann[(size_t)i] * cola_scale;
+                for (int c = 0; c < ch; ++c) {
                     ola_acc_[(size_t)i * ch + c] = wsolaClampAdd(
-                        ola_acc_[(size_t)i * ch + c], ola_src_[idx + c] * g);
+                        ola_acc_[(size_t)i * ch + c],
+                        ola_src_[idx + (size_t)c] * g);
                 }
             }
         }
-        ola_ana_next_ += Ha;
-        ola_pos_ = 0;
+
+        if (!starved) {
+            const double adv = (double)Hs * s + ola_ana_rem_;
+            const int64_t adv_frames = (int64_t)std::floor(adv);
+            ola_ana_rem_ = adv - (double)adv_frames;
+            ola_ana_next_ = p + adv_frames;
+            ola_prev_start_ = frame_start;
+            ola_has_template_ = true;
+        }
+
+        // 前缀裁剪只丢掉后续候选搜索与模板都不再需要的源帧，且 base 随丢弃量
+        // 同步前进（绝不越过已加载末尾 avail_end），工作集保持常数级 KB。
+        const int64_t next_keep = ola_ana_next_ - D;
+        const int64_t tpl_keep = ola_prev_start_ + Hs - L_corr;
+        int64_t n_drop = std::min(next_keep, tpl_keep) - ola_src_base_;
+        const int64_t cur_frames = (int64_t)(ola_src_.size() / (size_t)ch);
+        if (n_drop > cur_frames) n_drop = cur_frames;
+        if (n_drop > 0) {
+            ola_src_.erase(ola_src_.begin(),
+                           ola_src_.begin() + static_cast<ptrdiff_t>(n_drop * ch));
+            ola_src_base_ += n_drop;
+        }
     }
 
     return out_frames * frame_bytes;

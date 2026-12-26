@@ -54,27 +54,30 @@ bool AudioPacketQueue::pushBlocking(AVPacket* pkt,
     queue_.push(cloned);
     cv_not_empty_.notify_one();
 
-    // 取证放在解锁之后：旧实现在持锁段里 std::cerr 写盘，拉长了 demux 的
-    // 持锁时间。连续溢出按 30s 摘要，禁止逐包刷屏。
+    // 限流状态按实例存于 mutex_ 内更新（无跨实例 static 数据竞争或限流串扰），
+    // 格式化输出放在解锁之后，不拉长背压锁持有时间。
+    bool emit_overflow_log = false;
+    long long log_total = 0;
+    long long log_suppressed = 0;
     if (dropped_oldest) {
-        static long long s_reported = 0;
-        static std::chrono::steady_clock::time_point s_next_log{};
         const long long dropped_total =
             overflow_drops_.load(std::memory_order_relaxed);
         const auto now = std::chrono::steady_clock::now();
-        if (s_reported == 0 || now >= s_next_log) {
-            lock.unlock();   // 先解锁再写日志：取证不许拉长背压锁的持有时间
-            MNP_LOGW_ERR("Audio",
-                         "audio.queue.overflow max=%lld waited_ms=%d "
-                         "dropped_total=%lld suppressed=%lld",
-                         (long long)max_size_, timeout_ms, dropped_total,
-                         dropped_total - s_reported -
-                             (s_reported == 0 ? 0 : 1));
-            s_reported = dropped_total;
-            s_next_log = now + std::chrono::seconds(30);
-        } else {
-            lock.unlock();
+        if (reported_drops_ == 0 || now >= next_overflow_log_) {
+            emit_overflow_log = true;
+            log_total = dropped_total;
+            log_suppressed = (reported_drops_ == 0)
+                                 ? 0 : (dropped_total - reported_drops_ - 1);
+            reported_drops_ = dropped_total;
+            next_overflow_log_ = now + std::chrono::seconds(30);
         }
+    }
+    lock.unlock();
+    if (emit_overflow_log) {
+        MNP_LOGW_ERR("Audio",
+                     "audio.queue.overflow max=%lld waited_ms=%d "
+                     "dropped_total=%lld suppressed=%lld",
+                     (long long)max_size_, timeout_ms, log_total, log_suppressed);
     }
     return true;
 }

@@ -312,6 +312,7 @@ AsyncPipeline::~AsyncPipeline() {
         joint_held_frame_ = nullptr;
     }
     if (!dash_mpd_path_.empty()) std::remove(dash_mpd_path_.c_str());
+    plugins_ = nullptr;   // 析构完成后不再向宿主 PluginManager 投递任何事件
 }
 
 // ===================================================================
@@ -1778,30 +1779,21 @@ void AsyncPipeline::audioDecodeLoop() {
         }
 
         // ---- 音频解码 ----
-        double audio_pts = 0.0;
-        if (audio_decoder_.decode(pkt, &audio_pts)) {
-            // 解码期间 flush 请求被置位（executeSeek 的 flush
-            // 在 demux 线程并发执行）：本帧由 flush 前出队的包解出，PTS 属于
-            // 旧位置——音频线程自由读前可达数秒（PCM 队列按字节背压，实测连击
-            // seek 下旧锚点比新落点超前 3.5~5.7s），把它当"首帧锚点"会让起播
-            // 音频内容超前画面（用户报告的 seek 后音画不同步）。丢帧不记录，
-            // 下一拍循环顶消费 flush_req 后从当前位置重解。flush_req 只有本
-            // 线程消费，本帧解码期间它不会消失，判据无漏窗；本帧若已在
-            // decode 内部推送 PCM，push 被 setQueueAbortCheck 的 flush_req
-            // 判定拦下，不会进入 PCM 队列。
+        double audio_pts = (double)AV_NOPTS_VALUE;
+        bool audio_pts_valid = false;
+        if (audio_decoder_.decode(pkt, &audio_pts, &audio_pts_valid)) {
             if (audio_flush_req_.load(std::memory_order_relaxed)) {
                 av_packet_unref(pkt);
                 continue;
             }
-            // 音频裁剪确认：精确模式下第一块 >= 目标的 PCM 已产出。
-            // 这是"音频不再需要 exact target"的证据：解码器自身的丢帧判据用的是
-            // trim_until_pts_ 副本，与 seek_exact_target_ 无关；到点后仅剩
-            // "通知状态机可以清零"的语义。
-            noteAudioTrimAck(audio_pts);
-            // 首个音频帧：门控记录锚点，或非门控路径对齐并起播。
-            if (handleFirstAudioFrame(audio_pts)) {
-                av_packet_unref(pkt);
-                continue;
+            // 只有拿到有效媒体 PTS（原始或连续递推）才允许确认裁剪和锚定门控；
+            // 完全无时间基准的 PCM 块照旧入队播放，但绝不用 0.0 冒充位置。
+            if (audio_pts_valid) {
+                noteAudioTrimAck(audio_pts);
+                if (handleFirstAudioFrame(audio_pts)) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
             }
         }
 
@@ -2146,6 +2138,10 @@ void AsyncPipeline::tickPlugins() {
     if (!plugins_) {
         return;
     }
+
+    // 先泵出非渲染线程投递的插件事件并登记本线程为渲染线程：泵队列不受 1s
+    // TICK 节流限制，保证 PLAY/PAUSE/LOAD/SEEK 在渲染线程及时、按序回调。
+    plugins_->pumpEvents();
 
     // 1s 节流（首轮立即触发一次）
     struct timespec ts;

@@ -1,4 +1,5 @@
 #include "srt_parser.h"
+#include "util/utf8_file.h"
 #include <fstream>
 #include <sstream>
 #include <cctype>
@@ -9,7 +10,7 @@
 namespace jishi { namespace subtitle {
 
 bool SrtParser::parseFromFile(const std::string& filepath, SubtitleTrack& track) {
-    std::ifstream file(filepath);
+    std::ifstream file = jishi::util::openIfstreamUtf8(filepath, std::ios::in | std::ios::binary);
     if (!file.is_open()) {
         return false;
     }

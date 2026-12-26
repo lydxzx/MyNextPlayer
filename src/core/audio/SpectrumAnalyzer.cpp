@@ -49,31 +49,29 @@ void SpectrumAnalyzer::buildTables() {
         cos_[i] = (float)std::cos(a);
         sin_[i] = (float)std::sin(a);
     }
+    float sum_h = 0.0f;
     for (int i = 0; i < FFT_SIZE; i++) {
         hann_[i] = (float)(0.5 * (1.0 - std::cos(2.0 * M_PI * i / (FFT_SIZE - 1))));
+        sum_h += hann_[i];
     }
+    hann_sum_ = (sum_h > 0.0f) ? sum_h : (FFT_SIZE * 0.5f);
 }
 
 void SpectrumAnalyzer::feed(const int16_t* interleaved, size_t total_samples, int channels) {
     if (!interleaved || channels < 1) return;
-    // seqlock 写侧：奇序号 = 写入中（回调线程唯一写者，绝不等待/阻塞）
-    uint32_t s = seq_.load(std::memory_order_relaxed);
-    seq_.store(s + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
+    // 实时音频回调铁律：绝不阻塞、零分配；锁被渲染线程短暂持有时直接跳过本次快照。
+    std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return;
 
-    size_t frames = total_samples / (size_t)channels;
-    if (frames > FFT_SIZE) frames = FFT_SIZE;
+    const size_t frames = total_samples / (size_t)channels;
     const float inv = 1.0f / 32768.0f;
-    for (size_t f = 0; f < frames; f++) {
+    for (size_t f = 0; f < frames; ++f) {
         const int16_t* p = interleaved + f * (size_t)channels;
         int32_t acc = 0;
-        for (int c = 0; c < channels; c++) acc += p[c];
-        snapshot_[f] = (acc / channels) * inv;
+        for (int c = 0; c < channels; ++c) acc += p[c];
+        ring_[ring_pos_] = ((float)acc / (float)channels) * inv;
+        ring_pos_ = (ring_pos_ + 1) % FFT_SIZE;
     }
-    // 不足 512 帧时余下保留上一窗样本（回调缓冲通常 ≥512 帧，仅低延迟 512 采样边缘场景）
-
-    std::atomic_thread_fence(std::memory_order_release);
-    seq_.store(s + 2, std::memory_order_relaxed);
     has_data_ = true;
 }
 
@@ -81,15 +79,15 @@ bool SpectrumAnalyzer::compute(float* bars_out, int n_bars) {
     if (!bars_out || n_bars <= 0) return false;
     int nb = (n_bars < n_bars_) ? n_bars : n_bars_;
 
-    // seqlock 读侧：序号奇 = 写入中；前后不一致 = 被覆盖 → 放弃本帧（渲染端跳过）
-    uint32_t s1 = seq_.load(std::memory_order_acquire);
-    if (s1 & 1) return false;
-    if (!has_data_) return false;
     float re[FFT_SIZE];
-    std::memcpy(re, snapshot_, sizeof(re));
-    std::atomic_thread_fence(std::memory_order_acquire);
-    uint32_t s2 = seq_.load(std::memory_order_relaxed);
-    if (s1 != s2) return false;
+    {
+        std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+        if (!lk.owns_lock() || !has_data_) return false;
+        // 从环形游标按时间顺序线性化最近 512 帧（不足部分为初始零前缀），拷贝后即放锁。
+        for (int i = 0; i < FFT_SIZE; ++i) {
+            re[i] = ring_[(ring_pos_ + i) % FFT_SIZE];
+        }
+    }
 
     // 汉宁窗 + 就地 radix-2 迭代 FFT（实输入，复数实现保证相位正确）
     for (int i = 0; i < FFT_SIZE; i++) re[i] *= hann_[i];
@@ -120,10 +118,10 @@ bool SpectrumAnalyzer::compute(float* bars_out, int n_bars) {
         }
     }
 
-    // 功率幅值（除以 N/2 恢复真实幅值：未归一化 FFT 峰值 = A*N/2*窗增益）
-    // → dB → 归一化 → 分带取峰 → 平滑（attack 即时 / release 余辉）
+    // 功率幅值：加窗正弦峰值 = A * sum(hann) / 2 ⇒ 恢复真实幅值 A 需乘 2/sum(hann)
+    // （Hann 相干增益 0.5 ⇒ 等价 4/N；旧写 2/N 把正弦幅值整体低估了 6dB）。
     float mag[FFT_SIZE / 2];
-    const float NORM = 2.0f / FFT_SIZE;
+    const float NORM = 2.0f / hann_sum_;
     for (int i = 0; i < FFT_SIZE / 2; i++) {
         mag[i] = std::sqrt(re[i] * re[i] + im[i] * im[i]) * NORM;
     }

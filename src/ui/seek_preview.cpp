@@ -219,6 +219,7 @@ struct SeekPreview::Impl {
         const AVStream* st = fmt->streams[vstream];
         const double tb = av_q2d(st->time_base);
         if (tb <= 0.0) return false;
+        if (!std::isfinite(target) || target < 0.0) target = 0.0;
         const int64_t ts = (int64_t)(target / tb);
         if (av_seek_frame(fmt, vstream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
             MNP_LOGD_STREAM_OUT("Seek", "seek failed at " << target);
@@ -226,30 +227,88 @@ struct SeekPreview::Impl {
         }
         avcodec_flush_buffers(dec);
 
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        // 回退 seek 只保证落在目标之前的关键帧：必须继续解码推进，选出真实媒体
+        // 时间最接近 target 的帧（而不是直接把关键帧画面标成 target 返回）。
+        AVFrame* chosen = av_frame_alloc();
+        AVFrame* first_frame = av_frame_alloc();
+        if (!chosen || !first_frame) {
+            if (chosen) av_frame_free(&chosen);
+            if (first_frame) av_frame_free(&first_frame);
+            return false;
+        }
+        bool have_chosen = false, have_first = false;
+        double best_err = 1e30, chosen_sec = target;
+
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(kPreviewDecodeBudgetMs);
+        auto consider = [&](AVFrame* f) {
+            if (!have_first) {
+                if (av_frame_ref(first_frame, f) == 0) have_first = true;
+            }
+            const int64_t raw_ts =
+                (f->best_effort_timestamp != AV_NOPTS_VALUE) ? f->best_effort_timestamp : f->pts;
+            if (raw_ts == AV_NOPTS_VALUE) return false;   // 无 PTS 帧：继续向后找带时间的帧
+            const double fsec = (double)raw_ts * tb;
+            if (!std::isfinite(fsec)) return false;
+            const double err = std::fabs(fsec - target);
+            if (!have_chosen || err < best_err) {
+                if (av_frame_ref(chosen, f) == 0) {
+                    have_chosen = true;
+                    best_err = err;
+                    chosen_sec = fsec;
+                }
+            }
+            return fsec >= target - 1e-3;   // 帧按呈现序出队：到达或刚越过目标即可停
+        };
+
         int packets = 0;
-        while (packets < 120 && std::chrono::steady_clock::now() < deadline) {
-            int r = av_read_frame(fmt, pkt);
-            if (r < 0) return false;
+        bool eof = false;
+        bool done = false;
+        while (!done && packets < 600 &&
+               std::chrono::steady_clock::now() < deadline) {
+            const int r = av_read_frame(fmt, pkt);
+            if (r < 0) { eof = true; break; }
             if (pkt->stream_index != vstream) {
                 av_packet_unref(pkt);
                 continue;
             }
             ++packets;
-            const int sr = avcodec_send_packet(dec, pkt);
+            int sr = avcodec_send_packet(dec, pkt);
+            if (sr == AVERROR(EAGAIN)) {
+                for (;;) {
+                    const int rr = avcodec_receive_frame(dec, frame);
+                    if (rr == AVERROR(EAGAIN) || rr < 0) break;
+                    done = consider(frame);
+                    av_frame_unref(frame);
+                    if (done) break;
+                }
+                if (!done) {
+                    sr = avcodec_send_packet(dec, pkt);
+                }
+            }
             av_packet_unref(pkt);
             if (sr < 0 && sr != AVERROR(EAGAIN)) continue;
-            for (;;) {
+            while (!done) {
                 const int rr = avcodec_receive_frame(dec, frame);
                 if (rr == AVERROR(EAGAIN)) break;
-                if (rr < 0) return false;
-                const bool ok = convert(frame, target, out);
+                if (rr < 0) { eof = true; break; }
+                done = consider(frame);
                 av_frame_unref(frame);
-                return ok;
             }
         }
-        return false;
+        AVFrame* out_frame = nullptr;
+        double out_time = target;
+        if (have_chosen) {
+            out_frame = chosen;
+            out_time = chosen_sec;
+        } else if (have_first) {
+            out_frame = first_frame;
+        }
+        const bool ok = out_frame ? convert(out_frame, out_time, out) : false;
+        av_frame_free(&chosen);
+        av_frame_free(&first_frame);
+        (void)eof;
+        return ok;
     }
 
     void run() {
@@ -284,8 +343,9 @@ struct SeekPreview::Impl {
                 const bool stale = std::fabs(req_time - target) > 1.5 ||
                                    gen != req_gen || src != source;
                 if (!stale) {
+                    // result.time 保留 convert 写入的真实帧媒体时间（与缩略图内容一致），
+                    // 不强行改写成 target。
                     result = std::move(img);
-                    result.time = target;
                     have_result = true;
                     (void)gen;
                 } else if (!cleared) {

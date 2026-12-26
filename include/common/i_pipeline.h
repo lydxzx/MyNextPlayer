@@ -53,6 +53,8 @@ public:
 
     // ---- 字幕 ----
     virtual void toggleSubtitle(bool show) = 0;
+    // 当前真实字幕可见性（默认 true 供轻量测试实现兼容；AsyncPipeline 覆写为渲染层真实值）。
+    virtual bool subtitlesVisible() const { return true; }
 
     // ---- 【嵌入式前端·窗口自适应】视频原始尺寸 ----
     // 默认 0（未就绪/其他实现不关心），AsyncPipeline 覆写为渲染器帧尺寸

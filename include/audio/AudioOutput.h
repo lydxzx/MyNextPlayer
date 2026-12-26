@@ -91,6 +91,7 @@ public:
     float getSpeed() const { return speed_.load(std::memory_order_relaxed); }
 
     // 测试取证（只读，无副作用）：WSOLA 重建脏标志。B5-A 换源复位回归钉用。
+    int64_t olaAnaCursorForTest() const { return ola_ana_next_; }
     bool olaDirtyForTest() const {
         return speed_dirty_.load(std::memory_order_relaxed);
     }
@@ -174,20 +175,23 @@ private:
     // clear vector / 改 ola_inited_，与回调并发会堆损坏。
     std::atomic<float> speed_{1.0f};
     std::atomic<bool> speed_dirty_{false};
-    static constexpr int OLA_N = 1024;   // 分析/合成长度（帧，立体声计 1 帧）
-    // OLA 流水状态（加窗 OLA 累加器实现）
+    static constexpr int OLA_N = 1024;   // 分析/窗长度（帧，立体声计 1 帧）
+    // 合成步长固定为 OLA_N/4：重叠因子恒为整数 4，Hann 窗 COLA 和恒为常数，
+    // 任何倍速下恒值信号都保持平坦（可变合成步长会在非整数重叠时破坏 COLA）。
+    static constexpr int OLA_HOP_S = OLA_N / 4;
+    // OLA 流水状态（加窗 WSOLA 重叠相加实现）
     std::vector<int16_t> ola_acc_;       // 加窗累加器（OLA_N 帧）
-    std::vector<int16_t> ola_frame_;     // 当前分析帧原料（OLA_N 帧）
     int ola_pos_ = 0;                    // 累加器中下一待发帧（一个 Hop 内）
-    int ola_hs_ = 0;                     // 当前合成步长（帧，随速度重算）
+    int ola_hs_ = 0;                     // 当前合成步长（恒为 OLA_HOP_S）
     bool ola_inited_ = false;
-    std::vector<int16_t> ola_src_;       // 源 PCM 暂存（从环形缓冲拉取）
-    size_t ola_src_off_ = 0;             // 读游标（帧）：已消费的前缀，压实前不搬移
-    int64_t ola_src_base_ = 0;           // ola_src_[ola_src_off_] 对应的全局源帧号
-    int64_t ola_ana_next_ = 0;           // 下一分析帧名义位置（全局源帧号）
-    int64_t ola_prev_end_ = 0;           // 上一分析段的自然延续位置（模板起点）
+    // ola_src_ 只保存连续未丢弃的源帧：ola_src_[0] 对应全局源帧号 ola_src_base_，
+    // 末尾对应 (ola_src_base_ + size/ch)。无独立读游标，消除压实时的索引错位。
+    std::vector<int16_t> ola_src_;
+    int64_t ola_src_base_ = 0;           // ola_src_[0] 对应的全局源帧号
+    int64_t ola_ana_next_ = 0;           // 下一分析窗名义源位置（全局源帧号）
+    double ola_ana_rem_ = 0.0;           // 分析步长小数余数累加（[0,1)，消除取整漂移）
+    int64_t ola_prev_start_ = 0;         // 上一分析窗实际源起点（相位相关模板基准）
     bool ola_has_template_ = false;      // 模板可用（首帧前为 false）
-    double ola_hold_acc_ = 0.0;          // 慢速档输出帧保持累加器
     // 本轮 WSOLA 取源断供（WSOLA 恒填满输出，只能用这个标志区分静音）
     bool ola_starved_ = false;
     

@@ -18,6 +18,8 @@ AudioDecoder::~AudioDecoder() {
 }
 
 bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
+    pts_cursor_valid_ = false;
+    next_pts_sec_ = 0.0;
     // 可重入：音轨切换时先释放旧解码/重采样上下文
     if (swr_ctx_) {
         swr_free(&swr_ctx_);
@@ -117,17 +119,19 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
     return true;
 }
 
-bool AudioDecoder::decode(AVPacket* pkt, double* out_pts) {
+bool AudioDecoder::decode(AVPacket* pkt, double* out_pts, bool* out_pts_valid) {
+    if (out_pts) *out_pts = (double)AV_NOPTS_VALUE;
+    if (out_pts_valid) *out_pts_valid = false;
     if (!codec_ctx_) {
         return false;
     }
 
     bool got = false;
     bool pts_set = false;
+    const double codec_rate = codec_ctx_->sample_rate > 0 ? (double)codec_ctx_->sample_rate : 48000.0;
 
-    // 【复审修复】一包可能解出多帧（Opus/FLAC/坏包重组）。旧实现每包只
-    // receive 一帧，且 send 遇 EAGAIN 直接丢包 ⇒ PCM 中段空洞、时钟永久错位。
-    // 这里把 receive 抽干到 EAGAIN；send 遇 EAGAIN 先抽干再重试本包。
+    // 一包可能解出多帧（Opus/FLAC/坏包重组）：receive 抽干到 EAGAIN；
+    // send 遇 EAGAIN 先抽干再重试本包。
     auto drain = [&]() -> int {   // 0=ok  -1=硬错误/分配失败
         for (;;) {
             AVFrame* frame = av_frame_alloc();
@@ -142,17 +146,34 @@ bool AudioDecoder::decode(AVPacket* pkt, double* out_pts) {
                 return -1;
             }
 
-            // 帧时间戳继承自包的 pts，单位是**容器流时基**（见下方原注释）
+            // 帧时间戳单位是容器流时基；缺失时按上一有效帧的帧时长递推，
+            // 保证“已产出 PCM”与“可锚定 PTS”口径一致。
+            const int64_t raw = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                                    ? frame->best_effort_timestamp : frame->pts;
             double fpts = (double)AV_NOPTS_VALUE;
-            int64_t raw = frame->best_effort_timestamp;
-            if (raw == AV_NOPTS_VALUE) raw = frame->pts;
+            bool has_pts = false;
             if (raw != AV_NOPTS_VALUE && stream_time_base_.num > 0) {
                 fpts = raw * av_q2d(stream_time_base_);
+                if (std::isfinite(fpts)) {
+                    has_pts = true;
+                } else {
+                    fpts = (double)AV_NOPTS_VALUE;
+                }
             }
-            const bool has_pts = (fpts != (double)AV_NOPTS_VALUE);
+            const double frame_dur =
+                frame->nb_samples > 0 ? ((double)frame->nb_samples / codec_rate) : 0.0;
+            if (!has_pts && pts_cursor_valid_) {
+                fpts = next_pts_sec_;
+                has_pts = true;
+            }
+            // 递推游标按源媒体帧时长前进（swr/tempo 只改输出样本数，不改源媒体时长）。
+            if (has_pts) {
+                next_pts_sec_ = fpts + frame_dur;
+                pts_cursor_valid_ = true;
+            }
 
-            // 精确 seek：目标前的音频帧直接丢弃（不重采样、不入队，
-            // 也不建立 first_audio_pts_/门控锚点）。
+            // 精确 seek：目标前的音频帧（含可递推 PTS 的帧）直接丢弃，
+            // 不建立 first_audio_pts_/门控锚点。
             const double trim = trim_until_pts_.load(std::memory_order_relaxed);
             if (trim >= 0.0 && has_pts && fpts >= 0.0 && fpts < trim - 1e-3) {
                 av_frame_free(&frame);
@@ -174,15 +195,13 @@ bool AudioDecoder::decode(AVPacket* pkt, double* out_pts) {
                                               frame->nb_samples);
             if (converted > 0) {
                 const int pcm_size = converted * 2 * (int)sizeof(int16_t);
-                // 背压：满时等待消费，绝不丢 PCM（队列内部按 abort 放弃）
-                // 推送失败（seek/flush 放弃或队列清空）时不能记成"已产出"：
-                // 否则调用方会把旧位置的 PTS 当成首帧锚点。
                 if (queue_ &&
                     queue_->pushBlocking((uint8_t*)out_data[0], pcm_size, queue_abort_,
                                          has_pts ? fpts : (double)AV_NOPTS_VALUE)) {
-                    if (out_pts && !pts_set && has_pts) {
-                        *out_pts = fpts;
-                        pts_set = true;
+                    if (!pts_set) {
+                        pts_set = true;   // 记录第一块成功入队 PCM 的时间基准
+                        if (out_pts) *out_pts = has_pts ? fpts : (double)AV_NOPTS_VALUE;
+                        if (out_pts_valid) *out_pts_valid = has_pts;
                     }
                     got = true;
                 }
@@ -208,6 +227,9 @@ void AudioDecoder::flush() {
     if (codec_ctx_) {
         avcodec_flush_buffers(codec_ctx_);
     }
+    // flush 后不得拿 seek 前的旧递推游标冒充新位置帧 PTS，等下一个真实 PTS 重建。
+    pts_cursor_valid_ = false;
+    next_pts_sec_ = 0.0;
     // tempo 重采样器内部有少量历史样本；seek 后必须丢弃，
     // 否则旧位置的尾巴会漏进新位置（咔哒声）。原生 1.0 路径行为不变。
     if (swr_ctx_) {

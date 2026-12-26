@@ -38,11 +38,12 @@ double FrameScheduler::delayMsFor(double diff, const Config& cfg) {
 }
 
 bool FrameScheduler::StatsWindow::onFrame(long long now_ms, double* fps_out) {
-    ++count_;
     if (start_ms_ == 0) {
-        start_ms_ = now_ms;  // 首帧建基线
+        start_ms_ = now_ms;  // 首帧只建基线不计入窗口帧数（与后续窗同口径）
+        count_ = 0;
         return false;
     }
+    ++count_;
     const long long dt = now_ms - start_ms_;
     if (dt < (long long)window_ms_) {
         return false;

@@ -112,6 +112,10 @@ namespace jishi { namespace core {
         struct Input {
             AVFormatContext* fmt = nullptr;
             std::atomic<bool> abort{false};   // IO worker 停车/抛弃
+            // open/find_stream_info 阶段的主动取消与总截止（在发布到 input_ 前即可
+            // 由 close() 置 open_abort 打断，不与运行期 IO worker 的 abort 混用）。
+            std::atomic<bool> open_abort{false};
+            std::atomic<long long> open_deadline_ms{0};
             bool watchdog_armed = false;
             std::chrono::steady_clock::time_point last_io_ok{};
             std::atomic<int> last_ret{0};  // 由 IO worker 与 demux 线程并发读写 → 原子
@@ -122,6 +126,7 @@ namespace jishi { namespace core {
         mutable std::mutex input_mu_;
         bool ready_ = false;                       // 受 input_mu_ 保护
         std::shared_ptr<Input> input_;            // 当前会话（close 后可仍被在途读持有）
+        std::shared_ptr<Input> opening_;          // 正在 open 但未发布会话（input_mu_ 保护）
         AVFormatContext* format_ctx_ = nullptr;   // 当前会话 context 的非拥有镜像（受锁）
         int video_stream_index_ = -1;
         int audio_stream_index_ = -1;

@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <functional>
 #include <atomic>
+#include <chrono>
 
 extern "C" {
     #include <libavcodec/avcodec.h>
@@ -61,8 +62,11 @@ private:
     std::condition_variable cv_not_empty_;
     std::condition_variable cv_not_full_;
     size_t max_size_;
-    bool closed_ = false;
+    std::atomic<bool> closed_{false};
     std::atomic<uint64_t> overflow_drops_{0};   // 【回归】安全阀丢包计数
+    // 本实例限流状态（受 mutex_ 保护，禁止函数级 static 跨实例共享导致竞争与串扰）
+    long long reported_drops_ = 0;
+    std::chrono::steady_clock::time_point next_overflow_log_{};
 };
 
 }} // namespace jishi::audio
