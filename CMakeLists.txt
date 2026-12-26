@@ -487,6 +487,21 @@ if(MSVC)
         target_compile_options(${_t} PRIVATE /Zi)
         target_link_options(${_t} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
     endforeach()
+    # 【本地构建修复】MSBuild 文件跟踪（Tracker）开启时，jishi_player 的 link.exe /DEBUG
+    # 在本机会在写出 exe/pdb 后继续单核空转永不退出（MSBuild 报 MSB6006 code -1）；
+    # 手动执行同一响应文件 11s 成功，加 /p:TrackFileAccess=false 也成功。
+    # 只在 jishi_player 的 Link 目标执行前关闭跟踪：编译、自定义规则和增量构建的
+    # 文件跟踪保持不变，同时保留 Release PDB（minidump 符号化需要）。
+    if(CMAKE_GENERATOR MATCHES "Visual Studio")
+        file(WRITE "${CMAKE_BINARY_DIR}/Directory.Build.targets" [=[<Project>
+  <Target Name="MnpDisableLinkTracking" BeforeTargets="Link" Condition="'$(MSBuildProjectName)' == 'jishi_player'">
+    <PropertyGroup>
+      <TrackFileAccess>false</TrackFileAccess>
+    </PropertyGroup>
+  </Target>
+</Project>
+]=])
+    endif()
 endif()
 
 # 【Windows 测试目标纳入构建纪律】测试层专属的 MSVC 补丁，一处定义三处用
