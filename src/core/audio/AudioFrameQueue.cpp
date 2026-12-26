@@ -29,12 +29,11 @@ AudioFrameQueue::~AudioFrameQueue() {
 }
 
 bool AudioFrameQueue::push(const uint8_t* data, int size, double pts) {
-    return pushInternal(data, size, pts, false, 0, 0);
+    return pushInternal(data, size, pts, false, 0);
 }
 
 bool AudioFrameQueue::pushInternal(const uint8_t* data, int size, double pts,
-                                   bool require_epoch, uint64_t epoch,
-                                   uint64_t mark) {
+                                   bool require_epoch, uint64_t epoch) {
     if (!data || size <= 0) {
         return false;
     }
@@ -43,10 +42,15 @@ bool AudioFrameQueue::pushInternal(const uint8_t* data, int size, double pts,
     }
 
     std::lock_guard<std::mutex> lk(meta_mu_);
-    if (require_epoch &&
-        (clear_gen_.load(std::memory_order_acquire) != epoch ||
-         clear_mark_.load(std::memory_order_acquire) > mark)) {
-        return false;
+    if (require_epoch) {
+        // 只有整队 clear 才让等待中的块无条件作废；dropBefore 只裁旧前缀，
+        // 块本身是否该丢按实际 PTS 与落点阈值比较。
+        if (full_clear_gen_.load(std::memory_order_acquire) != epoch) {
+            return false;
+        }
+        if (pts < drop_target_pts_.load(std::memory_order_acquire)) {
+            return false;
+        }
     }
 
     uint64_t w = write_pos_.load(std::memory_order_relaxed);  // 仅本线程写
@@ -98,9 +102,10 @@ bool AudioFrameQueue::pushBlocking(const uint8_t* data, int bytes,
     // 【音画失步根因】队列满时绝不能丢：丢掉的是**内容中段**，
     // 而设备时钟只累计已交付字节 ⇒ 恢复后声音永久超前于画面（48k 立体声
     // S16 的 1MiB 也只有约 5.5s，seek 门控/设备停顿很容易超过）。这里改为背压等待。
-    // 等待期间发生 clear() ⇒ 本块属于旧位置，直接放弃（与 flush 语义一致）。
-    const uint64_t gen0 = clear_gen_.load(std::memory_order_acquire);
-    const uint64_t mark0 = clear_mark_.load(std::memory_order_acquire);
+    // 等待期间发生整队 clear() ⇒ 本块属于旧位置，直接放弃（与 flush 语义一致）。
+    // dropBefore() 只裁掉落点前的前缀，不能据此丢弃背压中的新块；它是否
+    // 属于被裁前缀由下方 pushInternal 按 PTS 阈值判断。
+    const uint64_t full_gen0 = full_clear_gen_.load(std::memory_order_acquire);
     // 判满用逻辑水位（usedBytes），与 push() 同一口径。消费端停机时
     // 惰性 clear 后容量立即释放，不再"看起来满"而永久背压。
     // 【长按让位】等待期间置位 push_waiting_，demux 在音频门控挂起期据此
@@ -112,22 +117,17 @@ bool AudioFrameQueue::pushBlocking(const uint8_t* data, int bytes,
             push_waiting_.store(false, std::memory_order_release);
             return false;
         }
-        if (clear_gen_.load(std::memory_order_acquire) != gen0) {
+        if (full_clear_gen_.load(std::memory_order_acquire) != full_gen0) {
             push_waiting_.store(false, std::memory_order_release);
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     push_waiting_.store(false, std::memory_order_release);
-    // 等满条件解除后仍需复核"clear 是否发生在本次等待期间"：
-    // 世代或用水位任一前移都说明本块属旧位置，必须放弃（否则旧位置 PCM
-    // 会被当成新数据播出）。用水位复核还能覆盖 clear 已发布 clear_mark、
-    // 但世代计数尚未递增的极窄窗口。
-    if (clear_gen_.load(std::memory_order_acquire) != gen0 ||
-        clear_mark_.load(std::memory_order_acquire) > mark0) {
+    if (full_clear_gen_.load(std::memory_order_acquire) != full_gen0) {
         return false;
     }
-    return pushInternal(data, bytes, pts, true, gen0, mark0);
+    return pushInternal(data, bytes, pts, true, full_gen0);
 }
 
 int AudioFrameQueue::pop(uint8_t* buffer, int buffer_size) {
@@ -204,6 +204,9 @@ void AudioFrameQueue::clear() {
     clear_mark_.store(write_pos_.load(std::memory_order_acquire),
                       std::memory_order_release);
     clear_gen_.fetch_add(1, std::memory_order_release);
+    full_clear_gen_.fetch_add(1, std::memory_order_release);
+    drop_target_pts_.store(-1.7976931348623157e308,
+                           std::memory_order_release);
     meta_.clear();
 }
 
@@ -257,6 +260,7 @@ bool AudioFrameQueue::dropBefore(double target_pts, double* first_kept_pts) {
                                                       std::memory_order_acquire)) {
             }
             clear_gen_.fetch_add(1, std::memory_order_release);
+            drop_target_pts_.store(target_pts, std::memory_order_release);
         }
         if (first_kept_pts) {
             *first_kept_pts = c.pts;

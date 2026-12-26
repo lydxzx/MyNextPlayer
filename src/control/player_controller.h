@@ -1,6 +1,7 @@
 #ifndef PLAYER_CONTROLLER_H
 #define PLAYER_CONTROLLER_H
 
+#include <atomic>
 #include <functional>
 #include <string>
 
@@ -36,8 +37,8 @@ namespace jishi { namespace control {
         bool shouldQuit() const { return should_quit_; }
         
         // 获取当前播放状态
-        PlaybackState getState() const { return state_; }
-        void setState(PlaybackState state) { state_ = state; }
+        PlaybackState getState() const { return state_.load(std::memory_order_acquire); }
+        void setState(PlaybackState state) { state_.store(state, std::memory_order_release); }
 
         // 【媒体边界】下一曲/上一曲由宿主/媒体层处理：控制器只把意图交给
         // handler（handler 通常停当前会话，由宿主选下一条 URL 再播）。
@@ -79,8 +80,8 @@ namespace jishi { namespace control {
         void setFileSink(FileSink sink) { file_sink_ = std::move(sink); }
         bool addMediaFile(const std::string& path);
 
-        int getVolume() const { return volume_; }
-        bool isMuted() const { return muted_; }
+        int getVolume() const { return volume_.load(std::memory_order_acquire); }
+        bool isMuted() const { return muted_.load(std::memory_order_acquire); }
         
         // 字幕控制方法
         void toggleSubtitle();
@@ -113,18 +114,19 @@ namespace jishi { namespace control {
         FileSink file_sink_;   // 外部文件入口（main 注入，指向播放列表）
         jishi::subtitle::OsdManager* osd_manager_ = nullptr;  // OSD 管理器
         bool should_quit_ = false;
-        PlaybackState state_ = PlaybackState::STOPPED;
+        // 跨线程读写（渲染/输入线程与 IPC 状态查询）：原子读写避免无锁竞争
+        std::atomic<PlaybackState> state_{PlaybackState::STOPPED};
 
         // 键位绑定表（~/.jishi_player_input.conf，未配置则全默认）
         KeyBindings bindings_;
         int osd_duration_ms_ = 0;  // 配置覆盖值（0=沿用调用方时长）
         
         // 音量状态
-        int volume_ = 100;  // 0-150（>100 为软件增益 boost，口径见 setVolume）
-        bool muted_ = false;
+        std::atomic<int> volume_{100};  // 0-150（>100 为软件增益 boost，口径见 setVolume）
+        std::atomic<bool> muted_{false};
         // 字幕显示镜像（随本控制器/会话存活；不能用函数内 static，否则管线
         // 重建后新会话默认显示，镜像仍记隐藏，T 键首按语义反）
-        bool subtitle_show_ = true;
+        std::atomic<bool> subtitle_show_{true};
         
         // SEEK 步长（秒）
         static constexpr double SEEK_STEP = 5.0;

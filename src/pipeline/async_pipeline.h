@@ -155,8 +155,8 @@ public:
     bool loadSubtitle(const std::string& filepath);
     void switchSubtitle(int track_index);
     void toggleSubtitle(bool show);
-    int getCurrentTrackIndex() const { return subtitle_manager_.getCurrentTrackIndex(); }
-    size_t getSubtitleTrackCount() const { return subtitle_manager_.getTrackCount(); }
+    int getCurrentTrackIndex() const { return subtitle_renderer_.activeSubtitleIndex(); }
+    size_t getSubtitleTrackCount() const { return subtitle_renderer_.subtitleFileCount(); }
 
     // ========== 状态查询 ==========
     bool isRunning() const { return running_; }

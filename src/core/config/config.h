@@ -3,6 +3,7 @@
 
 #include <string>
 #include <map>
+#include <mutex>
 
 extern "C" {
 #include "../../../include/common/config.h"
@@ -36,11 +37,17 @@ public:
     // 持久化：写回配置文件（原子写：tmp+rename）；无配置时创建
     bool save();
 
-    // 获取配置文件路径
-    const std::string& getConfigPath() const { return config_path_; }
+    // 获取配置文件路径（返回拷贝：配置线程保存时可能更新）
+    std::string getConfigPath() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return config_path_;
+    }
 
     // 是否加载成功
-    bool isLoaded() const { return loaded_; }
+    bool isLoaded() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return loaded_;
+    }
 
 private:
     ConfigManager();
@@ -54,6 +61,7 @@ private:
     // 获取默认配置文件路径 (~/.jishi_player.conf)
     std::string getDefaultConfigPath();
 
+    mutable std::mutex mu_;
     std::map<std::string, std::string> config_map_;
     std::string config_path_;
     bool loaded_ = false;

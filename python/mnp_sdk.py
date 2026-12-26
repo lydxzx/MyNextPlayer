@@ -58,18 +58,69 @@ class MnpRenderSinkCaps(ctypes.Structure):
     ]
 
 
+def _sdk_lib_candidates(root, platform=sys.platform):
+    """按平台列出 libmnp 共享库候选（相对仓库根 root）。
+
+    兼容 build-win/sdk（Visual Studio 多配置生成器）、build/sdk（Linux 单配置）
+    以及 dist/sdk 交付目录；也可用环境变量 MNP_SDK_LIB 指定目录或文件路径。
+    """
+    if platform.startswith("win"):
+        rels = (
+            os.path.join("build-win", "sdk", "libmnp-1", "libmnp-1.dll"),
+            os.path.join("build-win", "sdk", "Release", "libmnp-1.dll"),
+            os.path.join("build-win", "sdk", "libmnp-1.dll"),
+            os.path.join("build-win", "dist", "sdk", "libmnp-1.dll"),
+            os.path.join("build-win", "sdk", "libmnp-1", "Release", "libmnp-1.dll"),
+            os.path.join("build", "sdk", "libmnp-1", "libmnp-1.dll"),
+            os.path.join("build", "sdk", "Release", "libmnp-1.dll"),
+            os.path.join("build", "sdk", "libmnp-1.dll"),
+            os.path.join("build", "dist", "sdk", "libmnp-1.dll"),
+        )
+    else:
+        rels = (
+            os.path.join("build", "sdk", "libmnp-1", "libmnp.so"),
+            os.path.join("build", "sdk", "libmnp.so"),
+            os.path.join("build", "dist", "sdk", "libmnp.so"),
+            os.path.join("build", "libmnp.so"),
+            os.path.join("build", "sdk", "libmnp-1", "libmnp-1.so"),
+            os.path.join("build-win", "sdk", "libmnp-1", "libmnp.so"),
+            os.path.join("build-win", "sdk", "libmnp.so"),
+        )
+    return [os.path.join(root, rel) for rel in rels]
+
+
+def _default_lib_path():
+    env = os.environ.get("MNP_SDK_LIB")
+    if env:
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    for cand in _sdk_lib_candidates(root):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
 class MnpSDK:
     def __init__(self, lib_path=None):
         if lib_path is None:
-            lib_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                    "libmnp-1", "libmnp-1.dll" if os.name == "nt" else "libmnp.so")
+            lib_path = _default_lib_path()
+            if not lib_path:
+                raise FileNotFoundError(
+                    "libmnp not found; build libmnp/sdk or set MNP_SDK_LIB")
+        else:
+            lib_path = os.path.expanduser(lib_path)
+        self._dll_dir_handles = []
         if os.path.isdir(lib_path):
             d = os.path.abspath(lib_path)
             if os.name == "nt":
-                self._dll_dir = os.add_dll_directory(d)
-                lib_path = os.path.join(d, "libmnp-1.dll")
+                self._dll_dir_handles.append(os.add_dll_directory(d))
+                lib_path = os.path.join(d, "libmnp-1.dll" if os.name == "nt" else "libmnp.so")
             else:
                 lib_path = os.path.join(d, "libmnp.so")
+        elif os.name == "nt":
+            self._dll_dir_handles.append(
+                os.add_dll_directory(os.path.dirname(os.path.abspath(lib_path))))
         self.lib = ctypes.CDLL(lib_path)
         self._bind()
         runtime = self.lib.mnp_client_api_version()
@@ -87,14 +138,22 @@ class MnpSDK:
         L.mnp_player_default.restype = ctypes.c_void_p
         for fn in ("mnp_render_gl_start_url", "mnp_render_gl_stop",
                    "mnp_render_gl_render_frame", "mnp_render_gl_running",
-                   "mnp_render_gl_forget_context", "mnp_render_query_state",
+                   "mnp_render_gl_forget_context", "mnp_render_gl_query_sink_caps",
+                   "mnp_render_query_state",
                    "mnp_player_play", "mnp_player_pause", "mnp_player_toggle",
                    "mnp_player_seek", "mnp_player_seek_by",
                    "mnp_player_set_volume", "mnp_player_set_speed",
                    "mnp_player_toggle_subtitle", "mnp_player_next_audio_track",
-                   "mnp_player_next_subtitle_track", "mnp_player_quit",
-                   "mnp_player_screenshot"):
+                   "mnp_player_next_subtitle_track", "mnp_player_ab_loop",
+                   "mnp_player_frame_step", "mnp_player_set_audio_device",
+                   "mnp_player_next_audio_device", "mnp_player_command",
+                   "mnp_player_quit", "mnp_player_screenshot"):
             getattr(L, fn).restype = ctypes.c_int
+        L.mnp_render_gl_report_swap.restype = None
+        L.mnp_render_gl_report_swap.argtypes = []
+        L.mnp_render_gl_query_sink_caps.argtypes = [ctypes.POINTER(MnpRenderSinkCaps)]
+        L.mnp_player_command.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        L.mnp_player_set_audio_device.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         L.mnp_render_gl_start_url.argtypes = [ctypes.c_char_p]
         L.mnp_render_gl_stop.argtypes = []
         L.mnp_render_gl_render_frame.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -108,7 +167,8 @@ class MnpSDK:
         for fn in ("mnp_player_play", "mnp_player_pause", "mnp_player_toggle",
                    "mnp_player_quit", "mnp_player_screenshot",
                    "mnp_player_toggle_subtitle", "mnp_player_next_audio_track",
-                   "mnp_player_next_subtitle_track"):
+                   "mnp_player_next_subtitle_track", "mnp_player_ab_loop",
+                   "mnp_player_frame_step", "mnp_player_next_audio_device"):
             getattr(L, fn).argtypes = [ctypes.c_void_p]
         L.mnp_player_get_state.argtypes = [ctypes.c_void_p, ctypes.POINTER(MnpPlayerState)]
         L.mnp_player_poll_event.argtypes = [
@@ -126,8 +186,14 @@ class MnpSDK:
         return self.lib.mnp_render_gl_render_frame(fbo, width, height)
 
     def report_swap(self):
-        # 当前实现 no-op，保留调用点以便后续接入呈现时序
+        self.lib.mnp_render_gl_report_swap()
         return 0
+
+    def query_sink_caps(self):
+        caps = MnpRenderSinkCaps()
+        caps.abi_version = 3
+        rc = self.lib.mnp_render_gl_query_sink_caps(ctypes.byref(caps))
+        return caps if rc == 0 else None
 
     def running(self):
         return self.lib.mnp_render_gl_running() == 1
@@ -179,6 +245,22 @@ class MnpSDK:
 
     def next_subtitle_track(self):
         return self.lib.mnp_player_next_subtitle_track(self.player)
+
+    def ab_loop(self):
+        return self.lib.mnp_player_ab_loop(self.player)
+
+    def frame_step(self):
+        return self.lib.mnp_player_frame_step(self.player)
+
+    def set_audio_device(self, name):
+        return self.lib.mnp_player_set_audio_device(
+            self.player, name.encode("utf-8") if name else b"")
+
+    def next_audio_device(self):
+        return self.lib.mnp_player_next_audio_device(self.player)
+
+    def command(self, cmd):
+        return self.lib.mnp_player_command(self.player, cmd.encode("utf-8"))
 
     def screenshot(self):
         return self.lib.mnp_player_screenshot(self.player)

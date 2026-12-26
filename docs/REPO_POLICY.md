@@ -183,7 +183,7 @@ pwsh scripts/check_repo_hygiene.ps1
 自检（新增注释应保持为空）：
 
 ```bash
-grep -rnE '【(第[0-9]+章|蓝图|任务[A-Z]|[PRSTBMFADGQK][0-9]+([ ·]|】))|R-P[0-9]|W-[①-⑩]|T[0-9]+-[①-⑩]' src include
+grep -rnE '【(第[0-9]+章|蓝图|任务[A-Z]|[PRSTBMFADGQK][0-9]+([ ·]|】))|R-P[0-9]|W-[①-⑩]|T[0-9]+-[①-⑩]|//.*(Batch|Phase)[[:space:]]*[0-9]+|/\*.*(Batch|Phase)[[:space:]]*[0-9]+|#.*(Batch|Phase)[[:space:]]*[0-9]+' src include
 ```
 
 ## 附录 A：`.gitignore` 内容（已落盘到仓库根 `.gitignore`）

@@ -1,5 +1,5 @@
 #pragma once
-// Batch 70：libass 位图颜色 → SDL 纹理上传字节的纯函数与配对纹理格式。
+// libass 位图颜色 → SDL 纹理上传字节的纯函数与配对纹理格式。
 // 由 tests/test_ass_sdl_format.cpp 钉住（logic）。
 //
 // 实测口径（libass 0.17.5，探针：样式 PrimaryColour &H00123456）：

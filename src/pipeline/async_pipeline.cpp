@@ -18,6 +18,7 @@ extern "C" void mnp_startup_c_tick(const char* phase) { mnpStartupProbeTick(phas
 extern "C" int mnp_startup_c_enabled(void) { return mnpStartupProbeEnabled() ? 1 : 0; }
 #include "control/player_controller.h"
 #include "control/mnp_control.h"   // C ABI 控制接口（宿主侧）
+#include "control/mnp_control_internal.h"
 #include "core/plugin/plugin_manager.h"
 #include "core/config/config.h"
 
@@ -408,8 +409,6 @@ void AsyncPipeline::start() {
     mnpStartupProbeTick("start_enter");
     // 【内核 API v1】宿主经 mnp_ctl_get_state/mnp_player_get_state 读状态时
     // 直读本管线（新鲜值），而不是等 500ms 状态快照。stop() 清除。
-    mnp_ctl_set_state_provider(mnp_ctl_default(),
-                               &AsyncPipeline::stateProviderThunk, this);
     armHighResTimerResolution();
     readAnchorWaitBudget();
     // 新会话状态复位（结局标志/时钟原点/队列 reopen/设备 flush）。
@@ -417,6 +416,10 @@ void AsyncPipeline::start() {
     if (!beginSessionRun()) {
         return;
     }
+    // 【内核 API v1】会话真正启动后才注册状态提供者，避免早退把全局
+    // provider 留在已失败的实例上。stop() 只清除属于本实例的注册。
+    mnp_ctl_set_state_provider(mnp_ctl_default(),
+                               &AsyncPipeline::stateProviderThunk, this);
     // 会话时间轴/音频门控/首关键帧门复位。
     beginSessionTimeline();
 
@@ -558,8 +561,9 @@ void AsyncPipeline::stop() {
     stop_done_ = true;
     stop_requested_ = true;
     jishi::pipeline::diag::set_session_active(false);
-    // 停止后不再让宿主读本管线；回退到状态 map（仍可读最后快照）。
-    mnp_ctl_set_state_provider(mnp_ctl_default(), nullptr, nullptr);
+    // 停止后不再让宿主读本管线；仅当当前注册者仍是本实例时清除，
+    // 避免多实例场景下误清另一个活跃实例的 provider。
+    jishi::control::clearStateProviderIf(mnp_ctl_default(), this);
     running_ = false;
     pause_.paused_ = false;
     stall_watchdog_stop_ = true;
@@ -638,7 +642,7 @@ void AsyncPipeline::resumePlayback() {
     }
 
     auto now = std::chrono::steady_clock::now();
-    // Batch 44：旧实现 duration_cast<chrono::seconds> 整秒截断后再比 5.0s，
+    // 旧实现 duration_cast<chrono::seconds> 整秒截断后再比 5.0s，
     // 暂停 5.0~5.999s 被截成 5s ⇒ 不触发直播长暂停清场（门槛实际被抬到 6s）。
     // 改毫秒精度直接比 SEEK_THRESHOLD（判据抽到 live_pause_policy.h，可单测）。
     const long long pause_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -790,13 +794,13 @@ void AsyncPipeline::nextSubtitleTrack() {
 }
 
 void AsyncPipeline::switchSubtitle(int track_index) {
-    subtitle_manager_.switchTrack(track_index);
+    // 字幕唯一数据源是实际参与渲染的 SubtitleRenderer 注册表；Legacy
+    // subtitle_manager_ 在生产管线从未加载文件，读写它会得到恒空/无效切换。
+    subtitle_renderer_.activateSubtitleIndex(track_index);
 }
 
 void AsyncPipeline::toggleSubtitle(bool show) {
-    subtitle_manager_.setShow(show);
-    // 字幕开关落到真正渲染外挂字幕的那一层（此前只改了没接渲染的
-    // Legacy manager，等于空操作）
+    // 字幕开关落到真正渲染字幕的那一层。
     subtitle_renderer_.setSubtitlesVisible(show);
 }
 
@@ -1146,7 +1150,7 @@ void AsyncPipeline::seek(double target_pts) {
     // 落点模式随本拍请求一次性消费（seekBy/拖动预览在调用前写入）。
     const bool req_keyframes = seek_mode_keyframes_.exchange(false, std::memory_order_relaxed);
     constexpr double EPSILON = 0.1;
-    // Batch 46：旧写 clamp(target, 0.0, duration - EPSILON)——duration 在 (0,0.1)
+    // 旧写 clamp(target, 0.0, duration - EPSILON)——duration 在 (0,0.1)
     // 时上界为负，clamp 先下限后上界的结果是负数（负时间戳投给 demux）。
     // 改纯函数 mnpSeekClampTarget：上界不低于 0（极短片段唯一合法落点 0）。
     target_pts = mnpSeekClampTarget(target_pts, duration, EPSILON);
@@ -1211,7 +1215,7 @@ double AsyncPipeline::seekBy(double delta) {
         base = intent;
     }
     constexpr double EPSILON = 0.1;
-    // Batch 46：同 seek()，旧 `min(max(base+delta,0), duration-EPSILON)` 在
+    // 同 seek()，旧 `min(max(base+delta,0), duration-EPSILON)` 在
     // duration < 0.1s 时给出负目标（同源短片段缺陷），统一走纯函数夹取。
     const double t = mnpSeekClampTarget(base + delta, duration, EPSILON);
     // 相对 seek 的落点模式：默认 exact（步长 5s 与 GOP 接近，关键帧会"按了没动"）；
@@ -1420,7 +1424,7 @@ void AsyncPipeline::detectLiveStream(const std::string& path, AVFormatContext* f
         return;
     }
 
-    // Batch 45：旧写 `double duration = fmt_ctx->duration / AV_TIME_BASE;` 是
+    // 旧写 `double duration = fmt_ctx->duration / AV_TIME_BASE;` 是
     // int64/int 整数除法（AV_TIME_BASE 为 int 宏 1000000），不足 1s 的片段被截成 0
     // ⇒ 命中 `duration <= 0` 误判直播流。改纯函数毫秒微秒精度（同文件 getDuration
     // 用的 `/ (double)AV_TIME_BASE` 口径），判据抽到 live_duration_policy.h 可单测。
@@ -2927,7 +2931,7 @@ bool AsyncPipeline::downgradeBrokenInterop(AVFrame*& queued_frame) {
     if ((queued_frame->format == AV_PIX_FMT_CUDA ||
          queued_frame->format == AV_PIX_FMT_D3D11 ||
          queued_frame->format == AV_PIX_FMT_VAAPI) &&
-        renderer_.cudaInteropBroken()) {
+        renderer_.interopBrokenForFormat(queued_frame->format)) {
         if (!applyInteropDowngrade(queued_frame)) {
             return false;  // 传输失败，本帧不画
         }

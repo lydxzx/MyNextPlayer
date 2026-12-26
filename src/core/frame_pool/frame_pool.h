@@ -13,7 +13,7 @@ extern "C" {
 namespace jishi { namespace core {
 
 /**
- * AVFrame 结构体对象池（Phase 1.1 资源瘦身）
+ * AVFrame 结构体对象池（资源瘦身）
  *
  * 复用 AVFrame 外壳，消除渲染循环中每帧 av_frame_alloc/av_frame_free churn。
  * 数据缓冲不做二次管理：release 时 av_frame_unref 将缓冲归还 FFmpeg 内部
@@ -45,7 +45,7 @@ public:
     size_t freeCount();
 
     /**
-     * 【判据用】自报计数：Phase 1.1 那句"消除每帧 alloc/ref/free"此前
+     * 【判据用】自报计数：那句"消除每帧 alloc/ref/free"此前
      * 没有任何计数器可证。alloc_calls 是**真的调过 av_frame_alloc 的次数**，
      * reuse_hits 是从空闲表拿的次数。判据不看"有没有分配"这种布尔，而是看
      * alloc_calls 与呈现帧数的比值：稳定态应当是"壳数≈容量、与帧数无关"。

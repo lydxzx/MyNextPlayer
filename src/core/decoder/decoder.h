@@ -94,7 +94,7 @@ public:
     // 为什么需要它：日志里三行 hevc "候选顺序噪声"在**硬件路径同样出现**（实测），
     // "transfer mode: 0" 又可能在首帧被重判为 zero-copy ⇒ 人/AI 都判不对软硬解，
     // 外部据此误报过一次"跑的是 CPU 软解"。结论必须有一行说清楚。
-    const std::string& hwAdapterName();
+    std::string hwAdapterName();
     // 查询 HW 帧池 SW 像素格式（NV12/P010...），供管线协商 interop/pinned 传输模式
     AVPixelFormat getHwSwFormat() const;
     // 供管线在 interop 运行期失败时手动降级传输（渲染线程调用）。

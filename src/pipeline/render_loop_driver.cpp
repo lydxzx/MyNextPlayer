@@ -104,24 +104,50 @@ bool RenderLoopDriver::pumpPaused() {
 // 退避：1.5s → 3 → 6 → 12 → 24 → 30s 封顶；设备恢复健康即清零（下次从头快速重试）。
 // =====================================================================
 void RenderLoopDriver::maybeRecoverAudioDevice() {
-    if (services_.getDuration() <= 0.0) return;   // 直播：位置不可靠，不自动恢复
     const long long now_ms = uiNowMs();
     if (now_ms < audio_recover_next_ms_) return;   // 退避窗口未到
-    const double backoff_s = 1.5 * (1 << std::min(audio_recover_backoff_, 5));
-    const double wait_s = std::min(30.0, backoff_s);
-    audio_recover_next_ms_ = now_ms + (long long)(wait_s * 1000.0);
-    audio_recover_backoff_++;
 
     // 系统里还有没有设备可开：必须用**静态**枚举——重开彻底失败后 backend_
     // 已被 reset() 置空，走实例转发会恒拿空列表，自愈会永久卡死在这里。
     if (AudioOutput::listDevicesDetailed().empty()) {
+        audio_recover_backoff_ = std::min(audio_recover_backoff_ + 1, 5);
+        const double wait_s = std::min(30.0, 1.5 * (1 << std::min(audio_recover_backoff_ - 1, 5)));
+        audio_recover_next_ms_ = now_ms + (long long)(wait_s * 1000.0);
         MNP_LOGW_ERR("Pipeline", "音频自愈：系统暂无输出设备，%.0fs 后重试\n", wait_s);
         return;
     }
+    // 默认端点迁移/端点丢失都在原位重开：记录当前真实媒体位置与暂停态，
+    // 重开后按该位置重锚时钟，不再 seek（seek 会把 VOD 拉回 clock_offset_，
+    // 直播也会被“时长未知不做自愈”的守卫永久拒绝）。
+    const bool paused = o_.pause_.paused_.load(std::memory_order_relaxed);
     const double pos = services_.getCurrentTime();
-    MNP_LOGW_ERR("Pipeline", "音频自愈：重开音频设备（seek %.2fs）\n", pos);
+    const bool had_clock = o_.audio_output_.audioClockValid();
+    MNP_LOGW_ERR("Pipeline", "音频自愈：重开音频设备（pos %.2fs）\n", pos);
     overlay_.showOsd("正在恢复音频设备…", 2000, 1);
-    services_.seek(pos);
+
+    o_.audio_output_.resetDevice();
+    if (paused) {
+        // 暂停态保持关闭、不启动回调：登记待生效锚点，恢复时 start()→openDevice()
+        // 应用锚点，再由 restoreAudioAfterResume() 的暂停冻结秒数还原位置。
+        if (had_clock) o_.audio_output_.anchorAudioClock(pos);
+        audio_recover_backoff_ = 0;
+        audio_recover_next_ms_ = 0;
+        return;
+    }
+
+    // 播放态：媒体绝对位置连续 = clock_offset_（新位置）+ 音频钟从 0 起算。
+    o_.clock_offset_.store(pos, std::memory_order_relaxed);
+    o_.audio_output_.anchorAudioClock(pos);   // 设备未开：记为 pending anchor
+    o_.audio_output_.start();                  // 打开新默认端点并起播
+    if (o_.audio_output_.isOpen() && !o_.audio_output_.deviceLost()) {
+        audio_recover_backoff_ = 0;
+        audio_recover_next_ms_ = 0;
+        return;
+    }
+    // 重开失败：按退避续试（直播/VOD 同一口径，不看时长）。
+    audio_recover_backoff_ = std::min(audio_recover_backoff_ + 1, 5);
+    const double wait_s = std::min(30.0, 1.5 * (1 << std::min(audio_recover_backoff_ - 1, 5)));
+    audio_recover_next_ms_ = now_ms + (long long)(wait_s * 1000.0);
 }
 
 // =====================================================================
@@ -173,6 +199,8 @@ LoopOutcome RenderLoopDriver::run() {
         }
         // 渲染心跳
         ++render_heartbeat_;
+        // 音频欠载日志由本线程输出（音频回调只写原子快照，不写日志）
+        o_.audio_output_.pumpDiagnosticsLogs();
         // 0. 插件 TICK + 遥测导出（内部 1s 节流）
         services_.tickPlugins();
 
@@ -193,8 +221,8 @@ LoopOutcome RenderLoopDriver::run() {
                     // 【嵌入式前端·窗口自适应】width/height 供 Qt 前端按视频
                     // 宽高比设定窗口（键集与 PlayerController::queryState 同步）
                     static const char* kStateKeys[] = {"pos", "dur", "volume",
-                                                       "speed", "paused", "path",
-                                                       "title", "audio_device",
+                                                       "speed", "paused", "eof",
+                                                       "audio_device",
                                                        "width", "height"};
                     for (const char* k : kStateKeys) {
                         std::string v = o_.controller_->queryState(k);
@@ -324,8 +352,8 @@ LoopOutcome RenderLoopDriver::run() {
                 if (o_.audio_output_.takeDefaultDeviceChanged() &&
                         o_.audio_output_.usedDefaultDevice()) {
                     MNP_LOGW_ERR("Pipeline", "音频：默认端点已变化，自动迁移到新默认端点\n");
-                    o_.audio_output_.resetDevice();
-                    audio_recover_next_ms_ = 0;   // 健康路径迁移：绕过退避立即执行
+                    audio_recover_next_ms_ = 0;   // 健康路径迁移：立即执行
+                    audio_recover_backoff_ = 0;
                     maybeRecoverAudioDevice();
                 }
             }

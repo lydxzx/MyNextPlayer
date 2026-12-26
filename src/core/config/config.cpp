@@ -26,6 +26,7 @@
 #include <direct.h>   // _mkdir
 #include <process.h>  // _getpid
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -112,6 +113,7 @@ std::string ConfigManager::getDefaultConfigPath() {
 
 bool ConfigManager::load(const std::string& filepath) {
     std::string path = filepath.empty() ? getDefaultConfigPath() : filepath;
+    std::lock_guard<std::mutex> lk(mu_);
 
     std::ifstream file(path);
     if (!file.is_open()) {
@@ -188,6 +190,7 @@ bool ConfigManager::parseLine(const std::string& line, std::string& key, std::st
 }
 
 std::string ConfigManager::getString(const char* key, const char* default_value) {
+    std::lock_guard<std::mutex> lk(mu_);
     auto it = config_map_.find(key);
     if (it != config_map_.end()) {
         return it->second;
@@ -196,6 +199,7 @@ std::string ConfigManager::getString(const char* key, const char* default_value)
 }
 
 int ConfigManager::getInt(const char* key, int default_value) {
+    std::lock_guard<std::mutex> lk(mu_);
     auto it = config_map_.find(key);
     if (it != config_map_.end()) {
         try {
@@ -212,6 +216,7 @@ int ConfigManager::getInt(const char* key, int default_value) {
 }
 
 double ConfigManager::getDouble(const char* key, double default_value) {
+    std::lock_guard<std::mutex> lk(mu_);
     auto it = config_map_.find(key);
     if (it != config_map_.end()) {
         try {
@@ -228,19 +233,25 @@ double ConfigManager::getDouble(const char* key, double default_value) {
 }
 
 void ConfigManager::setString(const char* key, const std::string& value) {
+    std::lock_guard<std::mutex> lk(mu_);
     config_map_[key] = value;
 }
 
 void ConfigManager::setInt(const char* key, int value) {
+    std::lock_guard<std::mutex> lk(mu_);
     config_map_[key] = std::to_string(value);
 }
 
 void ConfigManager::setDouble(const char* key, double value) {
-    config_map_[key] = std::to_string(value);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.17g", value);
+    std::lock_guard<std::mutex> lk(mu_);
+    config_map_[key] = buf;
 }
 
 // 持久化：写回配置文件（原子写 tmp+rename；目录不存在则创建）
 bool ConfigManager::save() {
+    std::lock_guard<std::mutex> lk(mu_);
     if (config_path_.empty()) {
         config_path_ = getDefaultConfigPath();
     }
@@ -266,10 +277,26 @@ bool ConfigManager::save() {
     const long long stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const std::string tmp_path = config_path_ + ".tmp." + std::to_string(pid) +
                                  "." + std::to_string(stamp);
-    FILE* f = fopen(tmp_path.c_str(), "w");
+    FILE* f = nullptr;
+#ifdef _WIN32
+    f = fopen(tmp_path.c_str(), "w");
     if (!f) {
         return false;
     }
+#else
+    // 配置可能含带 query token 的地址：临时文件从创建起就是 0600，
+    // rename 后目标保持属主读写，不存在先写后 chmod 的暴露窗口。
+    {
+        const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) return false;
+        f = fdopen(fd, "w");
+        if (!f) {
+            ::close(fd);
+            remove(tmp_path.c_str());
+            return false;
+        }
+    }
+#endif
     bool ok = fprintf(f, "# MyNextPlayer configuration (auto-saved)\n") >= 0;
     for (const auto& kv : config_map_) {
         if (fprintf(f, "%s=%s\n", kv.first.c_str(),

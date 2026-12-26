@@ -95,7 +95,11 @@ bool AudioOutput::openDevice() {
     // （SDL 名 ≠ PulseAudio sink 名 ≠ WASAPI endpoint id），不可混传——
     // 低延迟设备探测（probeLowLatencyDevice，SDL_GetAudioDeviceSpec 实现）
     // 是 SDL 专有，仅用于 SDL 分支；pulse/wasapi 靠显式缓冲控制低延迟。
-    std::string dev = device_name_;
+    std::string dev;
+    {
+        std::lock_guard<std::mutex> lk(device_mu_);
+        dev = device_name_;
+    }
 
     // 后端懒创建 + 选择（原生优先 + SDL 兜底）：
     //   Windows 默认 WASAPI（第 2 批），Linux 默认 PulseAudio（第 3 批）；
@@ -169,10 +173,17 @@ bool AudioOutput::openDevice() {
 
     // 【前置】"实际在用的设备"由后端说了算：请求名不可用（或后端一期不支持具名
     // 设备，如 WASAPI 只取默认端点）时 effective 为空，deviceName() 就不再冒充。
-    effective_device_ = backend_->usedDefaultDevice() ? std::string() : device_name_;
-    if (effective_device_.empty() && !device_name_.empty()) {
+    std::string requested;
+    std::string effective;
+    {
+        std::lock_guard<std::mutex> lk(device_mu_);
+        requested = device_name_;
+        effective = backend_->usedDefaultDevice() ? std::string() : requested;
+        effective_device_ = effective;
+    }
+    if (effective.empty() && !requested.empty()) {
         MNP_LOGW_ERR("Audio", "device.not_applied requested=%s action=report_default",
-                     device_name_.c_str());
+                     requested.c_str());
     }
 
     // 【音频时钟】设备（重）开使旧锚作废——上层在下一音频帧处重新锚定。
@@ -282,15 +293,18 @@ std::string AudioOutput::probeLowLatencyDevice() {
 
 // 选择音频输出设备（空串 = 默认），支持播放中热切换
 bool AudioOutput::setDevice(const std::string& name) {
-    if (name == device_name_) {
-        return true;  // 无变化
+    {
+        std::lock_guard<std::mutex> lk(device_mu_);
+        if (name == device_name_) {
+            return true;  // 无变化
+        }
+        device_name_ = name;
+        // 未播放时 deviceName() 显示登记的目标设备；一旦 open 成功，init() 会按后端
+        // 实际情况把它校正为"真正在用的设备"（回退默认 → 清空）。
+        effective_device_ = name;
     }
 
     const bool was_playing = playing_;
-    device_name_ = name;
-    // 未播放时 deviceName() 显示登记的目标设备；一旦 open 成功，init() 会按后端
-    // 实际情况把它校正为"真正在用的设备"（回退默认 → 清空）。
-    effective_device_ = name;
 
     // 已打开 → 关闭设备，避免音频线程持有已释放对象
     if (backend_) {
@@ -301,8 +315,9 @@ bool AudioOutput::setDevice(const std::string& name) {
         playing_ = false;
     }
 
+    const std::string requested = requestedDeviceName();
     MNP_LOGI_OUT("Audio", "device.selected device=%s",
-                 device_name_.empty() ? "(default)" : device_name_.c_str());
+                 requested.empty() ? "(default)" : requested.c_str());
 
     // 原在播放 → 用新设备恢复；恢复失败则保持停止状态并如实报错
     if (was_playing) {
@@ -324,7 +339,13 @@ void AudioOutput::resetDevice() {
         backend_.reset();
     }
     playing_ = false;
-    effective_device_.clear();
+    // 后端销毁后旧时钟不再有效：否则 audioClockValid() 仍为真而
+    // audioClockSeconds() 恒 0，getCurrentTime() 退化成 clock_offset_。
+    invalidateAudioClock();
+    {
+        std::lock_guard<std::mutex> lk(device_mu_);
+        effective_device_.clear();
+    }
 }
 
 void AudioOutput::setVolume(int volume) {
@@ -668,11 +689,49 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
     return out_frames * frame_bytes;
 }
 
+// 非回调线程输出欠载日志：回调只写原子快照，这里负责格式化和写日志，
+// 避免音频实时回调内 fflush 阻塞造成新的欠载。
+void AudioOutput::pumpDiagnosticsLogs() {
+    if (underrun_begin_pending_.exchange(false, std::memory_order_acq_rel)) {
+        MNP_LOGW_ERR("AudioClock",
+                     "audio.underrun state=begin filled=%d len=%d "
+                     "src_starved=%d pcm_b=%d suppressed=0",
+                     underrun_b_filled_.load(std::memory_order_relaxed),
+                     underrun_b_len_.load(std::memory_order_relaxed),
+                     underrun_b_starved_.load(std::memory_order_relaxed),
+                     underrun_b_pcm_b_.load(std::memory_order_relaxed));
+    }
+    if (underrun_summary_pending_.exchange(false, std::memory_order_acq_rel)) {
+        MNP_LOGW_ERR("AudioClock",
+                     "audio.underrun state=ongoing elapsed_ms=%lld "
+                     "events=%d suppressed=%d filled=%d len=%d "
+                     "src_starved=%d pcm_b=%d",
+                     underrun_s_elapsed_ms_.load(std::memory_order_relaxed),
+                     underrun_s_events_.load(std::memory_order_relaxed),
+                     underrun_s_suppressed_.load(std::memory_order_relaxed),
+                     underrun_s_filled_.load(std::memory_order_relaxed),
+                     underrun_s_len_.load(std::memory_order_relaxed),
+                     underrun_s_starved_.load(std::memory_order_relaxed),
+                     underrun_s_pcm_b_.load(std::memory_order_relaxed));
+    }
+    if (underrun_recover_pending_.exchange(false, std::memory_order_acq_rel)) {
+        MNP_LOGI_OUT("AudioClock",
+                     "audio.underrun state=recovered underrun_ms=%lld "
+                     "events=%d suppressed=%d",
+                     underrun_r_elapsed_ms_.load(std::memory_order_relaxed),
+                     underrun_r_events_.load(std::memory_order_relaxed),
+                     underrun_r_suppressed_.load(std::memory_order_relaxed));
+    }
+}
+
 // 供数实现：由音频后端在设备需要数据时回调。
 // 这里是**与后端无关的业务逻辑**（队列取数 + DSP 链 + 音频时钟计数），
 // SDL / WASAPI / PulseAudio 三条路径共用，切换后端时本函数不动。
 int AudioOutput::fillAudio(uint8_t* stream, int len) {
     if (!stream || len <= 0) return 0;
+    // 声道数统一入口归一（解码契约恒 2ch；channels_ 在 open 前或异常路径
+    // 若为 0 会导致下面所有按声道除法崩溃）。
+    const int ch = channels_ > 0 ? channels_ : 2;
 
     // 【参考MPV】从队列取数据填充
     // 倍速：非 1.0 走 WSOLA 音调不变路径；1.0 直通（零开销）
@@ -720,26 +779,36 @@ int AudioOutput::fillAudio(uint8_t* stream, int len) {
             underrun_events_.store(1, std::memory_order_relaxed);
             underrun_suppressed_.store(0, std::memory_order_relaxed);
             underrun_log_ms_.store(now, std::memory_order_relaxed);
-            MNP_LOGW_ERR("AudioClock",
-                         "audio.underrun state=begin filled=%d len=%d "
-                         "src_starved=%d pcm_b=%d suppressed=0",
-                         filled, len, starved ? 1 : 0, queued_b);
+            underrun_b_filled_.store(filled, std::memory_order_relaxed);
+            underrun_b_len_.store(len, std::memory_order_relaxed);
+            underrun_b_starved_.store(starved ? 1 : 0, std::memory_order_relaxed);
+            underrun_b_pcm_b_.store(queued_b, std::memory_order_relaxed);
+            underrun_begin_pending_.store(true, std::memory_order_release);
         } else {
             underrun_events_.fetch_add(1, std::memory_order_relaxed);
             const long long last = underrun_log_ms_.load(std::memory_order_relaxed);
             if (now - last >= 30000) {
-                const int suppressed =
-                    underrun_suppressed_.exchange(0, std::memory_order_relaxed);
-                underrun_log_ms_.store(now, std::memory_order_relaxed);
-                const long long began =
-                    underrun_begin_ms_.load(std::memory_order_relaxed);
-                MNP_LOGW_ERR("AudioClock",
-                             "audio.underrun state=ongoing elapsed_ms=%lld "
-                             "events=%d suppressed=%d filled=%d len=%d "
-                             "src_starved=%d pcm_b=%d",
-                             began > 0 ? now - began : 0,
-                             underrun_events_.load(std::memory_order_relaxed),
-                             suppressed, filled, len, starved ? 1 : 0, queued_b);
+                // 摘要由非回调线程输出；上一次摘要尚未取走时保留计数，
+                // 下个回调再快照，避免两次快照互相覆盖。
+                if (!underrun_summary_pending_.load(std::memory_order_acquire)) {
+                    const int suppressed =
+                        underrun_suppressed_.exchange(0, std::memory_order_relaxed);
+                    underrun_log_ms_.store(now, std::memory_order_relaxed);
+                    const long long began =
+                        underrun_begin_ms_.load(std::memory_order_relaxed);
+                    underrun_s_elapsed_ms_.store(began > 0 ? now - began : 0,
+                                                 std::memory_order_relaxed);
+                    underrun_s_events_.store(
+                        underrun_events_.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+                    underrun_s_suppressed_.store(suppressed, std::memory_order_relaxed);
+                    underrun_s_filled_.store(filled, std::memory_order_relaxed);
+                    underrun_s_len_.store(len, std::memory_order_relaxed);
+                    underrun_s_starved_.store(starved ? 1 : 0,
+                                              std::memory_order_relaxed);
+                    underrun_s_pcm_b_.store(queued_b, std::memory_order_relaxed);
+                    underrun_summary_pending_.store(true, std::memory_order_release);
+                }
             } else {
                 underrun_suppressed_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -752,15 +821,16 @@ int AudioOutput::fillAudio(uint8_t* stream, int len) {
                 underrun_begin_ms_.load(std::memory_order_relaxed);
             const int suppressed =
                 underrun_suppressed_.exchange(0, std::memory_order_relaxed);
-            MNP_LOGI_OUT("AudioClock",
-                         "audio.underrun state=recovered underrun_ms=%lld "
-                         "events=%d suppressed=%d",
-                         began > 0 ? now - began : 0,
-                         underrun_events_.load(std::memory_order_relaxed),
-                         suppressed);
+            underrun_r_elapsed_ms_.store(began > 0 ? now - began : 0,
+                                         std::memory_order_relaxed);
+            underrun_r_events_.store(
+                underrun_events_.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
+            underrun_r_suppressed_.store(suppressed, std::memory_order_relaxed);
             underrun_begin_ms_.store(0, std::memory_order_relaxed);
             underrun_events_.store(0, std::memory_order_relaxed);
             underrun_log_ms_.store(now, std::memory_order_relaxed);
+            underrun_recover_pending_.store(true, std::memory_order_release);
         }
     }
     // 只计真实 PCM：直通路径欠载时 filled 就是真实部分；WSOLA 路径只要本轮
@@ -772,11 +842,11 @@ int AudioOutput::fillAudio(uint8_t* stream, int len) {
     if (filled > 0) {
         if (!eq_.isBypassed()) {
             eq_.process(reinterpret_cast<int16_t*>(stream),
-                        (size_t)filled / sizeof(int16_t) / channels_, channels_);
+                        (size_t)filled / sizeof(int16_t) / ch, ch);
         }
         if (drc_.isEnabled()) {
             drc_.process(reinterpret_cast<int16_t*>(stream),
-                         (size_t)filled / sizeof(int16_t) / channels_, channels_);
+                         (size_t)filled / sizeof(int16_t) / ch, ch);
         }
     }
 
@@ -799,14 +869,14 @@ int AudioOutput::fillAudio(uint8_t* stream, int len) {
     // 不会静默算错帧数。
     if (loudnorm_.isEnabled() && filled > 0) {
         loudnorm_.process(reinterpret_cast<int16_t*>(stream),
-                          (size_t)filled / sizeof(int16_t) / channels_, channels_);
+                          (size_t)filled / sizeof(int16_t) / ch, ch);
     }
 
     // 输出样本旁路（seqlock 快照，回调内零等待零分配）
     if (spectrum_ && filled > 0) {
         spectrum_->feed(reinterpret_cast<int16_t*>(stream),
                         (size_t)filled / sizeof(int16_t),
-                        channels_ > 0 ? channels_ : 2);
+                        ch);
     }
 
     // 【切台音频取证】回调线程 250ms 上报一次实时状态。视频停摆时渲染线程

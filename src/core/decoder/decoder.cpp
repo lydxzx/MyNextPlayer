@@ -1087,6 +1087,7 @@ AVFrame* Decoder::receiveDecodedFrame(AVPacket* current_sent_packet) {
 // ─────────────────────────────────────────────────────
 // 查询 HW 帧池 SW 像素格式（NV12/P010...， 供管线协商传输模式）
 AVPixelFormat Decoder::getHwSwFormat() const {
+    std::lock_guard<std::mutex> lock(codec_mutex_);
     // 成员 hw_frames_ctx_ 从未赋值；FFmpeg 在 avcodec_open2 后于 codec_ctx_ 上
     // 挂载帧池引用，从那里读取
     AVBufferRef* frames_ref = hw_frames_ctx_ ? hw_frames_ctx_
@@ -1140,10 +1141,10 @@ AVFrame* Decoder::transferHwFrame(AVFrame* hw_frame) {
 // ─────────────────────────────────────────────────────
 // 【解码路径可观测】解码侧适配器名（只查一次并缓存）
 // ─────────────────────────────────────────────────────
-const std::string& Decoder::hwAdapterName() {
-    // hw_adapter_name_ / hw_adapter_queried_ 是懒查缓存，可能被协商期主线程与
-    // 渲染/诊断线程并发读取；与 decode()/init() 同一把 codec_mutex_ 保护，
-    // 避免两线程同时懒查时缓存串写。返回 const& 调用方均立即拷贝，不在锁外持有。
+std::string Decoder::hwAdapterName() {
+    // hw_adapter_queried_ 是懒查缓存，可能被协商期主线程与渲染/诊断线程
+    // 并发读取；与 decode()/init() 同一把 codec_mutex_ 保护。按值返回拷贝，
+    // 调用方不再持有成员引用。
     std::lock_guard<std::mutex> lock(codec_mutex_);
     // CUDA 后端（Linux/嵌入式）没有 DXGI 可查：用当前 CUDA 上下文的
     // 设备名。上下文尚未就绪时返回空（不缓存），由上层下次再问或退回显示侧名字。
@@ -1230,7 +1231,12 @@ void Decoder::disableInteropPassthrough() {
 
 AVFrame* Decoder::postProcessHwFrame(AVFrame* hw_frame) {
     // 态 B：帧缺帧池 ctx 优雅返空（同 transferHwFrame）；不碰 codec_ctx_。
-    if (!hw_frame || !hw_frame->hw_frames_ctx) return nullptr;
+    // 接管所有权：空 ctx 分支同样释放 hw_frame，避免早退泄漏。
+    if (!hw_frame) return nullptr;
+    if (!hw_frame->hw_frames_ctx) {
+        av_frame_free(&hw_frame);
+        return nullptr;
+    }
 
     AVHWFramesContext* fw = (AVHWFramesContext*)hw_frame->hw_frames_ctx->data;
     enum AVPixelFormat sw_format = fw->sw_format;

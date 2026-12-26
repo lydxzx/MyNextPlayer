@@ -336,7 +336,7 @@ void gl_set_render_scale(void* ctx, int divisor) {
 static void render_compute_scale(GlRendererPriv* priv, int drawable_w, int drawable_h,
                                  float* out_x, float* out_y) {
     // 显示区尺寸 → 缩放比（lanczos 核宽按此定 taps；提前计算供 uniform 用）
-    // Batch 41：旧式 else 支把纵向显示高算成 scale_x / wa（窗口宽高比），
+    // 旧式 else 支把纵向显示高算成 scale_x / wa（窗口宽高比），
     // 窗口比视频窄/高（wa < va，fit 最常见）时纵比被高估成 dh/vh（> 真值），
     // lanczos 纵向 taps 偏小、linear-light 判据误触；stretch(mode 2) 在 wa > va
     // 时横比也错。统一改走 gpu_video_rect 导出，与 D3D11 的

@@ -123,6 +123,8 @@ public:
         return subtitle_active_valid_ ? (int)subtitle_active_ : -1;
     }
     void disableSubtitle();
+    // 按注册表下标激活外挂字幕（-1 = 关闭字幕）；失败保留当前轨道与状态
+    bool activateSubtitleIndex(int index);
     // 换源：清空所有外挂字幕注册与当前轨（同一管线二次 load）
     void clearSubtitles();
     void setSubtitlesVisible(bool visible) { subtitles_visible_ = visible; }

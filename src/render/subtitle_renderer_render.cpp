@@ -1,7 +1,7 @@
 ﻿// 字幕渲染段：ASS 帧渲染、位图合成、纹理上传与资源释放。
 // 从 subtitle_renderer.cpp 迁出，解析/轨道/样式仍留在原文件。
 #include "subtitle_renderer.h"
-#include "render/ass_image_bytes.h"   // Batch 70：ASS 颜色→SDL 纹理字节/格式（R/B 置换修复）
+#include "render/ass_image_bytes.h"   // ASS 颜色→SDL 纹理字节/格式（R/B 置换修复）
 #include "util/log.h"
 
 #include <cstdio>
@@ -124,7 +124,7 @@ void SubtitleRenderer::processAssImages(ASS_Image* img_list, SDL_Texture*& textu
 
                 int dst_idx = ((y + row) * width + (x + col)) * 4;
 
-                // libass ASS_Image::color 实测位序 0xRRGGBBAA（Batch 70 复核：旧注释所写
+                // libass ASS_Image::color 实测位序 0xRRGGBBAA（复核：旧注释所写
                 // 0xAABBGGRR 不成立；R=>>24 G=>>16 B=>>8 与 GL/D3D11/VK 路径一致）。
                 // 像素按 SDL 纹理内存序 B,G,R,A 写入；纹理格式见 ass_image_bytes.h 的
                 // kAssSdlTextureFormat，两者必须配对（旧实现写 B,G,R,A 却建 ABGR8888 纹理

@@ -150,10 +150,10 @@ int mnp_player_get_state(MnpPlayer* p, MnpPlayerState* out) {
     out->eof = get_int(p, "eof", 0) != 0;
     out->width = get_int(p, "width", 0);
     out->height = get_int(p, "height", 0);
-    // 对外口径与状态查询一致：位置不越过片长
-    if (out->duration > 0) {
-        if (out->position < 0) out->position = 0;
-        if (out->position > out->duration) out->position = out->duration;
+    // 对外口径与状态查询一致：位置不越过片长，且任何时长下都不为负。
+    if (out->position < 0) out->position = 0;
+    if (out->duration > 0 && out->position > out->duration) {
+        out->position = out->duration;
     }
     char dev[sizeof(out->audio_device)];
     if (get_key(p, "audio_device", dev, sizeof(dev))) {

@@ -78,22 +78,51 @@ bool IpcServer::start(uint16_t port, const std::string& unix_path) {
 
     if (!unix_path.empty()) {
 #ifndef _WIN32
-        ::unlink(unix_path.c_str());
-        int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0) return false;
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
-        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", unix_path.c_str());
+        if (unix_path.size() >= sizeof(addr.sun_path)) {
+            MNP_LOGE_ERR("IPC", "listen.failed socket=unix reason=path_too_long");
+            return false;   // 不截断：bind/chmod/stop 必须使用同一完整路径
+        }
+        struct stat st{};
+        if (::lstat(unix_path.c_str(), &st) == 0) {
+            if (!S_ISSOCK(st.st_mode)) {
+                MNP_LOGE_ERR("IPC", "listen.failed socket=unix reason=path_not_socket");
+                return false;   // 普通文件/目录绝不删除
+            }
+            // 已有 socket：能连上说明有活跃服务，拒绝抢占；连不上才按 stale 清理。
+            int probe = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (probe < 0) return false;   // 无法探测活跃服务时不冒险 unlink
+            {
+                sockaddr_un probe_addr{};
+                probe_addr.sun_family = AF_UNIX;
+                std::memcpy(probe_addr.sun_path, unix_path.c_str(), unix_path.size() + 1);
+                const int prc = ::connect(probe, (sockaddr*)&probe_addr, sizeof(probe_addr));
+                ::close(probe);
+                if (prc == 0) {
+                    MNP_LOGW_ERR("IPC", "listen.rejected socket=unix reason=already_active");
+                    return false;
+                }
+            }
+            ::unlink(unix_path.c_str());
+        } else if (errno != ENOENT) {
+            return false;
+        }
+        std::memcpy(addr.sun_path, unix_path.c_str(), unix_path.size() + 1);
+        int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return false;
         // 权限时序：bind 出的 socket 权限取自进程 umask，umask 偏松时
         // listen 到 chmod 之间存在同机其他用户可连接的窗口——先收紧 umask
         // 再 bind，chmod 0600 只作兜底不是唯一防线；旧值 bind/listen 结束后
         // 立即恢复，不影响进程后续创建的其他文件。
         const mode_t old_umask = ::umask(0077);
-        const bool bound = ::bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0 &&
-                           ::listen(fd, 8) == 0;
+        const bool bind_ok = ::bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0;
+        const bool bound = bind_ok && ::listen(fd, 8) == 0;
         ::umask(old_umask);
         if (!bound) {
             closeFd(fd);
+            // 只清理本次 bind 成功产生的路径；bind 失败（如并发抢占）绝不删别人文件
+            if (bind_ok) ::unlink(unix_path.c_str());
             return false;
         }
         // 仅属主可连接：Unix socket 的访问控制就看文件权限，而目录可能是 /tmp
@@ -102,7 +131,7 @@ bool IpcServer::start(uint16_t port, const std::string& unix_path) {
         ::chmod(unix_path.c_str(), 0600);
         setNonBlock(fd);
         listen_fd_ = fd;
-        unix_path_ = unix_path;
+        unix_path_ = unix_path;   // 只在成功 bind+listen 后记录，stop 只删自己绑的
         MNP_LOGI_OUT("IPC", "listen.ready socket=unix path=%s", unix_path.c_str());
         return true;
 #else
@@ -137,7 +166,10 @@ void IpcServer::stop() {
         listen_fd_ = -1;
     }
 #ifndef _WIN32
-    if (!unix_path_.empty()) ::unlink(unix_path_.c_str());
+    if (!unix_path_.empty()) {
+        ::unlink(unix_path_.c_str());
+        unix_path_.clear();   // 幂等：析构二次 stop 不再对可能被新进程绑定的路径 unlink
+    }
 #endif
 }
 

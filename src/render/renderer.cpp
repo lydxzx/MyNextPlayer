@@ -358,21 +358,43 @@ bool Renderer::drawSpectrum(unsigned char* bitmap, int bitmap_w, int bitmap_h) {
     return true;
 }
 
-// interop 连续失败计数（三后端共用：VAAPI / CUDA / D3D11）。
-// 一次瞬时失败就永久降级会把整场 4K 变成同步回拷（VAAPI 实测 50fps → 1.3fps）；
-// 达阈值才置 interop_broke_，由管线改走 CPU 回读。成功一帧后调用方清零 streak。
+Renderer::InteropHealth& Renderer::healthForEvent(const char* event) {
+    const char* e = event ? event : "";
+    if (std::strcmp(e, "cuda.interop") == 0) return cuda_health_;
+    if (std::strcmp(e, "vaapi.egl") == 0) return vaapi_health_;
+    if (std::strcmp(e, "d3d11.interop") == 0) return d3d11_health_;
+    if (std::strcmp(e, "d3d11.direct") == 0) return direct_health_;
+    return generic_health_;
+}
+
+bool Renderer::interopBrokenForFormat(int av_pix_format) const {
+    if (av_pix_format == AV_PIX_FMT_CUDA) return cuda_health_.broke;
+    if (av_pix_format == AV_PIX_FMT_VAAPI) return vaapi_health_.broke;
+    if (av_pix_format == AV_PIX_FMT_D3D11 ||
+        av_pix_format == AV_PIX_FMT_D3D11VA_VLD) {
+        return d3d11_health_.broke || direct_health_.broke;
+    }
+    return false;
+}
+
+void Renderer::noteInteropSuccess(const char* event) {
+    healthForEvent(event).streak = 0;
+}
+
+// 各后端/路径独立计数：一次瞬时失败不永久降级；连续 3 次才判本路径破裂。
 bool Renderer::noteInteropFailure(const char* event, const char* reason) {
-    if (interop_broke_) return true;
-    ++interop_fail_streak_;
+    InteropHealth& h = healthForEvent(event);
+    if (h.broke) return true;
+    ++h.streak;
     const char* why = (reason && *reason) ? reason : "unknown";
-    if (interop_fail_streak_ >= 3) {
-        interop_broke_ = true;
+    if (h.streak >= 3) {
+        h.broke = true;
         MNP_LOGW_ERR("GL", "%s state=broken reason=%s retries=%d limit=3 "
-                     "action=sync_cpu", event, why, interop_fail_streak_);
+                     "action=sync_cpu", event, why, h.streak);
         return true;
     }
     MNP_LOGW_ERR("GL", "%s state=retry reason=%s retry=%d limit=3",
-                 event, why, interop_fail_streak_);
+                 event, why, h.streak);
     return false;
 }
 
@@ -406,7 +428,7 @@ bool Renderer::render(AVFrame* frame) {
         // 平面 SRV），不经 WGL/interop、不回读 CPU。连续 3 次失败才置降级位并
         // 跳过本帧，由管线退回 CPU 路径（与 VAAPI/CUDA/interop 失败同口径）。
         // ════════════════════════════════════════════════════════
-        if (use_d3d11_ && !hw_direct_broke_ &&
+        if (use_d3d11_ && !direct_health_.broke &&
             (frame->format == AV_PIX_FMT_D3D11 ||
              frame->format == AV_PIX_FMT_D3D11VA_VLD)) {
             // 直采路径也不经 upload_frame ⇒ 色彩标记必须由调用方显式推送。
@@ -417,9 +439,7 @@ bool Renderer::render(AVFrame* frame) {
                                         mapColorRange((AVColorRange)frame->color_range),
                                         mapColorTRC((AVColorTransferCharacteristic)frame->color_trc));
             if (gpu_renderer_present_hw_frame(&gpu_renderer_, frame) != 0) {
-                if (noteInteropFailure("d3d11.direct", "present_hw_frame_failed")) {
-                    hw_direct_broke_ = true;
-                }
+                noteInteropFailure("d3d11.direct", "present_hw_frame_failed");
                 // warn 落 stdout（原 cout 口径）：比色门禁按 stdout 日志做
                 // “直采失败必须缺席”的反证，换流会弱化这条判据。
                 MNP_LOG_STREAM(::jishi::log::Level::Warn, ::jishi::log::Sink::Out,
@@ -427,7 +447,7 @@ bool Renderer::render(AVFrame* frame) {
                                "管线按 CPU 路径降级");
                 return false;
             }
-            interop_fail_streak_ = 0;
+            noteInteropSuccess("d3d11.direct");
             return true;
         }
 #endif
@@ -446,7 +466,7 @@ bool Renderer::render(AVFrame* frame) {
                 noteInteropFailure("cuda.interop", rbuf);
                 return false;  // 交给管线降级处理（本帧跳过）
             }
-            interop_fail_streak_ = 0;
+            noteInteropSuccess("cuda.interop");
             return gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_) == 0;
         }
 
@@ -467,7 +487,7 @@ bool Renderer::render(AVFrame* frame) {
                 noteInteropFailure("vaapi.egl", vaapi_err_.c_str());
                 return false;
             }
-            interop_fail_streak_ = 0;
+            noteInteropSuccess("vaapi.egl");
             return gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_) == 0;
         }
 #endif
@@ -490,7 +510,7 @@ bool Renderer::render(AVFrame* frame) {
                 noteInteropFailure("d3d11.interop", "upload_failed");
                 return false;  // 交给管线降级处理（本帧跳过）
             }
-            interop_fail_streak_ = 0;
+            noteInteropSuccess("d3d11.interop");
             const auto t_c1 = std::chrono::steady_clock::now();
             const int draw_rc = gpu_renderer_render(&gpu_renderer_, 0, 0, width_, height_);
             const auto t_c2 = std::chrono::steady_clock::now();
@@ -568,22 +588,21 @@ bool Renderer::render(AVFrame* frame) {
             }
             const AVPixelFormat dst_fmt = src10 ? AV_PIX_FMT_P010LE
                                                 : AV_PIX_FMT_YUV420P;
-            static SwsContext* sws = nullptr;
-            sws = sws_getCachedContext(sws, frame->width, frame->height, src_fmt,
-                                       frame->width, frame->height, dst_fmt,
-                                       SWS_BILINEAR, nullptr, nullptr, nullptr);
+            conv_sws_ctx_ = sws_getCachedContext(conv_sws_ctx_, frame->width, frame->height, src_fmt,
+                                                 frame->width, frame->height, dst_fmt,
+                                                 SWS_BILINEAR, nullptr, nullptr, nullptr);
             conv = av_frame_alloc();
-            if (!sws || !conv) {
+            if (!conv_sws_ctx_ || !conv) {
                 static FrameErrGate g_sws;
                 int sup = -1;
                 if (g_sws.pass(&sup)) {
                     if (sup > 0) {
                         MNP_LOGE_ERR("Renderer", "conv.sws_create_failed sws=%p conv=%p "
                                      "action=skip_frame suppressed=%d",
-                                     (void*)sws, (void*)conv, sup);
+                                     (void*)conv_sws_ctx_, (void*)conv, sup);
                     } else {
                         MNP_LOGE_ERR("Renderer", "conv.sws_create_failed sws=%p conv=%p "
-                                     "action=skip_frame", (void*)sws, (void*)conv);
+                                     "action=skip_frame", (void*)conv_sws_ctx_, (void*)conv);
                     }
                 }
                 av_frame_free(&conv);
@@ -609,7 +628,7 @@ bool Renderer::render(AVFrame* frame) {
                 av_frame_free(&conv);
                 return false;
             }
-            sws_scale(sws, frame->data, frame->linesize, 0, frame->height,
+            sws_scale(conv_sws_ctx_, frame->data, frame->linesize, 0, frame->height,
                       conv->data, conv->linesize);
             src = conv;
             static bool conv_logged = false;
@@ -1232,6 +1251,10 @@ void Renderer::cleanup() {
         if (sws_ctx_) {
             sws_freeContext(sws_ctx_);
             sws_ctx_ = nullptr;
+        }
+        if (conv_sws_ctx_) {
+            sws_freeContext(conv_sws_ctx_);
+            conv_sws_ctx_ = nullptr;
         }
         if (texture_) {
             SDL_DestroyTexture(texture_);

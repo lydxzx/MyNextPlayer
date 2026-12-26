@@ -287,7 +287,7 @@ std::string getSystemLanguageCode() {
 #endif
 }
 
-// 流语言标签是否与系统语言匹配（Batch 53：改调纯函数 lang_match.h::langTagMatches）
+// 流语言标签是否与系统语言匹配（改调纯函数 lang_match.h::langTagMatches）
 bool languageMatches(const std::string& sys, const char* raw_tag) {
     return mnp_demux::langTagMatches(sys, raw_tag);
 }
@@ -338,7 +338,7 @@ bool Demuxer::open(const std::string& path) {
         }
     }
     {
-        // Batch 54：网络判定统一走 mnp_open_policy.h::inputPathIsNetwork
+        // 网络判定统一走 mnp_open_policy.h::inputPathIsNetwork
         // （与协议白名单同一份前缀表，含 rtmps/mmst/mmsh，大小写不敏感）
         const bool is_net = jishi::media::inputPathIsNetwork(path);
         if (is_net) {
@@ -370,7 +370,7 @@ bool Demuxer::open(const std::string& path) {
             // interrupt 回调在 connect 拒绝路径上不被查询 → av_read_frame 长期
             // 不返回。上限调小后错误快速上抛，重连层确定性接管（fresh reopen）。
             // dashdec 认识同名 max_reload；不认识的 demuxer 仅告警，无害。
-            // Batch 56：清单源判定与 open_policy 同源（大小写不敏感、只看
+            // 清单源判定与 open_policy 同源（大小写不敏感、只看
             // ?/# 前路径段，.m3u8/.m3u/.mpd；旧 4 个 find 子串漏 .m3u 与混合大小写）
             if (jishi::media::inputIsPlaylistPath(path)) {
                 av_dict_set(&opts, "max_reload", "2", 0);
@@ -433,7 +433,7 @@ bool Demuxer::open(const std::string& path) {
     // 看门狗——距上次成功 read 超 8s 即中断内部 IO，失败上抛给重连层。
     // 仅网络源 armed（本地 seek/慢盘不受影响）；open 后初始化看门狗基线。
     {
-        // Batch 54：网络判定统一走 mnp_open_policy.h::inputPathIsNetwork
+        // 网络判定统一走 mnp_open_policy.h::inputPathIsNetwork
         if (jishi::media::inputPathIsNetwork(path)) {
             in->watchdog_armed = true;
         }
@@ -616,7 +616,12 @@ Demuxer::InputHandle Demuxer::currentInput() const {
 
 int Demuxer::lastReadRet() const {
     std::lock_guard<std::mutex> lk(input_mu_);
-    return input_ ? input_->last_ret : 0;
+    return input_ ? input_->last_ret.load(std::memory_order_relaxed) : 0;
+}
+
+int Demuxer::getAudioTrackCount() const {
+    std::lock_guard<std::mutex> lk(input_mu_);
+    return ready_ ? static_cast<int>(audio_streams_.size()) : 0;
 }
 
 bool Demuxer::readOn(const InputHandle& session, AVPacket* pkt, int* ret) {
@@ -630,7 +635,7 @@ bool Demuxer::readOn(const InputHandle& session, AVPacket* pkt, int* ret) {
     }
 
     int r = av_read_frame(in->fmt, pkt);
-    in->last_ret = r;
+    in->last_ret.store(r, std::memory_order_relaxed);
     if (r < 0) {
         // 记录真实错误码：仅 AVERROR_EOF 才允许调用方置位 eof_reached_，
         // 瞬时 IO 错误（drvfs 抖动等）只重试，否则会误判播放结束

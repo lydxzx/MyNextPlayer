@@ -80,8 +80,8 @@ bool PlayerController::executeAction(KeyAction action) {
             return true;
 
         case KeyAction::PLAY_PAUSE:
-            if (state_ == PlaybackState::PLAYING) pause();
-            else if (state_ == PlaybackState::PAUSED) play();
+            if (getState() == PlaybackState::PLAYING) pause();
+            else if (getState() == PlaybackState::PAUSED) play();
             return true;
 
         case KeyAction::SEEK_BACK:
@@ -94,15 +94,15 @@ bool PlayerController::executeAction(KeyAction action) {
             return true;
 
         case KeyAction::VOLUME_UP:
-            setVolume((volume_ + 5 > 150) ? 150 : volume_ + 5);
+            setVolume((getVolume() + 5 > 150) ? 150 : getVolume() + 5);
             return true;
 
         case KeyAction::VOLUME_DOWN:
-            setVolume((volume_ - 5 < 0) ? 0 : volume_ - 5);
+            setVolume((getVolume() - 5 < 0) ? 0 : getVolume() - 5);
             return true;
 
         case KeyAction::MUTE:
-            if (muted_) unmute(); else mute();
+            if (isMuted()) unmute(); else mute();
             return true;
 
         case KeyAction::AUDIO_DEVICE:   // 循环切换音频输出设备
@@ -187,31 +187,31 @@ void PlayerController::play() {
 
     // 【片尾重播】暂停在片尾时按播放 = 从头重播（mpv keep-open /
     // VLC / YouTube Replay 同行为）。否则 resume 没有新帧可播，按钮像没反应。
-    if (state_ == PlaybackState::PAUSED) {
+    if (getState() == PlaybackState::PAUSED) {
         const double dur = pipeline_->getDuration();
         const double pos = pipeline_->getCurrentTime();
         constexpr double kEndWindow = 0.3;
         if (dur > 1.0 && pos >= dur - kEndWindow) {
             pipeline_->seek(0.0);
             pipeline_->resumePlayback();
-            state_ = PlaybackState::PLAYING;
+            setState(PlaybackState::PLAYING);
             showOsd("▶ 从头播放 | " + formatTime(dur), 1000, 1);
             MNP_LOGI_STREAM_OUT("Pipeline", "playback.eof_restart action=seek_0s");
             return;
         }
     }
 
-    if (state_ == PlaybackState::PAUSED) {
+    if (getState() == PlaybackState::PAUSED) {
         pipeline_->resumePlayback();
-        state_ = PlaybackState::PLAYING;
+        setState(PlaybackState::PLAYING);
         // 显示播放 OSD，包含时间信息，左下角
         double current_time = pipeline_->getCurrentTime();
         double duration = pipeline_->getDuration();
         std::string current_str = formatTime(current_time);
         std::string total_str = formatTime(duration);
         showOsd("▶ " + current_str + " | " + total_str, 1000, 1);
-    } else if (state_ == PlaybackState::STOPPED) {
-        state_ = PlaybackState::PLAYING;
+    } else if (getState() == PlaybackState::STOPPED) {
+        setState(PlaybackState::PLAYING);
         // 显示播放 OSD，包含时间信息，左下角
         double current_time = pipeline_->getCurrentTime();
         double duration = pipeline_->getDuration();
@@ -229,9 +229,9 @@ void PlayerController::pause() {
         return;
     }
     
-    if (state_ == PlaybackState::PLAYING) {
+    if (getState() == PlaybackState::PLAYING) {
         pipeline_->pausePlayback();
-        state_ = PlaybackState::PAUSED;
+        setState(PlaybackState::PAUSED);
         // 显示暂停 OSD，包含时间信息，左下角
         double current_time = pipeline_->getCurrentTime();
         double duration = pipeline_->getDuration();
@@ -245,9 +245,9 @@ void PlayerController::stop() {
     // 空管线：无可停之会话，幂等无操作（void 无错误通道；口径与 play()/pause()/
     // seek() 的空守卫一致，不动 state_ 镜像）。生产路径管线恒非空，此守卫为防御收口。
     if (!pipeline_) return;
-    if (state_ != PlaybackState::STOPPED) {
+    if (getState() != PlaybackState::STOPPED) {
         pipeline_->stopPlayback();
-        state_ = PlaybackState::STOPPED;
+        setState(PlaybackState::STOPPED);
     }
 }
 
@@ -286,25 +286,25 @@ void PlayerController::setVolume(int volume) {
     
     // 镜像值归控制器自有：空管线下仍更新（queryState/getVolume/isMuted 读它）。
     // 本类无 replacePipeline 入口，空管线不会再变非空，故不做待下发缓存。
-    volume_ = volume;
-    muted_ = false;
+    volume_.store(volume, std::memory_order_release);
+    muted_.store(false, std::memory_order_release);
 
     // 通知 Pipeline 更新音量（空管线静默跳过；OSD 由 showOsd 自带空守卫）
     if (pipeline_) {
-        pipeline_->setVolume(volume_);
+        pipeline_->setVolume(volume);
     }
 
     // 显示 OSD
-    showOsd("音量: " + std::to_string(volume_) + "%", 1000, 0);
+    showOsd("音量: " + std::to_string(volume) + "%", 1000, 0);
 }
 
 void PlayerController::restoreVolume(int volume) {
     if (volume < 0) volume = 0;
     if (volume > 150) volume = 150;
-    volume_ = volume;
-    muted_ = false;
+    volume_.store(volume, std::memory_order_release);
+    muted_.store(false, std::memory_order_release);
     if (pipeline_) {
-        pipeline_->setVolume(volume_);
+        pipeline_->setVolume(volume);
     }
 }
 
@@ -399,8 +399,8 @@ bool PlayerController::setAudioDeviceByName(const std::string& req) {
 }
 
 void PlayerController::mute() {
-    if (!muted_) {
-        muted_ = true;
+    if (!isMuted()) {
+        muted_.store(true, std::memory_order_release);
         // 状态变化走日志体系（旧实现的 4 条 printf 是调试残留，绕过级别与限流）
         MNP_LOGI_ERR("Audio", "audio.mute muted=1");
         if (pipeline_) {
@@ -415,22 +415,23 @@ void PlayerController::mute() {
 }
 
 void PlayerController::unmute() {
-    if (muted_) {
-        muted_ = false;
+    if (isMuted()) {
+        muted_.store(false, std::memory_order_release);
         if (pipeline_) {
             pipeline_->setMuted(false);
             // 【关键修复】立即触发一次渲染，确保OSD立即显示
             pipeline_->requestImmediateRender();
         }
-        showOsd("🔊 音量: " + std::to_string(volume_) + "%", 1000, 0);
+        showOsd("🔊 音量: " + std::to_string(getVolume()) + "%", 1000, 0);
     }
 }
 
 void PlayerController::toggleSubtitle() {
     // 切换字幕显示/隐藏（镜像状态随本控制器存活，见头文件 subtitle_show_）
     if (!pipeline_) return;
-    subtitle_show_ = !subtitle_show_;
-    pipeline_->toggleSubtitle(subtitle_show_);
+    const bool next = !subtitle_show_.load(std::memory_order_acquire);
+    subtitle_show_.store(next, std::memory_order_release);
+    pipeline_->toggleSubtitle(next);
 }
 
 void PlayerController::nextSubtitleTrack() {
@@ -489,22 +490,22 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
                 break;
 
             case MnpKey::Space:  // 空格：暂停/继续
-                MNP_LOGD_OUT("Input", "key.space state=%d", (int)state_);
-                if (state_ == PlaybackState::PLAYING) {
+                MNP_LOGD_OUT("Input", "key.space state=%d", (int)getState());
+                if (getState() == PlaybackState::PLAYING) {
                     MNP_LOGD_OUT("Input", "key.action action=pause");
                     pause();
-                } else if (state_ == PlaybackState::PAUSED) {
+                } else if (getState() == PlaybackState::PAUSED) {
                     MNP_LOGD_OUT("Input", "key.action action=play");
                     play();
                 } else {
                     MNP_LOGW_ERR("Input", "key.ignored state=%d "
-                                          "reason=not_playing_or_paused", (int)state_);
+                                          "reason=not_playing_or_paused", (int)getState());
                 }
                 break;
 
             case MnpKey::M:  // M：静音切换
-                MNP_LOGD_OUT("Input", "key.mute muted=%d", muted_);
-                if (muted_) {
+                MNP_LOGD_OUT("Input", "key.mute muted=%d", (int)isMuted());
+                if (isMuted()) {
                     unmute();
                 } else {
                     mute();
@@ -513,7 +514,7 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
 
             case MnpKey::Up:  // 上箭头：音量 +5（上限 150% boost）
                 {
-                    int new_volume = volume_ + 5;
+                    int new_volume = getVolume() + 5;
                     if (new_volume > 150) new_volume = 150;
                     setVolume(new_volume);
                 }
@@ -521,7 +522,7 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
 
             case MnpKey::Down:  // 下箭头：音量 -5
                 {
-                    int new_volume = volume_ - 5;
+                    int new_volume = getVolume() - 5;
                     if (new_volume < 0) new_volume = 0;
                     setVolume(new_volume);
                 }
@@ -745,10 +746,8 @@ std::string PlayerController::queryState(const std::string& key) {
         // 但 UI/宿主看到的播放位置不应越过片长。
         double t = pipeline_->getCurrentTime();
         const double d = pipeline_->getDuration();
-        if (d > 0) {
-            if (t < 0) t = 0;
-            if (t > d) t = d;
-        }
+        if (t < 0) t = 0;
+        if (d > 0 && t > d) t = d;
         char buf[32];
         snprintf(buf, sizeof(buf), "%.3f", t);
         return std::string(buf);
@@ -758,13 +757,13 @@ std::string PlayerController::queryState(const std::string& key) {
         snprintf(buf, sizeof(buf), "%.3f", pipeline_->getDuration());
         return std::string(buf);
     }
-    if (key == "volume") return std::to_string(volume_);
+    if (key == "volume") return std::to_string(getVolume());
     if (key == "speed") {
         char buf[32];
         snprintf(buf, sizeof(buf), "%.3f", pipeline_->getSpeed());
         return std::string(buf);
     }
-    if (key == "paused") return (state_ == PlaybackState::PAUSED) ? "1" : "0";
+    if (key == "paused") return (getState() == PlaybackState::PAUSED) ? "1" : "0";
     // 【内核 API v1】片尾状态（keep-open/自然 EOF）；供任意语言前端读
     if (key == "eof") return pipeline_->eofReached() ? "1" : "0";
     if (key == "audio_device") return pipeline_->currentAudioDevice();

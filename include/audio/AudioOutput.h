@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -40,6 +41,10 @@ public:
 
     // 设备当前是否已打开（换源时保持输出率、不重开设备）
     bool isOpen() const { return backend_ && backend_->isOpen(); }
+
+    // 音频回调不做日志/IO：欠载状态由回调写原子快照，由渲染主循环线程
+    // 调本函数汇总输出（首次/每 30s 摘要/恢复），避免 fflush 阻塞音频回调。
+    void pumpDiagnosticsLogs();
     
     // 设置帧队列
     void setQueue(AudioFrameQueue* queue) { queue_ = queue; }
@@ -68,8 +73,14 @@ public:
     // 不是"请求过的那个"。请求名不可用而后端回退默认时，继续显示请求名就是撒谎——
     // 配置残留一个失效设备名会让 OSD/日志一直显示它，而声音其实走默认设备。
     // 目标名（用户选的、下次仍会重试的）走 requestedDeviceName()。
-    const std::string& deviceName() const { return effective_device_; }
-    const std::string& requestedDeviceName() const { return device_name_; }
+    std::string deviceName() const {
+        std::lock_guard<std::mutex> lk(device_mu_);
+        return effective_device_;
+    }
+    std::string requestedDeviceName() const {
+        std::lock_guard<std::mutex> lk(device_mu_);
+        return device_name_;
+    }
     // 实际在用的后端名（pulse/wasapi/sdl），未 open 过返回 ""。
     // 门禁要靠它证"选设备没有把后端静默降级"——deviceName() 只能证"名字对上了"。
     const char* backendName() const { return backend_ ? backend_->name() : ""; }
@@ -150,6 +161,7 @@ private:
     // 设备 open/close 本体仍由既有门控/暂停状态机串行化（不在此加锁，避免
     // 与后端回调等待形成新的锁序）。
     std::atomic<bool> playing_{false};  // 当前处于播放态（热切换后据此恢复）
+    mutable std::mutex device_mu_;      // 保护 device_name_/effective_device_ 的跨线程读写
     jishi::audio::LoudnessNormalizer loudnorm_;  // 响度归一化
     jishi::audio::Equalizer eq_;                 // 【收尾】10 段参量 EQ
     jishi::audio::DynamicsCompressor drc_;       // 【收尾】动态压缩
@@ -213,6 +225,24 @@ private:
     std::atomic<int>       underrun_events_{0};
     std::atomic<int>       underrun_suppressed_{0};
     std::atomic<long long> diag_last_ms_{0};   // 回调侧 diag 上报节流（250ms）
+    // 欠载日志快照（回调写、pumpDiagnosticsLogs 读；先写值后 release 置位）
+    std::atomic<bool> underrun_begin_pending_{false};
+    std::atomic<bool> underrun_summary_pending_{false};
+    std::atomic<bool> underrun_recover_pending_{false};
+    std::atomic<int> underrun_b_filled_{0};
+    std::atomic<int> underrun_b_len_{0};
+    std::atomic<int> underrun_b_starved_{0};
+    std::atomic<int> underrun_b_pcm_b_{0};
+    std::atomic<int> underrun_s_filled_{0};
+    std::atomic<int> underrun_s_len_{0};
+    std::atomic<int> underrun_s_starved_{0};
+    std::atomic<int> underrun_s_pcm_b_{0};
+    std::atomic<int> underrun_s_events_{0};
+    std::atomic<int> underrun_s_suppressed_{0};
+    std::atomic<long long> underrun_s_elapsed_ms_{0};
+    std::atomic<int> underrun_r_events_{0};
+    std::atomic<int> underrun_r_suppressed_{0};
+    std::atomic<long long> underrun_r_elapsed_ms_{0};
     std::atomic<bool>      aclock_valid_{false};
     // 最近一次 start() 的 steady 毫秒时刻（0 = 尚未启动）；msSinceStart 用
     std::atomic<long long> start_wall_ms_{0};

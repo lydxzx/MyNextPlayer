@@ -57,7 +57,7 @@ namespace jishi { namespace core {
         bool hasKeyframeIndex() const;
 
         // 音轨枚举与信息（音轨切换：管线持有活动流索引，此处只读清单）
-        int getAudioTrackCount() const { return (int)audio_streams_.size(); }
+        int getAudioTrackCount() const;
         // 轨道号 → 流索引（越界返回 -1）
         int getAudioTrackStreamIndex(int track) const;
         // 轨道描述："chi (dts)" / "und (aac)"（OSD 用）
@@ -80,7 +80,7 @@ namespace jishi { namespace core {
         // 供 IO worker 回写 av_read_frame 错误码（demux 循环据此判定 EOF/重连）
         void setLastReadRet(int ret) {
             std::lock_guard<std::mutex> lk(input_mu_);
-            if (input_) input_->last_ret = ret;
+            if (input_) input_->last_ret.store(ret, std::memory_order_relaxed);
         }
 
         // TCP 预探测（拒绝型长断连根治）：
@@ -112,7 +112,7 @@ namespace jishi { namespace core {
             std::atomic<bool> abort{false};   // IO worker 停车/抛弃
             bool watchdog_armed = false;
             std::chrono::steady_clock::time_point last_io_ok{};
-            int last_ret = 0;
+            std::atomic<int> last_ret{0};  // 由 IO worker 与 demux 线程并发读写 → 原子
             ~Input();
         };
         // 【复审重构】input_/format_ctx_/索引/音轨清单由 input_mu_ 保护；open 只在

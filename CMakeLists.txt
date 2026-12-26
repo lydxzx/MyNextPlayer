@@ -493,14 +493,34 @@ if(MSVC)
     # 只在 jishi_player 的 Link 目标执行前关闭跟踪：编译、自定义规则和增量构建的
     # 文件跟踪保持不变，同时保留 Release PDB（minidump 符号化需要）。
     if(CMAKE_GENERATOR MATCHES "Visual Studio")
-        file(WRITE "${CMAKE_BINARY_DIR}/Directory.Build.targets" [=[<Project>
-  <Target Name="MnpDisableLinkTracking" BeforeTargets="Link" Condition="'$(MSBuildProjectName)' == 'jishi_player'">
+        # 仅在内容变化时写文件（避免每次 configure 更新 mtime 触发 MSBuild 全量重编）；
+        # 已存在且不是本脚本生成的文件保留不动并提示。
+        set(_mnp_dbt_path "${CMAKE_BINARY_DIR}/Directory.Build.targets")
+        set(_mnp_dbt_content [=[<Project>
+  <Target Name="MnpDisableLinkTracking" BeforeTargets="Link" Condition="'$(MSBuildProjectName)' == 'jishi_player' Or '$(MSBuildProjectName)' == 'jishi_player_console'">
     <PropertyGroup>
       <TrackFileAccess>false</TrackFileAccess>
     </PropertyGroup>
   </Target>
 </Project>
 ]=])
+        set(_mnp_dbt_write TRUE)
+        if(EXISTS "${_mnp_dbt_path}")
+            file(READ "${_mnp_dbt_path}" _mnp_dbt_old)
+            if(NOT _mnp_dbt_old MATCHES "MnpDisableLinkTracking")
+                set(_mnp_dbt_write FALSE)
+                message(WARNING "保留已有非本工程生成的 ${_mnp_dbt_path}（未覆盖）")
+            elseif(_mnp_dbt_old STREQUAL _mnp_dbt_content)
+                set(_mnp_dbt_write FALSE)
+            endif()
+        endif()
+        if(_mnp_dbt_write)
+            file(WRITE "${_mnp_dbt_path}" "${_mnp_dbt_content}")
+        endif()
+        unset(_mnp_dbt_path)
+        unset(_mnp_dbt_content)
+        unset(_mnp_dbt_old)
+        unset(_mnp_dbt_write)
     endif()
 endif()
 
@@ -697,6 +717,12 @@ endif()
 mnp_add_test(test_player_api logic tests/test_player_api.cpp
     src/control/mnp_player.cpp src/control/mnp_control.cpp
     src/core/plugin/command_bus.cpp)
+# 控制层 OOM 兜底：导出函数吞 bad_alloc、保守返回
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_control_oom.cpp")
+    mnp_add_test(test_control_oom logic tests/test_control_oom.cpp
+        src/control/mnp_player.cpp src/control/mnp_control.cpp
+        src/core/plugin/command_bus.cpp)
+endif()
 mnp_add_test(test_ipc logic tests/test_ipc.cpp
     src/control/mnp_ipc.cpp src/control/mnp_player.cpp
     src/control/mnp_control.cpp src/core/plugin/command_bus.cpp)
@@ -706,7 +732,7 @@ endif()
 # 内核外列表：CRUD/上下曲/循环/排序/随机/持久化/恢复
 mnp_add_test(test_media_list logic tests/test_media_list.cpp
     src/media/mnp_media.cpp)
-# Batch 100（MED-3）：mnp_media C ABI 边界分配失败兜底（全局 operator new 倒计数注入）
+# mnp_media C ABI 边界分配失败兜底（全局 operator new 倒计数注入）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_abi_nomem.cpp")
     mnp_add_test(test_media_abi_nomem logic tests/test_media_abi_nomem.cpp
         src/media/mnp_media.cpp)
@@ -725,18 +751,18 @@ mnp_add_test(test_firstframe_shape logic tests/test_firstframe_shape.cpp
 #（反证：把计数改回"失败也自增"，本支必须红）
 mnp_add_test(test_presentation_count logic tests/test_presentation_count.cpp)
 
-# Batch 6 ②：predictor reset 首样本锚定对照（reset→单样本→avg==样本值，非 α 混合）
+# predictor reset 首样本锚定对照（reset→单样本→avg==样本值，非 α 混合）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_predictor_reset.cpp")
     mnp_add_test(test_predictor_reset logic tests/test_predictor_reset.cpp
         src/core/predict/DecodePredictor.cpp)
 endif()
 
-# Batch 7 ④：ThreadFactory 默认路径等价裸 std::thread；注入 system_error 不泄漏 / 不双 join
+# ThreadFactory 默认路径等价裸 std::thread；注入 system_error 不泄漏 / 不双 join
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_thread_factory.cpp")
     mnp_add_test(test_thread_factory logic tests/test_thread_factory.cpp)
 endif()
 
-# Batch 22：DetachedThread 计数在构造抛错路径不泄漏；日志级别解析与门控边界
+# DetachedThread 计数在构造抛错路径不泄漏；日志级别解析与门控边界
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_detached_thread.cpp")
     mnp_add_test(test_detached_thread logic tests/test_detached_thread.cpp)
 endif()
@@ -751,7 +777,7 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_map.cpp")
     target_link_libraries(test_key_map user32)
 endif()
 
-# Batch 91：小键盘 +/- 三后端键位映射（SDL SDLK_KP_PLUS/KP_MINUS、Win32 VK_SUBTRACT）
+# 小键盘 +/- 三后端键位映射（SDL SDLK_KP_PLUS/KP_MINUS、Win32 VK_SUBTRACT）
 if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_keypad_map.cpp")
     mnp_add_test(test_keypad_map logic tests/test_keypad_map.cpp
         src/platform/win32_utils.cpp)
@@ -779,13 +805,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_keybind_rules.cpp")
         src/control/key_bindings.cpp)
 endif()
 
-# Batch 6 ③：INI 配置写入→回读→逐字节相等（= ; # 空格 \n 中文 4KB）
+# INI 配置写入→回读→逐字节相等（= ; # 空格 \n 中文 4KB）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_config_roundtrip.cpp")
     mnp_add_test(test_config_roundtrip logic tests/test_config_roundtrip.cpp
         src/core/config/config.cpp)
 endif()
 
-# Batch 6 ④：SRT 坏样本健壮性（不崩/不越界/干净返回，九类畸形输入）
+# SRT 坏样本健壮性（不崩/不越界/干净返回，九类畸形输入）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_robust.cpp")
     mnp_add_test(test_srt_robust logic tests/test_srt_robust.cpp
         src/core/subtitle/srt_parser.cpp
@@ -799,14 +825,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_controller_null_pipeline.cpp")
     target_link_libraries(test_controller_null_pipeline ${MNP_SUBTITLE_DEPS})
 endif()
 
-# Batch 32：PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）
+# PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plugin_cmd_queue.cpp")
     mnp_add_test(test_plugin_cmd_queue engine tests/test_plugin_cmd_queue.cpp
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_plugin_cmd_queue ${MNP_SUBTITLE_DEPS})
 endif()
 
-# Batch 7 ③：真实在跑的 SRT→ASS 转换路径（subtitle_renderer.cpp::srtToAssText）
+# 真实在跑的 SRT→ASS 转换路径（subtitle_renderer.cpp::srtToAssText）
 # 九类坏样本不崩/不越界/干净返回；engine 链 player_core，headless 不开设备。
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_to_ass_renderer.cpp")
     mnp_add_test(test_srt_to_ass_renderer engine tests/test_srt_to_ass_renderer.cpp)
@@ -840,7 +866,7 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_accept_backoff.cpp")
     mnp_add_test(test_media_accept_backoff logic tests/test_media_accept_backoff.cpp)
 endif()
-# Batch 26：字幕颜色解析纯函数（纯头文件，不挂 libass/SDL）
+# 字幕颜色解析纯函数（纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_subtitle_color.cpp")
     mnp_add_test(test_subtitle_color logic tests/test_subtitle_color.cpp)
 endif()
@@ -848,94 +874,94 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_video_rect.cpp")
     mnp_add_test(test_gpu_video_rect logic tests/test_gpu_video_rect.cpp)
 endif()
-# Batch 41：视频显示缩放比 gpu_video_scale（纯头文件，从 gpu_video_rect 导出）：
+# 视频显示缩放比 gpu_video_scale（纯头文件，从 gpu_video_rect 导出）：
 # 钉住 GL render_compute_scale 在"窗口比视频窄/高"（wa<va）时纵比误用窗口宽高比，
 # 以及 stretch 模式在 wa>va 时横比跟着错。
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_scale_ratio.cpp")
     mnp_add_test(test_gpu_scale_ratio logic tests/test_gpu_scale_ratio.cpp)
 endif()
-# Batch 44：直播长暂停恢复判据（毫秒精度比较 SEEK_THRESHOLD，钉住整秒截断吞掉 5.0~5.999s）
+# 直播长暂停恢复判据（毫秒精度比较 SEEK_THRESHOLD，钉住整秒截断吞掉 5.0~5.999s）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_pause_policy.cpp")
     mnp_add_test(test_live_pause_policy logic tests/test_live_pause_policy.cpp)
 endif()
-# Batch 45：detectLiveStream 时长判据（AV_TIME_BASE 整数除法截断把 <1s 片段误判直播）
+# detectLiveStream 时长判据（AV_TIME_BASE 整数除法截断把 <1s 片段误判直播）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_duration_policy.cpp")
     mnp_add_test(test_live_duration_policy logic tests/test_live_duration_policy.cpp)
 endif()
-# Batch 46：seek/seekBy 目标夹取（duration<0.1s 时上界 duration-EPSILON 为负）
+# seek/seekBy 目标夹取（duration<0.1s 时上界 duration-EPSILON 为负）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_seek_clamp.cpp")
     mnp_add_test(test_seek_clamp logic tests/test_seek_clamp.cpp)
 endif()
-# Batch 51：VK 字幕 CPU 合成画布包围盒（maxx/maxy 向零截断 vs ceil）
+# VK 字幕 CPU 合成画布包围盒（maxx/maxy 向零截断 vs ceil）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_sub_canvas.cpp")
     mnp_add_test(test_vk_sub_canvas logic tests/test_vk_sub_canvas.cpp)
 endif()
-# Batch 53：多音轨语言标签匹配（已知语言不做任意前缀匹配，"es" 不能命中 "est"）
+# 多音轨语言标签匹配（已知语言不做任意前缀匹配，"es" 不能命中 "est"）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lang_match.cpp")
     mnp_add_test(test_lang_match logic tests/test_lang_match.cpp)
 endif()
-# Batch 54：网络源判定与协议白名单同源（rtmps/mmst/mmsh、大小写不敏感）
+# 网络源判定与协议白名单同源（rtmps/mmst/mmsh、大小写不敏感）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_open_policy_net.cpp")
     mnp_add_test(test_open_policy_net logic tests/test_open_policy_net.cpp)
 endif()
-# Batch 56：HLS/DASH 清单源判定同源（.m3u8/.m3u/.mpd，大小写不敏感、只看 ?/# 前路径）
+# HLS/DASH 清单源判定同源（.m3u8/.m3u/.mpd，大小写不敏感、只看 ?/# 前路径）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_playlist_path.cpp")
     mnp_add_test(test_playlist_path logic tests/test_playlist_path.cpp)
 endif()
-# Batch 63：播放列表条目协议前缀同源（rtmp/rtmps/mmst/mmsh、大小写不敏感、file://）
+# 播放列表条目协议前缀同源（rtmp/rtmps/mmst/mmsh、大小写不敏感、file://）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_playlist_schemes.cpp")
     mnp_add_test(test_playlist_schemes logic tests/test_playlist_schemes.cpp src/media/mnp_media.cpp)
 endif()
-# Batch 70：ASS_Image 颜色 → SDL 纹理字节序配对（ARGB8888 小端 B,G,R,A）
+# ASS_Image 颜色 → SDL 纹理字节序配对（ARGB8888 小端 B,G,R,A）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ass_sdl_format.cpp")
     mnp_add_test(test_ass_sdl_format logic tests/test_ass_sdl_format.cpp)
 endif()
-# Batch 73：--gpu-adapter 请求串匹配（#idx / 0xvvvv:dddd 四种写法 / 卡名子串）
+# --gpu-adapter 请求串匹配（#idx / 0xvvvv:dddd 四种写法 / 卡名子串）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hw_adapter_match.cpp")
     mnp_add_test(test_hw_adapter_match logic tests/test_hw_adapter_match.cpp)
 endif()
-# Batch 82：动态压缩器自动 makeup 增益（|threshold|*(1-1/ratio)*0.5 钳 [0,12]）
+# 动态压缩器自动 makeup 增益（|threshold|*(1-1/ratio)*0.5 钳 [0,12]）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_drc_makeup.cpp")
     mnp_add_test(test_drc_makeup logic tests/test_drc_makeup.cpp src/core/audio/DynamicsCompressor.cpp)
 endif()
-# Batch 83：续播音量恢复（0..150 全值域 + 经 PlayerController 镜像恢复）
+# 续播音量恢复（0..150 全值域 + 经 PlayerController 镜像恢复）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_volume.cpp")
     mnp_add_test(test_session_volume engine tests/test_session_volume.cpp
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_session_volume ${MNP_SUBTITLE_DEPS})
 endif()
-# Batch 97：换台/切源保持当前音量（mpv 语义：全局运行时选项；宿主不重放启动快照，
+# 换台/切源保持当前音量（mpv 语义：全局运行时选项；宿主不重放启动快照，
 # 无配置文件（isLoaded()==false）时本次会话调过的音量换台也保持）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_volume_persist_switch.cpp")
     mnp_add_test(test_volume_persist_switch engine tests/test_volume_persist_switch.cpp
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_volume_persist_switch ${MNP_SUBTITLE_DEPS})
 endif()
-# Batch 99：静音不改写音量（静音只切输出增益；静音后换台/重启恢复用户音量而非 0）
+# 静音不改写音量（静音只切输出增益；静音后换台/重启恢复用户音量而非 0）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mute_preserves_volume.cpp")
     mnp_add_test(test_mute_preserves_volume engine tests/test_mute_preserves_volume.cpp
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_mute_preserves_volume ${MNP_SUBTITLE_DEPS})
 endif()
-# Batch 101：换台/直播往返恢复视图模式与倍速（不依赖 cfg.isLoaded()，无配置文件也保持）
+# 换台/直播往返恢复视图模式与倍速（不依赖 cfg.isLoaded()，无配置文件也保持）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_prefs_restore.cpp")
     mnp_add_test(test_session_prefs_restore logic tests/test_session_prefs_restore.cpp)
 endif()
-# Batch 102：OSD 顶栏按需显示（默认隐藏，i 键切换统计；背景只包内容，不铺全宽黑带）
+# OSD 顶栏按需显示（默认隐藏，i 键切换统计；背景只包内容，不铺全宽黑带）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_osd_stats_toggle.cpp")
     mnp_add_test(test_osd_stats_toggle engine tests/test_osd_stats_toggle.cpp
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_osd_stats_toggle ${MNP_SUBTITLE_DEPS})
 endif()
-# Batch 88：isHwPixelFormat 硬件帧格式判定（DXVA2_VLD 缺口）
+# isHwPixelFormat 硬件帧格式判定（DXVA2_VLD 缺口）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hw_pixfmt.cpp")
     mnp_add_test(test_hw_pixfmt logic tests/test_hw_pixfmt.cpp)
 endif()
-# Batch 89：多音轨自动选择优先级（系统语言 > DEFAULT > 首条）
+# 多音轨自动选择优先级（系统语言 > DEFAULT > 首条）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_track_select.cpp")
     mnp_add_test(test_audio_track_select logic tests/test_audio_track_select.cpp)
 endif()
-# Batch 28：AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
+# AVFrame 色彩标记纯映射（color_map.h，纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_color_map.cpp")
     mnp_add_test(test_color_map logic tests/test_color_map.cpp)
 endif()
@@ -1032,7 +1058,7 @@ mnp_add_test(test_audio_wsola logic tests/test_audio_wsola.cpp
     src/core/audio/Equalizer.cpp src/core/audio/DynamicsCompressor.cpp
     # AudioOutput 的 start/stop/flush 会记 diag 事件，单测须同编
     src/pipeline/diag_ring.cpp)
-# Batch 90：AudioOutput 响度归一化开关（setLoudnessNorm 赋值后不得清零 enabled_）
+# AudioOutput 响度归一化开关（setLoudnessNorm 赋值后不得清零 enabled_）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_loudnorm_switch.cpp")
     mnp_add_test(test_loudnorm_switch logic tests/test_loudnorm_switch.cpp
         src/core/audio/AudioOutput.cpp src/core/audio/AudioFrameQueue.cpp
@@ -1066,7 +1092,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session_reset.cpp")
     mnp_test_env(test_session_reset "SDL_AUDIODRIVER=dummy")
 endif()
 
-# Batch 8 ①：GPU 后端创建入口失败回收回归（headless；失败回收 api/priv + 存活计数回 0）
+# GPU 后端创建入口失败回收回归（headless；失败回收 api/priv + 存活计数回 0）
 # 测试 .cpp 在 gitignored tests/ 内：仓库缺源时不登记该目标，避免全新 configure 报错。
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_backend_init_fail.cpp")
     mnp_add_test(test_gpu_backend_init_fail engine tests/test_gpu_backend_init_fail.cpp
@@ -1080,6 +1106,18 @@ mnp_add_test(test_p3_1 device tests/test_p3_1.cpp ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_p3_2 device tests/test_p3_2.cpp ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_keybind device tests/test_keybind.cpp ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_render_backend logic tests/test_render_backend.cpp)
+# interop 路径独立失败计数/破裂状态
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_interop_health.cpp")
+    mnp_add_test(test_interop_health engine tests/test_interop_health.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_interop_health ${MNP_SUBTITLE_DEPS})
+endif()
+# resetDevice 作废音频钟（默认端点迁移后旧时钟不得残留有效）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_reset_clock.cpp")
+    mnp_add_test(test_audio_reset_clock engine tests/test_audio_reset_clock.cpp)
+    mnp_test_env(test_audio_reset_clock "SDL_AUDIODRIVER=dummy")
+    mnp_test_env(test_audio_reset_clock "MNP_AUDIO_BACKEND=sdl")
+endif()
 mnp_add_test(test_playlist_switch device tests/test_playlist_switch.cpp
     ARGS "${MNP_TEST_MEDIA}")
 mnp_add_test(test_subtitle_switch device tests/test_subtitle_switch.cpp

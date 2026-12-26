@@ -93,7 +93,7 @@ inline std::string inputProtocolWhitelist(const std::string& path) {
     return "file";
 }
 
-// 顶层输入是否为网络源（Batch 54：网络判定的唯一前缀表）。
+// 顶层输入是否为网络源（网络判定的唯一前缀表）。
 // 与 inputProtocolWhitelist 覆盖的协议对齐：http/https/rtsp/rtp/udp/rtmp/rtmps/
 // mms/mmst/mmsh，大小写不敏感。demuxer.cpp（TCP 预探测门禁 / rw_timeout+watchdog
 // 挂装）与 pipeline_setup.cpp（重连条件 is_network_source_）都改调本函数，
@@ -107,7 +107,7 @@ inline bool inputPathIsNetwork(const std::string& path) {
            startsWithNoCase(path, "mmst://") || startsWithNoCase(path, "mmsh://");
 }
 
-// 是否 HLS/DASH 清单源（Batch 56）：复用 isLocalMpd / isLocalHlsPlaylist 口径
+// 是否 HLS/DASH 清单源：复用 isLocalMpd / isLocalHlsPlaylist 口径
 // —— 大小写不敏感、只看 ?/# 之前的路径段，扩展名 .m3u8 / .m3u / .mpd。
 // demuxer.cpp::open 的 max_reload/seg_max_retry 限次改调本函数；旧实现是
 // 大小写敏感的 4 个 find 子串（漏 .m3u、.M3u8/.Mpd 混合大小写；且 query 里

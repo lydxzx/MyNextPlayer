@@ -21,11 +21,40 @@ import argparse
 import json
 import os
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mnp_media_client import MediaClient, MediaError  # noqa: E402
+
+
+class MediaRestServer(HTTPServer):
+    """HTTP 服务器持有到媒体服务的共享长连接（按服务器实例隔离）。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.media_lock = threading.Lock()
+        self.media_client = None
+
+    def get_media(self, port: int) -> MediaClient:
+        with self.media_lock:
+            if self.media_client is None:
+                self.media_client = MediaClient(port=port)
+            return self.media_client
+
+    def drop_media(self) -> None:
+        with self.media_lock:
+            client = self.media_client
+            self.media_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def close_media(self) -> None:
+        self.drop_media()
 
 
 class MediaRestHandler(BaseHTTPRequestHandler):
@@ -37,9 +66,7 @@ class MediaRestHandler(BaseHTTPRequestHandler):
 
     # ── helpers ──
     def _media(self) -> MediaClient:
-        if self.client is None:
-            self.client = MediaClient(port=self.service_port)
-        return self.client
+        return self.server.get_media(self.service_port)
 
     def _json(self, code: int, obj) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -63,10 +90,13 @@ class MediaRestHandler(BaseHTTPRequestHandler):
         if origin:
             try:
                 parsed_origin = urlparse(origin)
+                origin_port = parsed_origin.port
+                if origin_port is None:
+                    origin_port = 443 if parsed_origin.scheme == "https" else 80
                 allowed_origin = (
                     parsed_origin.scheme in ("http", "https") and
                     parsed_origin.hostname in ("127.0.0.1", "localhost", "::1") and
-                    parsed_origin.port == self.server.server_address[1]
+                    origin_port == self.server.server_address[1]
                 )
             except ValueError:
                 allowed_origin = False
@@ -111,7 +141,7 @@ class MediaRestHandler(BaseHTTPRequestHandler):
             code = 400 if e.code in (-1, -2) else 502
             self._error(code, str(e))
         except (ConnectionError, OSError) as e:
-            self.client = None
+            self.server.drop_media()
             self._error(502, "media service unavailable: %s" % e)
         return None
 
@@ -237,7 +267,7 @@ def main() -> int:
                     default=int(os.environ.get("MNP_MEDIA_PORT", "9190")))
     args = ap.parse_args()
     MediaRestHandler.service_port = args.service_port
-    srv = HTTPServer(("127.0.0.1", args.listen_port), MediaRestHandler)
+    srv = MediaRestServer(("127.0.0.1", args.listen_port), MediaRestHandler)
     print("[MNP_MEDIA_REST] listening on 127.0.0.1:%d service=%d"
           % (srv.server_address[1], args.service_port), flush=True)
     try:
@@ -245,8 +275,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        if MediaRestHandler.client is not None:
-            MediaRestHandler.client.close()
+        srv.close_media()
         srv.server_close()
     return 0
 

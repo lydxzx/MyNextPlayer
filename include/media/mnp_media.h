@@ -99,7 +99,7 @@ int mnp_media_set_current(MnpMediaList* list, int index);
 int mnp_media_next(MnpMediaList* list);
 int mnp_media_prev(MnpMediaList* list);
 
-/* 排序/移动/随机。保留"当前项身份"（按 URL 重新定位）；当前项不存在则置 -1。 */
+/* 排序/移动/随机。按下标身份保留当前项（重复 URL 也不串位）；当前项无效保持 -1。 */
 int mnp_media_move(MnpMediaList* list, int from, int to);
 int mnp_media_sort(MnpMediaList* list);
 int mnp_media_shuffle(MnpMediaList* list, unsigned int seed);

@@ -4,16 +4,19 @@
 // =====================================================================
 #include "media/mnp_media.h"
 
-#include "common/mnp_open_policy.h"   // Batch 63：URL 前缀表唯一出处（inputPathIsNetwork）
+#include "common/mnp_open_policy.h"   // URL 前缀表唯一出处（inputPathIsNetwork）
 #include "core/config/mnp_env.h"
 #include "util/log.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +28,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -67,6 +71,15 @@ bool writeFileAtomically(const std::string& path, Writer&& writer) {
     std::filesystem::path temp = target;
     temp += ".tmp." + tag;
 
+    #ifndef _WIN32
+    // 历史/列表文件可能保存带 query token 的完整 URL：临时文件从创建起就是
+    // 0600，rename 后目标天然保持属主读写权限，不留下先写后 chmod 的窗口。
+    {
+        const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) return false;
+        ::close(fd);
+    }
+#endif
     std::ofstream output(temp, std::ios::binary | std::ios::trunc);
     if (!output || !writer(output)) {
         output.close();
@@ -143,18 +156,19 @@ std::string base_name(const std::string& path) {
     return pos == std::string::npos ? path : path.substr(pos + 1);
 }
 
-// 排序/移动/随机后按 URL 找回当前项；找不到则置 -1。
-void restore_current(MnpMediaListImpl& im, const std::string& want) {
-    if (want.empty()) {
-        im.current = -1;
-        return;
+// 当前项身份由调用方按下标映射同步维护（move/sort/shuffle 都生成旧→新
+// 排列）；重复 URL 列表不能用 URL find_if 反查，否则会串到第一条同名项。
+bool parse_int_full(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end != '\0' || errno == ERANGE ||
+        v < INT_MIN || v > INT_MAX) {
+        return false;
     }
-    auto it = std::find_if(im.items.begin(), im.items.end(),
-                           [&](const MediaEntry& e) { return e.url == want; });
-    im.current = (it == im.items.end())
-                     ? -1
-                     : static_cast<int>(it - im.items.begin());
-    if (im.current < 0) im.position = 0.0;
+    out = static_cast<int>(v);
+    return true;
 }
 
 std::string trim_cr(std::string s) {
@@ -191,7 +205,7 @@ std::string trim_space(const std::string& s) {
 }
 
 // 单行条目本身就是网络/URL 地址时，不按"相对清单目录"解析。
-// Batch 63：与 mnp_open_policy.h::inputPathIsNetwork 同一份 10 前缀（http/https/
+// 与 mnp_open_policy.h::inputPathIsNetwork 同一份 10 前缀（http/https/
 // rtsp/rtp/udp/rtmp/rtmps/mms/mmst/mmsh，大小写不敏感）+ file://。
 // 旧表是手抄 7 前缀且大小写敏感：rtmp:// rtmps:// mmst:// mmsh:// 条目和大写
 // HTTP:// / RTSP:// 会被当相对路径拼上清单目录（build\rtmp://...），URL 直接坏掉；
@@ -440,14 +454,20 @@ int mnp_media_load_m3u(MnpMediaList* list, const char* path) {
 
         auto* im = impl_of(list);
         std::lock_guard<std::mutex> lk(im->mu);
-        int appended = 0;
-        for (auto& e : added) {
-            if (!e.url.empty()) {
-                im->items.push_back(std::move(e));
-                ++appended;
+        size_t valid = 0;
+        for (const auto& e : added) {
+            if (!e.url.empty()) ++valid;
+        }
+        if (valid > kPlaylistMaxEntries - im->items.size()) {
+            return MNP_MEDIA_ERR_LIMIT;   // 整体拒收，不改内存
+        }
+        if (valid > 0) {
+            im->items.reserve(im->items.size() + valid);
+            for (auto& e : added) {
+                if (!e.url.empty()) im->items.push_back(std::move(e));
             }
         }
-        return appended;
+        return static_cast<int>(valid);
 
     } catch (...) {
         return MNP_MEDIA_ERR_NOMEM;
@@ -484,14 +504,20 @@ int mnp_media_load_playlist_at(MnpMediaList* list, int index, const char* path) 
         if (index < 0 || index > static_cast<int>(im->items.size())) {
             return MNP_MEDIA_ERR_RANGE;
         }
-        int n = 0;
-        auto it = im->items.begin() + index;
+        std::vector<MediaEntry> valid;
+        valid.reserve(added.size());
         for (auto& e : added) {
-            if (e.url.empty()) continue;
-            it = im->items.insert(it, std::move(e)) + 1;
-            ++n;
+            if (!e.url.empty()) valid.push_back(std::move(e));
         }
-        if (n > 0 && im->current >= 0 && index <= im->current) {
+        const int n = static_cast<int>(valid.size());
+        if (n == 0) return 0;
+        if (static_cast<size_t>(n) > kPlaylistMaxEntries - im->items.size()) {
+            return MNP_MEDIA_ERR_LIMIT;   // 整体拒收，不改内存
+        }
+        im->items.insert(im->items.begin() + index,
+                         std::make_move_iterator(valid.begin()),
+                         std::make_move_iterator(valid.end()));
+        if (im->current >= 0 && index <= im->current) {
             im->current += n;   // 保持当前项身份
         }
         return n;
@@ -621,9 +647,6 @@ int mnp_media_next(MnpMediaList* list) {
     std::lock_guard<std::mutex> lk(im->mu);
     const int n = static_cast<int>(im->items.size());
     if (n == 0) return -1;
-    if (im->repeat == MNP_MEDIA_REPEAT_ONE && im->current >= 0) {
-        return im->current;
-    }
     if (im->current < 0) {
         im->current = 0;
         im->position = 0.0;
@@ -648,9 +671,6 @@ int mnp_media_prev(MnpMediaList* list) {
     std::lock_guard<std::mutex> lk(im->mu);
     const int n = static_cast<int>(im->items.size());
     if (n == 0) return -1;
-    if (im->repeat == MNP_MEDIA_REPEAT_ONE && im->current >= 0) {
-        return im->current;
-    }
     if (im->current < 0) {
         im->current = n - 1;
         im->position = 0.0;
@@ -679,12 +699,21 @@ int mnp_media_move(MnpMediaList* list, int from, int to) {
             return MNP_MEDIA_ERR_RANGE;
         }
         if (from == to) return MNP_MEDIA_OK;
-        const std::string cur =
-            im->current >= 0 ? im->items[im->current].url : std::string();
+        // 当前项身份按下标精确换算：重复 URL 用字符串查找会指到第一条同名项。
+        const int old_cur = im->current;
         MediaEntry item = im->items[from];
         im->items.erase(im->items.begin() + from);
         im->items.insert(im->items.begin() + to, std::move(item));
-        restore_current(*im, cur);
+        if (old_cur >= 0) {
+            if (old_cur == from) {
+                im->current = to;
+            } else {
+                int c = old_cur;
+                if (from < old_cur) --c;   // 删除前移一位
+                if (to <= c) ++c;          // 插入点在其前再后移一位
+                im->current = c;
+            }
+        }
         return MNP_MEDIA_OK;
 
     } catch (...) {
@@ -697,13 +726,25 @@ int mnp_media_sort(MnpMediaList* list) {
         if (!list) return MNP_MEDIA_ERR_INVALID;
         auto* im = impl_of(list);
         std::lock_guard<std::mutex> lk(im->mu);
-        const std::string cur =
-            im->current >= 0 ? im->items[im->current].url : std::string();
-        std::sort(im->items.begin(), im->items.end(),
-                  [](const MediaEntry& a, const MediaEntry& b) {
-                      return a.url < b.url;
-                  });
-        restore_current(*im, cur);
+        const int old_cur = im->current;
+        const size_t n = im->items.size();
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) {
+                             return im->items[a].url < im->items[b].url;
+                         });
+        std::vector<MediaEntry> next_items;
+        next_items.reserve(n);
+        std::vector<int> new_pos(n, -1);
+        for (size_t i = 0; i < n; ++i) {
+            new_pos[order[i]] = static_cast<int>(i);
+            next_items.push_back(std::move(im->items[order[i]]));
+        }
+        im->items.swap(next_items);
+        if (old_cur >= 0 && static_cast<size_t>(old_cur) < n) {
+            im->current = new_pos[static_cast<size_t>(old_cur)];
+        }
         return MNP_MEDIA_OK;
 
     } catch (...) {
@@ -716,11 +757,23 @@ int mnp_media_shuffle(MnpMediaList* list, unsigned int seed) {
         if (!list) return MNP_MEDIA_ERR_INVALID;
         auto* im = impl_of(list);
         std::lock_guard<std::mutex> lk(im->mu);
-        const std::string cur =
-            im->current >= 0 ? im->items[im->current].url : std::string();
+        const int old_cur = im->current;
+        const size_t n = im->items.size();
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i) order[i] = i;
         std::mt19937 rng(seed);
-        std::shuffle(im->items.begin(), im->items.end(), rng);
-        restore_current(*im, cur);
+        std::shuffle(order.begin(), order.end(), rng);
+        std::vector<MediaEntry> next_items;
+        next_items.reserve(n);
+        std::vector<int> new_pos(n, -1);
+        for (size_t i = 0; i < n; ++i) {
+            new_pos[order[i]] = static_cast<int>(i);
+            next_items.push_back(std::move(im->items[order[i]]));
+        }
+        im->items.swap(next_items);
+        if (old_cur >= 0 && static_cast<size_t>(old_cur) < n) {
+            im->current = new_pos[static_cast<size_t>(old_cur)];
+        }
         return MNP_MEDIA_OK;
 
     } catch (...) {
@@ -804,10 +857,15 @@ int mnp_media_save(MnpMediaList* list, const char* path) {
 int mnp_media_load(MnpMediaList* list, const char* path) {
     try {
         if (!list || !path || !path[0]) return MNP_MEDIA_ERR_INVALID;
-        std::ifstream f(pathFromUtf8(path), std::ios::binary);
+        const std::filesystem::path file_path = pathFromUtf8(path);
+        std::error_code ec;
+        const std::uintmax_t fbytes = std::filesystem::file_size(file_path, ec);
+        if (!ec && fbytes > kPlaylistMaxBytes) return MNP_MEDIA_ERR_LIMIT;
+        std::ifstream f(file_path, std::ios::binary);
         if (!f) return MNP_MEDIA_ERR_IO;
         std::string header;
         std::getline(f, header);
+        if (header.size() > kPlaylistMaxLineBytes) return MNP_MEDIA_ERR_LIMIT;
         header = trim_cr(header);
         const bool v2 = (header == "MNP_MEDIA_V2");
         if (!v2 && header != "MNP_MEDIA_V1") {
@@ -817,6 +875,10 @@ int mnp_media_load(MnpMediaList* list, const char* path) {
         if (!std::getline(f, cur_line) || !std::getline(f, pos_line)) {
             return MNP_MEDIA_ERR_STATE;
         }
+        if (cur_line.size() > kPlaylistMaxLineBytes ||
+            pos_line.size() > kPlaylistMaxLineBytes) {
+            return MNP_MEDIA_ERR_LIMIT;
+        }
         cur_line = trim_cr(cur_line);
         pos_line = trim_cr(pos_line);
         if (cur_line.rfind("current=", 0) != 0 || pos_line.rfind("position=", 0) != 0) {
@@ -824,27 +886,37 @@ int mnp_media_load(MnpMediaList* list, const char* path) {
         }
         int current = -1;
         double pos = 0.0;
-        try {
-            current = std::stoi(cur_line.substr(8));
-            pos = std::stod(pos_line.substr(9));
-        } catch (...) {
+        // 完整串数字校验：拒绝 current=1garbage / position=3.25xyz 这类脏后缀。
+        if (!parse_int_full(cur_line.substr(8), current)) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        if (!parse_history_position(pos_line.substr(9), pos)) {
             return MNP_MEDIA_ERR_STATE;
         }
         std::vector<MediaEntry> items;
         std::string line;
         while (std::getline(f, line)) {
+            if (line.size() > kPlaylistMaxLineBytes) return MNP_MEDIA_ERR_LIMIT;
             line = trim_cr(line);
             if (!v2) {
-                if (!line.empty()) items.push_back({line, {}});
+                if (!line.empty()) {
+                    if (items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_LIMIT;
+                    items.push_back({line, {}});
+                }
                 continue;
             }
             // V2 成对：URL 行 + 标题行。URL 行为空时也要把成对标题行读掉，
             // 否则标题行被当成下一条 URL、后续条目整体串位；成对标题缺失即文件结束。
             std::string title;
             if (!std::getline(f, title)) break;
+            if (title.size() > kPlaylistMaxLineBytes) return MNP_MEDIA_ERR_LIMIT;
             title = trim_cr(title);
-            if (!line.empty()) items.push_back({line, title});
+            if (!line.empty()) {
+                if (items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_LIMIT;
+                items.push_back({line, title});
+            }
         }
+        if (!f.eof() && f.fail()) return MNP_MEDIA_ERR_IO;
         if (current < 0 || current >= static_cast<int>(items.size())) {
             current = -1;
         }
@@ -909,36 +981,26 @@ int mnp_media_history_set(MnpMediaHistory* h, const char* url,
             return MNP_MEDIA_ERR_STATE;
         }
         auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
-        std::string path;
         const double pos = seconds > 0.0 ? seconds : 0.0;
-        {
-            std::lock_guard<std::mutex> lk(im->mu);
-            im->url = url;
-            im->pos = pos;
-            path = im->path;
-        }
+        // 内存更新与落盘放入同一把锁：否则并发 set/clear 可能让旧快照后写完，
+        // 把已删除的历史文件重新“复活”。
+        std::lock_guard<std::mutex> lk(im->mu);
+        im->url = u;
+        im->pos = pos;
         // 测试/门禁进程禁止落盘（与 stopSessionRuntime 的开关同义）：历史存的是
         // 带查询串的完整地址，e2e 每开一个流就会把它写进真实历史文件。内存态
         // 照旧更新，进程内 get 语义不变，只有"跨进程重开"看不到。
         if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
-        // 写盘在锁外：原子写是磁盘 I/O，持 mu 会把并发的 history_get
-        // 卡到写完为止（磁盘慢时表现为整段卡顿）。快照 pos/url 后写。
+        const std::string path = im->path;
         const bool ok = writeFileAtomically(path, [&](std::ostream& f) {
             f << "MNP_HISTORY_V1\n";
             char pbuf[64];
             std::snprintf(pbuf, sizeof(pbuf), "%.6f", pos);
             f << pbuf << "\n";
-            f << url << "\n";
+            f << u << "\n";
             return static_cast<bool>(f);
         });
-        if (!ok) return MNP_MEDIA_ERR_IO;
-    #ifndef _WIN32
-        // 历史里存的是带查询串的完整地址：文件只给属主读写。
-        if (chmod(path.c_str(), 0600) != 0) {
-            MNP_LOGW_ERR("Media", "history chmod 0600 failed path=%s", path.c_str());
-        }
-    #endif
-        return MNP_MEDIA_OK;
+        return ok ? MNP_MEDIA_OK : MNP_MEDIA_ERR_IO;
 
     } catch (...) {
         return MNP_MEDIA_ERR_NOMEM;
@@ -962,16 +1024,12 @@ int mnp_media_history_clear(MnpMediaHistory* h) {
     try {
         if (!h) return MNP_MEDIA_ERR_INVALID;
         auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
-        std::string path;
-        {
-            std::lock_guard<std::mutex> lk(im->mu);
-            im->url.clear();
-            im->pos = 0.0;
-            path = im->path;
-        }
-        // 文件删除同样移到锁外，与 set 的"锁内只碰内存"一致。
+        std::lock_guard<std::mutex> lk(im->mu);
+        im->url.clear();
+        im->pos = 0.0;
+        // 与 history_set 同锁串行：clear 不会被并发旧快照写盘复活。
         std::error_code ec;
-        std::filesystem::remove(pathFromUtf8(path), ec);
+        std::filesystem::remove(pathFromUtf8(im->path), ec);
         if (ec && ec != std::errc::no_such_file_or_directory) {
             return MNP_MEDIA_ERR_IO;
         }
@@ -1040,7 +1098,20 @@ int mnp_media_coordinator_on_eof(MnpMediaCoordinator* c) {
     try {
         auto* im = reinterpret_cast<MnpMediaCoordinatorImpl*>(c);
         if (!im || !im->list || !im->play) return MNP_MEDIA_ERR_INVALID;
-        const int idx = mnp_media_next(im->list);
+        // repeat=ONE 的单曲重播只在 EOF 入口处理：显式 next/prev 始终按列表
+        // 顺序/循环规则切歌；重播必须把 position 归零。
+        int idx = -1;
+        {
+            auto* list_im = impl_of(im->list);
+            std::lock_guard<std::mutex> lk(list_im->mu);
+            const int n = static_cast<int>(list_im->items.size());
+            if (list_im->repeat == MNP_MEDIA_REPEAT_ONE &&
+                list_im->current >= 0 && list_im->current < n) {
+                list_im->position = 0.0;
+                idx = list_im->current;
+            }
+        }
+        if (idx < 0) idx = mnp_media_next(im->list);
         if (idx < 0) return 0;  // 已到末尾：内核保持 EOF 状态
         if (coord_play_index(im, idx) != 0) return MNP_MEDIA_ERR_STATE;
         return 1;

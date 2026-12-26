@@ -54,7 +54,7 @@ else()
     # 传递依赖（expat/zlib/png/brotli/lzma）也走同一前缀，避免混用系统旧版
     link_directories("${MNP_DEPS_PREFIX}/lib")
 
-    # ---- 依赖存在性自检（Batch 29）----
+    # ---- 依赖存在性自检----
     # 以前缺件要等链接期才报 `cannot find -lass` / undefined reference，信息晚且难追；
     # 在这里配置期直接点名缺哪个文件、该跑什么。只查本文件自己声明的 5 个主库。
     if(NOT CMAKE_SCRIPT_MODE_FILE)

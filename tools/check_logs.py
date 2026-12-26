@@ -46,6 +46,13 @@ ENDL_CALL = re.compile(r"\b(cout|cerr|clog|printf|fprintf|puts|LOG_)\b")
 # 但历史存量较大，先挡住"新增"，再分批迁移。
 BARE_CALL = re.compile(r"\b(printf|fprintf|vprintf|vfprintf|std::cout|std::cerr|std::clog|puts|fputs)\b")
 SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp"}
+# 合并原因写法（如 refused/timeout、timeout/refused）：故障原因必须给确定
+# 值，禁止用斜杠把两个候选原因并成一个。只拦截原因词表内的组合，避免误伤
+# 正常的类型/单位写法（audio/pulse、bytes/s 等）。
+_REASON_WORD = (r"(?:refused|timeout|failed|failure|denied|busy|reset|eof|"
+                r"unreachable|closed|aborted|unsupported)")
+MERGED_REASON = re.compile(
+    rf"\b{_REASON_WORD}/{_REASON_WORD}\b", re.IGNORECASE)
 
 
 def strip_comments(src: str) -> str:
@@ -158,6 +165,9 @@ def check_file(rel: str, src: str):
             lit_bad.append((rel, stage, lit.strip(), line))
             continue                     # 同一个字面量只报一条阶段违规
         s = lit.strip()
+        if MERGED_REASON.search(lit):
+            lit_bad.append((rel, "log.merged_reason", lit.strip(), line))
+            continue
         if s.startswith("["):
             if TWO_PREFIX.match(s):
                 lit_bad.append((rel, "tag.multi", lit.strip(), line)); continue
@@ -346,6 +356,11 @@ def selftest() -> int:
         # 宏标签参数同样要校验（旧检查完全看不见）
         ('MNP_LOGD_OUT("VIDEO SYNC", "x\\n");', True),
         ('MNP_LOGD_OUT("Sync", "x\\n");', False),
+        # 合并原因写法必须判负；正常类型/单位斜杠不得误伤
+        ('printf("[Net] net.connect state=failed reason=refused/timeout\\n");', True),
+        ('printf("[Net] net.connect state=failed reason=timeout/refused\\n");', True),
+        ('printf("[Net] net.connect mime=audio/pulse bytes/s=100\\n");', False),
+        ('// reason=refused/timeout 注释不检查\nprintf("[Net] net.connect reason=refused\\n");', False),
     ]
     bad = 0
     for src, expect in cases:

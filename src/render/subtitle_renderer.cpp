@@ -11,7 +11,14 @@
 #include <cstring>
 #include <cstdlib>
 #include <cmath>
+#include <cctype>
 #include <chrono>
+#include <limits>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <iconv.h>
+#endif
 #include "core/config/config.h"  // 样式覆盖 config 兜底
 #include "core/embedded_font.h"  // 图标字形兜底字体（构建期内嵌，不读外部 .ttf）
 
@@ -226,19 +233,266 @@ bool SubtitleRenderer::doEnsureInitialized() {
 // ===================================================================
 namespace {
 
-// 去除 SRT 文本里的 HTML 标签（<i>/<b>/<font ...> 等），保留纯文本
-std::string stripSrtTags(const std::string& in) {
-    std::string out;
-    out.reserve(in.size());
-    bool in_tag = false;
-    for (char c : in) {
-        if (c == '<') {
-            in_tag = true;
-        } else if (c == '>') {
-            in_tag = false;
-        } else if (!in_tag) {
-            out += c;
+static bool isValidUtf8(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = (unsigned char)s[i];
+        size_t n = 0;
+        if (c < 0x80) n = 1;
+        else if ((c & 0xE0) == 0xC0) n = 2;
+        else if ((c & 0xF0) == 0xE0) n = 3;
+        else if ((c & 0xF8) == 0xF0) n = 4;
+        else return false;
+        if (i + n > s.size()) return false;
+        for (size_t k = 1; k < n; ++k) {
+            if (((unsigned char)s[i + k] & 0xC0) != 0x80) return false;
         }
+        i += n;
+    }
+    return true;
+}
+
+static void appendUtf8(std::string& out, unsigned cp);
+static std::string utf16ToUtf8(const std::string& raw, bool little_endian) {
+    std::string out;
+    out.reserve(raw.size());
+    const size_t n = raw.size() / 2;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char b0 = (unsigned char)raw[i * 2];
+        const unsigned char b1 = (unsigned char)raw[i * 2 + 1];
+        unsigned u = little_endian ? (unsigned)b0 | ((unsigned)b1 << 8)
+                                   : ((unsigned)b0 << 8) | (unsigned)b1;
+        if (u >= 0xD800 && u <= 0xDBFF) {
+            if (i + 1 < n) {
+                const unsigned char c0 = (unsigned char)raw[(i + 1) * 2];
+                const unsigned char c1 = (unsigned char)raw[(i + 1) * 2 + 1];
+                const unsigned lo = little_endian ? (unsigned)c0 | ((unsigned)c1 << 8)
+                                                  : ((unsigned)c0 << 8) | (unsigned)c1;
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                    ++i;
+                } else {
+                    u = 0xFFFD;
+                }
+            } else {
+                u = 0xFFFD;
+            }
+        } else if (u >= 0xDC00 && u <= 0xDFFF) {
+            u = 0xFFFD;
+        }
+        appendUtf8(out, u);
+    }
+    return out;
+}
+
+// 外挂字幕统一转成 UTF-8：识别 UTF-8/UTF-16 BOM；无 BOM 的非 UTF-8 字节按
+// 系统 ANSI 代码页（Windows CP_ACP / Linux GB18030）转码，失败时原样尝试。
+static std::string normalizeSubtitleEncoding(const std::string& raw) {
+    if (raw.size() >= 3 &&
+        (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
+        (unsigned char)raw[2] == 0xBF) {
+        return raw.substr(3);
+    }
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        return utf16ToUtf8(raw.substr(2), true);
+    }
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFE && (unsigned char)raw[1] == 0xFF) {
+        return utf16ToUtf8(raw.substr(2), false);
+    }
+    if (isValidUtf8(raw)) return raw;
+#ifdef _WIN32
+    const int wn = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wn <= 0) return raw;
+    std::wstring wide((size_t)wn, L'\0');
+    if (MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), &wide[0], wn) <= 0) {
+        return raw;
+    }
+    const int un = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wn, nullptr, 0, nullptr, nullptr);
+    if (un <= 0) return raw;
+    std::string out((size_t)un, '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), wn, &out[0], un, nullptr, nullptr) <= 0) {
+        return raw;
+    }
+    return out;
+#else
+    iconv_t cd = iconv_open("UTF-8", "GB18030");
+    if (cd == (iconv_t)-1) return raw;
+    std::string out(raw.size() * 4 + 16, '\0');
+    char* in = const_cast<char*>(raw.data());
+    size_t inleft = raw.size();
+    char* outp = &out[0];
+    size_t outleft = out.size();
+    const size_t rc = iconv(cd, &in, &inleft, &outp, &outleft);
+    iconv_close(cd);
+    if (rc == (size_t)-1) return raw;
+    out.resize(out.size() - outleft);
+    return out;
+#endif
+}
+
+// 去除/映射 SRT 文本里的 HTML 标签，保留普通文本里的“< >”字符。
+static void appendAssLiteral(std::string& out, const std::string& text) {
+    for (char ch : text) {
+        if (ch == '{' || ch == '}') {
+            out += '\\';
+        }
+        out += ch;
+    }
+}
+
+static void appendUtf8(std::string& out, unsigned cp) {
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        out += "\xEF\xBF\xBD";
+        return;
+    }
+    if (cp < 0x80) {
+        out += (char)cp;
+    } else if (cp < 0x800) {
+        out += (char)(0xC0 | (cp >> 6));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += (char)(0xE0 | (cp >> 12));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else {
+        out += (char)(0xF0 | (cp >> 18));
+        out += (char)(0x80 | ((cp >> 12) & 0x3F));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    }
+}
+
+static bool decodeHtmlEntity(const std::string& s, size_t amp, size_t* consumed,
+                             std::string* out) {
+    const size_t semi = s.find(';', amp + 1);
+    if (semi == std::string::npos || semi - amp > 12) return false;
+    const std::string body = s.substr(amp + 1, semi - amp - 1);
+    if (body.empty()) return false;
+    std::string decoded;
+    if (body == "amp") decoded = "&";
+    else if (body == "lt") decoded = "<";
+    else if (body == "gt") decoded = ">";
+    else if (body == "quot") decoded = "\"";
+    else if (body == "apos") decoded = "'";
+    else if (body == "nbsp") decoded = " ";
+    else if (body[0] == '#') {
+        bool hex = body.size() > 2 && (body[1] == 'x' || body[1] == 'X');
+        const size_t pos = hex ? 2 : 1;
+        if (pos >= body.size()) return false;
+        unsigned long cp = 0;
+        for (size_t i = pos; i < body.size(); ++i) {
+            const unsigned char c = (unsigned char)body[i];
+            unsigned d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (hex && c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (hex && c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            else return false;
+            cp = cp * (hex ? 16u : 10u) + d;
+            if (cp > 0x10FFFF) cp = 0x110000;
+        }
+        appendUtf8(decoded, (unsigned)cp);
+    } else {
+        return false;
+    }
+    appendAssLiteral(*out, decoded);
+    *consumed = semi - amp + 1;
+    return true;
+}
+
+static std::string lowerAscii(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+static std::string sanitizeSrtText(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 16);
+    size_t i = 0;
+    while (i < in.size()) {
+        const char c = in[i];
+        if (c == '<') {
+            const size_t gt = in.find('>', i + 1);
+            // 标签名必须紧跟 '<'（可选 '/'），像 "a < b > c" 这种比较符是正文。
+            if (gt != std::string::npos && i + 1 < in.size() &&
+                (std::isalpha((unsigned char)in[i + 1]) || in[i + 1] == '/')) {
+                const std::string tag = in.substr(i + 1, gt - i - 1);
+                size_t p = 0;
+                bool closing = false;
+                if (p < tag.size() && tag[p] == '/') { closing = true; ++p; }
+                const size_t ns = p;
+                while (p < tag.size() && std::isalpha((unsigned char)tag[p])) ++p;
+                const std::string name = lowerAscii(tag.substr(ns, p - ns));
+                if (!name.empty() &&
+                    (p == tag.size() || std::isspace((unsigned char)tag[p]) || tag[p] == '/')) {
+                    if (name == "b" || name == "i" || name == "u") {
+                        out += "{\\";
+                        out += name;
+                        out += closing ? "0}" : "1}";
+                    } else if (name == "br") {
+                        out += "\\N";
+                    } else if (name == "font") {
+                        if (closing) {
+                            out += "{\\r}";
+                        } else {
+                            const std::string lt = lowerAscii(tag);
+                            size_t cp = lt.find("color");
+                            bool mapped = false;
+                            while (!mapped && cp != std::string::npos) {
+                                size_t q = cp + 5;
+                                while (q < tag.size() && std::isspace((unsigned char)tag[q])) ++q;
+                                if (q < tag.size() && tag[q] == '=') {
+                                    ++q;
+                                    while (q < tag.size() && std::isspace((unsigned char)tag[q])) ++q;
+                                    if (q < tag.size() && (tag[q] == '"' || tag[q] == '\'')) ++q;
+                                    if (q + 6 < tag.size() + 1 && tag[q] == '#') {
+                                        auto hexv = [](char h) -> int {
+                                            if (h >= '0' && h <= '9') return h - '0';
+                                            if (h >= 'a' && h <= 'f') return 10 + h - 'a';
+                                            if (h >= 'A' && h <= 'F') return 10 + h - 'A';
+                                            return -1;
+                                        };
+                                        int v[6];
+                                        bool ok = q + 7 <= tag.size();
+                                        for (int k = 0; ok && k < 6; ++k) {
+                                            v[k] = hexv(tag[q + 1 + k]);
+                                            if (v[k] < 0) ok = false;
+                                        }
+                                        if (ok) {
+                                            const int r = v[0] * 16 + v[1];
+                                            const int g = v[2] * 16 + v[3];
+                                            const int b = v[4] * 16 + v[5];
+                                            char buf[32];
+                                            snprintf(buf, sizeof(buf), "{\\c&H%02X%02X%02X&}", b, g, r);
+                                            out += buf;
+                                            mapped = true;
+                                        }
+                                    }
+                                }
+                                cp = lt.find("color", cp + 5);
+                            }
+                        }
+                    }
+                    // 其它成对/未知 HTML 标签只去掉标签本身，保留后面的正文。
+                    i = gt + 1;
+                    continue;
+                }
+            }
+            out += '<';
+            ++i;
+            continue;
+        }
+        if (c == '&') {
+            size_t consumed = 0;
+            if (decodeHtmlEntity(in, i, &consumed, &out)) {
+                i += consumed;
+                continue;
+            }
+        }
+        if (c == '{' || c == '}') {
+            out += '\\';
+        }
+        out += c;
+        ++i;
     }
     return out;
 }
@@ -262,22 +516,51 @@ std::string trimLine(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-// "00:00:01,000" 或 "00:00:01.000" → ASS 的 "0:00:01.00"（厘秒）
-// 必须先试 4 字段（含毫秒）格式：旧写法用 `>= 3` 判成功，圆点毫秒样本
-// 首个 sscanf 读到秒即返回 3 短路，`.500` 的毫秒被丢成 0（时间提前最多 999ms）。
-// 仅当两种 4 字段格式都失败时，才退回旧的"无毫秒 H:M:S"口径（ms=0）。
-std::string srtTimeToAss(const std::string& t) {
-    int h = 0, m = 0, s = 0, ms = 0;
-    int n = sscanf(t.c_str(), "%d:%d:%d,%d", &h, &m, &s, &ms);
-    if (n < 4) {
-        n = sscanf(t.c_str(), "%d:%d:%d.%d", &h, &m, &s, &ms);
+static bool parseSrtDigits(const std::string& s, size_t& pos, size_t min_digits,
+                           size_t max_digits, long long* out) {
+    const size_t start = pos;
+    long long v = 0;
+    while (pos < s.size() && std::isdigit((unsigned char)s[pos]) &&
+           pos - start < max_digits) {
+        v = v * 10 + (s[pos] - '0');
+        ++pos;
     }
-    if (n >= 3) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d:%02d:%02d.%02d", h, m, s, ms / 10);
-        return buf;
-    }
-    return "0:00:00.00";
+    const size_t n = pos - start;
+    if (n < min_digits || n > max_digits) return false;
+    *out = v;
+    return true;
+}
+
+// 严格解析 SRT 时间码 HH:MM:SS,mmm（或 .mmm）→ 毫秒；失败返回 false。
+static bool srtTimeToMs(const std::string& raw, long long* out_ms) {
+    const std::string t = trimLine(raw);
+    if (t.empty() || !std::isdigit((unsigned char)t[0])) return false;
+    size_t p = 0;
+    long long h = 0, m = 0, s = 0, ms = 0;
+    if (!parseSrtDigits(t, p, 1, 6, &h)) return false;
+    if (p >= t.size() || t[p++] != ':') return false;
+    if (!parseSrtDigits(t, p, 2, 2, &m)) return false;
+    if (p >= t.size() || t[p++] != ':') return false;
+    if (!parseSrtDigits(t, p, 2, 2, &s)) return false;
+    if (p >= t.size() || (t[p] != ',' && t[p] != '.')) return false;
+    ++p;
+    if (!parseSrtDigits(t, p, 3, 3, &ms)) return false;
+    if (p != t.size()) return false;
+    if (m < 0 || m >= 60 || s < 0 || s >= 60 || ms < 0 || ms >= 1000) return false;
+    *out_ms = ((h * 60 + m) * 60 + s) * 1000 + ms;
+    return true;
+}
+
+static std::string assTimeFromMs(long long total_ms) {
+    if (total_ms < 0) total_ms = 0;
+    const long long cs = total_ms / 10;
+    const long long h = cs / 360000;
+    const long long m = (cs / 6000) % 60;
+    const long long s = (cs / 100) % 60;
+    const long long c = cs % 100;
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld.%02lld", h, m, s, c);
+    return buf;
 }
 
 // 判断是否是 SRT 时间码行（含 "-->"）
@@ -285,7 +568,8 @@ bool isSrtTimeLine(const std::string& line) {
     return line.find("-->") != std::string::npos;
 }
 
-std::string srtToAss(const std::string& srt) {
+std::string srtToAss(const std::string& srt_input) {
+    const std::string srt = normalizeSubtitleEncoding(srt_input);
     std::istringstream ss(srt);
     std::string line;
     std::vector<std::string> lines;
@@ -296,6 +580,7 @@ std::string srtToAss(const std::string& srt) {
     std::string events;
     size_t i = 0;
     int converted = 0;
+    int skipped = 0;
     while (i < lines.size()) {
         std::string l = trimLine(lines[i]);
         // 跳过序号行与空行，找时间码行
@@ -307,6 +592,9 @@ std::string srtToAss(const std::string& srt) {
         size_t arrow = l.find("-->");
         std::string start = trimLine(l.substr(0, arrow));
         std::string end = trimLine(l.substr(arrow + 3));
+        // 时间码后可能跟显示坐标/设置，严格时间部分只取箭头后的第一个空白前 token
+        const size_t end_sp = end.find_first_of(" \t");
+        if (end_sp != std::string::npos) end = end.substr(0, end_sp);
         ++i;
         // 收集文本行（直到空行或下一条时间码）
         std::vector<std::string> text_lines;
@@ -321,19 +609,29 @@ std::string srtToAss(const std::string& srt) {
         if (text_lines.empty()) {
             continue;
         }
+        long long start_ms = 0, end_ms = 0;
+        if (!srtTimeToMs(start, &start_ms) || !srtTimeToMs(end, &end_ms) ||
+            end_ms < start_ms) {
+            ++skipped;
+            continue;
+        }
         // 合并多行文本：ASS 用 \N 表示换行
         std::string text;
         for (size_t k = 0; k < text_lines.size(); ++k) {
             if (k > 0) {
                 text += "\\N";
             }
-            text += stripSrtTags(text_lines[k]);
+            text += sanitizeSrtText(text_lines[k]);
         }
-        events += "Dialogue: 0," + srtTimeToAss(start) + "," + srtTimeToAss(end) +
+        events += "Dialogue: 0," + assTimeFromMs(start_ms) + "," + assTimeFromMs(end_ms) +
                   ",Default,,0,0,0,," + text + "\n";
         ++converted;
     }
 
+    if (skipped > 0) {
+        MNP_LOGD_OUT("Subtitle", "srt.cue_skipped invalid=%d converted=%d", skipped,
+                     converted);
+    }
     if (converted == 0) {
         return "";
     }
@@ -458,6 +756,16 @@ void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
             has_outline = true;
         }
     }
+    if (has_outline) {
+        if (!std::isfinite(outline)) {
+            MNP_LOGW_ERR("Subtitle", "style.outline_invalid action=reset value=nan");
+            outline = 0.0;
+        } else if (outline < 0.0 || outline > 10.0) {
+            const double clamped = outline < 0.0 ? 0.0 : 10.0;
+            MNP_LOGW_ERR("Subtitle", "style.outline_clamped value=%f bound=0,10", outline);
+            outline = clamped;
+        }
+    }
 
     uint32_t color_ass = 0;
     const bool has_font = !font.empty();
@@ -483,7 +791,7 @@ void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
         if (has_color) {
             st->PrimaryColour = color_ass;
         }
-        if (has_outline && outline >= 0.0) {
+        if (has_outline) {
             st->Outline = outline;
             st->BorderStyle = 1;  // 描边+阴影模式（覆盖观感一致）
         }
@@ -533,7 +841,7 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
     file.seekg(0, std::ios::beg);
     std::stringstream buffer;
     buffer << file.rdbuf();
-    std::string content = buffer.str();
+    std::string content = normalizeSubtitleEncoding(buffer.str());
     file.close();
 
     if (content.empty()) {
@@ -541,40 +849,37 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
         return false;
     }
 
-    // 释放旧的字幕轨道（如果存在）
-    if (subtitle_track_) {
-        ass_free_track(subtitle_track_);
-        subtitle_track_ = nullptr;
-    }
-
-    // 解析字幕内容（libass 自动检测格式：ASS/SSA；SRT 由内置转换器转 ASS）
-    subtitle_track_ = ass_read_memory(ass_library_,
+    // 先解析到临时轨道：任何失败都保留旧轨与当前激活状态，全部成功后再替换。
+    ASS_Track* new_track = ass_read_memory(ass_library_,
                                   const_cast<char*>(content.c_str()),
                                   content.size(),
-                                  "UTF-8");  // 指定编码
-
-    if (!subtitle_track_) {
+                                  "UTF-8");
+    if (!new_track) {
         // SRT 回退：捆绑 libass 缺 SubRip 解析器（既有 bug），
         // 自行转成最小 ASS 后重试
         std::string converted = srtToAssText(content);
         if (!converted.empty()) {
             MNP_LOGD_STREAM_OUT("Subtitle", "SRT detected, converted to ASS ("
                       << converted.size() << " bytes)");
-            subtitle_track_ = ass_read_memory(ass_library_,
-                                          const_cast<char*>(converted.c_str()),
-                                          converted.size(),
-                                          "UTF-8");
+            new_track = ass_read_memory(ass_library_,
+                                        const_cast<char*>(converted.c_str()),
+                                        converted.size(),
+                                        "UTF-8");
         }
     }
 
-    if (!subtitle_track_) {
+    if (!new_track) {
         MNP_LOGE_ERR("Subtitle", "subtitle.parse_failed");
         return false;
     }
 
     // 样式覆盖（config/env）：SRT 转换轨道与原生 ASS/SSA 轨道统一走此路径
-    applyStyleOverrides(subtitle_track_);
+    applyStyleOverrides(new_track);
 
+    if (subtitle_track_) {
+        ass_free_track(subtitle_track_);
+    }
+    subtitle_track_ = new_track;
     subtitle_active_ = index;
     subtitle_active_valid_ = true;
     subtitles_visible_ = true;
@@ -616,6 +921,17 @@ bool SubtitleRenderer::loadSubtitleFile(const std::string& filepath) {
         return false;
     }
     return activateSubtitleFile(index);
+}
+
+bool SubtitleRenderer::activateSubtitleIndex(int index) {
+    if (index < 0) {
+        disableSubtitle();
+        return true;
+    }
+    if (static_cast<size_t>(index) >= subtitle_files_.size()) {
+        return false;
+    }
+    return activateSubtitleFile(static_cast<size_t>(index));
 }
 
 // 循环切换外挂字幕（T 键）

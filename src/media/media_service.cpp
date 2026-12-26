@@ -112,15 +112,18 @@ std::string escapeField(const std::string& s) {
 struct Session {
     MnpMediaList* list = nullptr;
     std::string state_path;
+    bool dirty = false;   // 仅在真正变更后落盘；只读请求/断连不重写状态文件
 };
 
-void persist(const Session& s) {
-    if (s.state_path.empty()) return;
+void persist(Session& s) {
+    if (s.state_path.empty() || !s.dirty) return;
     int rc = mnp_media_save(s.list, s.state_path.c_str());
     if (rc != MNP_MEDIA_OK) {
         MNP_LOGE_ERR("Media", "state.save_failed rc=%d path=%s", rc,
                      s.state_path.c_str());
+        return;
     }
+    s.dirty = false;
 }
 
 // 返回 false 表示客户端请求退出服务。
@@ -145,6 +148,7 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
         if (arg.empty()) { reply(fd, "ERR -1 empty url"); return true; }
         int idx = mnp_media_add(s.list, arg.c_str());
         if (idx < 0) { reply(fd, "ERR " + std::to_string(idx) + " add failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK " + std::to_string(idx));
     } else if (cmd == "ADD_TITLED") {
@@ -157,6 +161,7 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
         const std::string url = arg.substr(tab + 1);
         int idx = mnp_media_add_titled(s.list, url.c_str(), title.c_str());
         if (idx < 0) { reply(fd, "ERR " + std::to_string(idx) + " add failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK " + std::to_string(idx));
     } else if (cmd == "INSERT") {
@@ -170,16 +175,19 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
         if (url.empty()) { reply(fd, "ERR -1 empty url"); return true; }
         int rc = mnp_media_insert(s.list, (int)idx, url.c_str());
         if (rc < 0) { reply(fd, "ERR " + std::to_string(rc) + " insert failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK " + std::to_string(rc));
     } else if (cmd == "REMOVE") {
         long idx = 0; if (!intArg(&idx)) return true;
         int rc = mnp_media_remove(s.list, (int)idx);
         if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " remove failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK");
     } else if (cmd == "CLEAR") {
         int rc = mnp_media_clear(s.list);
+        if (rc == MNP_MEDIA_OK) s.dirty = true;
         persist(s);
         reply(fd, rc == MNP_MEDIA_OK ? "OK" : "ERR " + std::to_string(rc) + " clear failed");
     } else if (cmd == "COUNT") {
@@ -231,11 +239,12 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
         long idx = 0; if (!intArg(&idx)) return true;
         int rc = mnp_media_set_current(s.list, (int)idx);
         if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " set_current failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK");
     } else if (cmd == "NEXT" || cmd == "PREV") {
         int idx = (cmd == "NEXT") ? mnp_media_next(s.list) : mnp_media_prev(s.list);
-        if (idx >= 0) persist(s);
+        if (idx >= 0) { s.dirty = true; persist(s); }
         reply(fd, "OK " + std::to_string(idx));
     } else if (cmd == "MOVE") {
         const size_t sep = arg.find(' ');
@@ -247,11 +256,12 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
         }
         int rc = mnp_media_move(s.list, (int)from, (int)to);
         if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " move failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK");
     } else if (cmd == "SORT") {
         int rc = mnp_media_sort(s.list);
-        if (rc == MNP_MEDIA_OK) persist(s);
+        if (rc == MNP_MEDIA_OK) { s.dirty = true; persist(s); }
         reply(fd, rc == MNP_MEDIA_OK ? "OK" : "ERR " + std::to_string(rc) + " sort failed");
     } else if (cmd == "SHUFFLE") {
         long seed = (long)std::time(nullptr);
@@ -260,7 +270,7 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
             return true;
         }
         int rc = mnp_media_shuffle(s.list, (unsigned int)seed);
-        if (rc == MNP_MEDIA_OK) persist(s);
+        if (rc == MNP_MEDIA_OK) { s.dirty = true; persist(s); }
         reply(fd, rc == MNP_MEDIA_OK ? "OK" : "ERR " + std::to_string(rc) + " shuffle failed");
     } else if (cmd == "REPEAT") {
         if (arg.empty()) {
@@ -271,6 +281,7 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
         if (!parseInt(arg, &mode)) { reply(fd, "ERR -1 usage: REPEAT <0|1|2>"); return true; }
         int rc = mnp_media_set_repeat(s.list, (int)mode);
         if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " repeat failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK");
     } else if (cmd == "POSITION") {
@@ -283,6 +294,7 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
             if (!parseDouble(arg, &sec)) { reply(fd, "ERR -1 invalid position"); return true; }
             int rc = mnp_media_set_position(s.list, sec);
             if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " position failed"); return true; }
+            s.dirty = true;
             persist(s);
             reply(fd, "OK");
         }
@@ -295,12 +307,14 @@ bool handleLine(Session& s, int fd, const std::string& raw) {
         if (arg.empty()) { reply(fd, "ERR -1 no path"); return true; }
         int rc = mnp_media_load(s.list, arg.c_str());
         if (rc != MNP_MEDIA_OK) { reply(fd, "ERR " + std::to_string(rc) + " load failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK " + std::to_string(mnp_media_count(s.list)));
     } else if (cmd == "LOAD_M3U") {
         if (arg.empty()) { reply(fd, "ERR -1 no path"); return true; }
         int rc = mnp_media_load_m3u(s.list, arg.c_str());
         if (rc < 0) { reply(fd, "ERR " + std::to_string(rc) + " load_m3u failed"); return true; }
+        s.dirty = true;
         persist(s);
         reply(fd, "OK " + std::to_string(rc));
     } else if (cmd == "QUIT") {

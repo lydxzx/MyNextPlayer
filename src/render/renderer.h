@@ -98,7 +98,15 @@ namespace jishi { namespace render {
 
         // 【方案1】CUDA 零拷贝支持
         bool probeCudaInterop();            // load 阶段探测 CUDA-GL interop（GL 上下文当前）
-        bool cudaInteropBroken() const { return interop_broke_; }
+        // 是否仍有任一路径处于 interop 破裂状态（诊断/换源日志用）。
+        // 各后端破裂状态互相独立：某一路径判破不会连带另一路径立即判破。
+        bool cudaInteropBroken() const {
+            return cuda_health_.broke || vaapi_health_.broke ||
+                   d3d11_health_.broke || direct_health_.broke ||
+                   generic_health_.broke;
+        }
+        // 按帧像素格式查询对应路径是否破裂（管线降级判定用）
+        bool interopBrokenForFormat(int av_pix_format) const;
 #ifndef _WIN32
         // 【VAAPI 零拷贝】load 阶段探测 EGL dma-buf 导入能力（GL 上下文当前）。
         // 失败只表示"不支持"，解码器继续走同步 DtoH，不影响可播性。
@@ -111,7 +119,13 @@ namespace jishi { namespace render {
         // 一次瞬时失败（驱动抖动/显存压力）就让**整个进程余生**都走 CPU 回读，
         // 而 D3D11VA 的回读是 25~43ms/帧。只在 load() 复位（每片一次），
         // 不在帧内或 seek 时复位 ⇒ 不会出现单文件内的每帧重试风暴。
-        void resetInteropHealth() { interop_broke_ = false; hw_direct_broke_ = false; interop_fail_streak_ = 0; }
+        void resetInteropHealth() {
+            cuda_health_ = InteropHealth{};
+            vaapi_health_ = InteropHealth{};
+            d3d11_health_ = InteropHealth{};
+            direct_health_ = InteropHealth{};
+            generic_health_ = InteropHealth{};
+        }
 #ifdef _WIN32
         // D3D11VA interop 零拷贝（WGL_NV_DX_interop2）
         // load 阶段协商用：窗口系统建上下文时的 WGL_NV_DX_interop2 探测结果
@@ -170,12 +184,22 @@ namespace jishi { namespace render {
     private:
         // 【方案1】HW 帧（AV_PIX_FMT_CUDA）零拷贝上传：注册 GL 纹理 + CUDA 设备拷贝
         bool uploadCudaFrameZeroCopy(AVFrame* frame);
-        // interop 连续失败计数（VAAPI/CUDA/D3D11 共用）：一次瞬时失败就永久
-        // 降级会把整场 4K 变成同步回拷；达阈值(true)才置 interop_broke_。
+        struct InteropHealth {
+            int streak = 0;
+            bool broke = false;
+        };
+        // 测试探针：验证各 interop 路径失败计数与破裂状态相互独立。
+        friend struct InteropHealthTest;
+        // 按路径（cuda.interop / vaapi.egl / d3d11.interop / d3d11.direct）分别
+        // 维护连续失败计数与破裂标志：互不连带、成功只清本路径计数。
+        InteropHealth& healthForEvent(const char* event);
         bool noteInteropFailure(const char* event, const char* reason);
-        // 连续 interop 失败次数（三后端共用，成功即清零）。必须在平台守卫之外：
-        // resetInteropHealth 与 noteInteropFailure/CUDA/D3D11 分支都无守卫引用它。
-        int interop_fail_streak_ = 0;
+        void noteInteropSuccess(const char* event);
+        InteropHealth cuda_health_;
+        InteropHealth vaapi_health_;
+        InteropHealth d3d11_health_;
+        InteropHealth direct_health_;
+        InteropHealth generic_health_;
 #ifndef _WIN32
         // 【VAAPI 零拷贝】DRM_PRIME 平面 → EGLImage → GL 纹理（不落 CPU）
         // 返回值：0=成功；>0=帧级解码错误（丢弃本帧，interop 保持）；
@@ -208,6 +232,9 @@ namespace jishi { namespace render {
     bool win_revealed_ = true;
     MnpGlHost gl_host_{};
         SwsContext* sws_ctx_ = nullptr;
+        // 软件回退路径 4:2:2/4:4:4 中转用 SwsContext（成员所有：跨实例不共享，
+        // cleanup 时释放）。
+        SwsContext* conv_sws_ctx_ = nullptr;
         uint8_t* rgb_buffer_ = nullptr;
         // 8bit 三平面直传开关（MNP_8BIT_3PLANE，默认关）：
         // 关 = 旧路径 U/V 交错成 NV12 再上传（逐字节与旧版一致，多一次
@@ -231,10 +258,6 @@ namespace jishi { namespace render {
     bool use_d3d11_ = false;
         // Vulkan 呈现后端（与 D3D11 同形：原生窗口/自 present/无 GL 上下文）
         bool use_vk_ = false;
-        bool interop_broke_ = false;  // 【方案1】interop 运行期失败标志
-        // 同 API 直采的运行期失败标志：与 interop_broke_ 同一个复位口径
-        //（换文件重试一次的机会要给到，而不是整个进程余生都退回 CPU）
-        bool hw_direct_broke_ = false;
         // 上一帧零拷贝使用的纹理配置（宽/高/位深）。配置一变，gl_ensure_config
         // 会删旧纹理重建；必须在那之前注销绑定在旧纹理上的 CUDA 资源。
         int interop_cfg_w_ = -1;
