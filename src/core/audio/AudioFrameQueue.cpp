@@ -1,5 +1,7 @@
 #include "audio/AudioFrameQueue.h"
 
+#include <libavutil/avutil.h>
+
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -29,11 +31,12 @@ AudioFrameQueue::~AudioFrameQueue() {
 }
 
 bool AudioFrameQueue::push(const uint8_t* data, int size, double pts) {
-    return pushInternal(data, size, pts, false, 0);
+    return pushInternal(data, size, pts, false, 0, 0);
 }
 
 bool AudioFrameQueue::pushInternal(const uint8_t* data, int size, double pts,
-                                   bool require_epoch, uint64_t epoch) {
+                                   bool from_blocking, uint64_t epoch,
+                                   uint64_t drop_gen0) {
     if (!data || size <= 0) {
         return false;
     }
@@ -42,13 +45,17 @@ bool AudioFrameQueue::pushInternal(const uint8_t* data, int size, double pts,
     }
 
     std::lock_guard<std::mutex> lk(meta_mu_);
-    if (require_epoch) {
-        // 只有整队 clear 才让等待中的块无条件作废；dropBefore 只裁旧前缀，
-        // 块本身是否该丢按实际 PTS 与落点阈值比较。
+    if (from_blocking) {
+        // 整队 clear() 才无条件作废所有旧块。
         if (full_clear_gen_.load(std::memory_order_acquire) != epoch) {
             return false;
         }
-        if (pts < drop_target_pts_.load(std::memory_order_acquire)) {
+        // dropBefore 阈值只在“本块进入 pushBlocking 之后才发生 dropBefore”时
+        // 对这一块生效，绝不残留到后续正常解码块；无有效 PTS（AV_NOPTS_VALUE/NaN）
+        // 无法证明属于前缀，保留不误丢（与 push 一致）。
+        if (drop_gen_.load(std::memory_order_acquire) != drop_gen0 &&
+            pts == pts && pts != (double)AV_NOPTS_VALUE &&
+            pts < drop_target_pts_.load(std::memory_order_acquire)) {
             return false;
         }
     }
@@ -106,6 +113,7 @@ bool AudioFrameQueue::pushBlocking(const uint8_t* data, int bytes,
     // dropBefore() 只裁掉落点前的前缀，不能据此丢弃背压中的新块；它是否
     // 属于被裁前缀由下方 pushInternal 按 PTS 阈值判断。
     const uint64_t full_gen0 = full_clear_gen_.load(std::memory_order_acquire);
+    const uint64_t drop_gen0 = drop_gen_.load(std::memory_order_acquire);
     // 判满用逻辑水位（usedBytes），与 push() 同一口径。消费端停机时
     // 惰性 clear 后容量立即释放，不再"看起来满"而永久背压。
     // 【长按让位】等待期间置位 push_waiting_，demux 在音频门控挂起期据此
@@ -127,7 +135,7 @@ bool AudioFrameQueue::pushBlocking(const uint8_t* data, int bytes,
     if (full_clear_gen_.load(std::memory_order_acquire) != full_gen0) {
         return false;
     }
-    return pushInternal(data, bytes, pts, true, full_gen0);
+    return pushInternal(data, bytes, pts, true, full_gen0, drop_gen0);
 }
 
 int AudioFrameQueue::pop(uint8_t* buffer, int buffer_size) {
@@ -261,6 +269,7 @@ bool AudioFrameQueue::dropBefore(double target_pts, double* first_kept_pts) {
             }
             clear_gen_.fetch_add(1, std::memory_order_release);
             drop_target_pts_.store(target_pts, std::memory_order_release);
+            drop_gen_.fetch_add(1, std::memory_order_release);
         }
         if (first_kept_pts) {
             *first_kept_pts = c.pts;

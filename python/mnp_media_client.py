@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
 from typing import Optional
 
 
@@ -25,13 +26,22 @@ class MediaError(RuntimeError):
         self.message = message
 
 
+class MediaProtocolError(MediaError):
+    """服务端回复违反行协议帧格式（连接内已无法对齐后续请求，必须断开重建）。
+
+    与服务端业务错误 `ERR -1` 区分：业务错误只读了一行 ERR，帧仍对齐可复用；
+    协议错误（非 OK/ERR 行、SNAPSHOT 中途错位）之后流里可能残留未读 ITEM 行。
+    """
+
+
 class MediaClient:
-    """mnp_media_service 的行协议客户端（线程不安全，单连接顺序调用）。"""
+    """mnp_media_service 的行协议客户端（内部 RLock 串行化，可多线程共享）。"""
 
     def __init__(self, host: str = "127.0.0.1",
                  port: Optional[int] = None, timeout: float = 5.0):
         if port is None:
             port = int(os.environ.get("MNP_MEDIA_PORT", "9190"))
+        self._lock = threading.RLock()
         self._sock = socket.create_connection((host, port), timeout=timeout)
         self._sock.settimeout(timeout)
         self._buf = b""
@@ -45,17 +55,34 @@ class MediaClient:
         line, self._buf = self._buf.split(b"\n", 1)
         return line.decode("utf-8", errors="replace").rstrip("\r")
 
+    def _close_unlocked(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
     def request(self, line: str) -> str:
-        self._sock.sendall((line + "\n").encode("utf-8"))
-        resp = self._readline()
-        if resp.startswith("ERR "):
-            parts = resp.split(" ", 2)
-            code = int(parts[1]) if len(parts) > 1 else -1
-            msg = parts[2] if len(parts) > 2 else ""
-            raise MediaError(code, msg)
-        if not resp.startswith("OK"):
-            raise MediaError(-1, "unexpected response: " + resp)
-        return resp[3:] if len(resp) > 3 else ""
+        with self._lock:
+            try:
+                self._sock.sendall((line + "\n").encode("utf-8"))
+                resp = self._readline()
+            except (OSError, ConnectionError):
+                self._close_unlocked()
+                raise
+            if resp.startswith("ERR "):
+                parts = resp.split(" ", 2)
+                try:
+                    code = int(parts[1]) if len(parts) > 1 else -1
+                except ValueError:
+                    self._close_unlocked()
+                    raise MediaProtocolError(-1, "malformed ERR line: " + resp)
+                msg = parts[2] if len(parts) > 2 else ""
+                raise MediaError(code, msg)
+            if not resp.startswith("OK"):
+                # 帧类型不符：后续字节边界不可信，立即断开本连接防止污染下一次请求。
+                self._close_unlocked()
+                raise MediaProtocolError(-1, "unexpected response: " + resp)
+            return resp[3:] if len(resp) > 3 else ""
 
     # ── 列表 ──
     def ping(self) -> str:
@@ -103,34 +130,45 @@ class MediaClient:
         SNAPSHOT 在行尾追加 "\\ttruncated=1"，该标记不属于标题）额外带
         "truncated": True。
         """
-        self._sock.sendall(b"SNAPSHOT\n")
-        header = self._readline()
-        if not header.startswith("OK SNAP "):
-            raise MediaError(-1, "unexpected snapshot response: " + header)
-        _, _, count, current, repeat, position = header.split(" ", 5)
-        items = []
-        for _ in range(int(count)):
-            line = self._readline()
-            if not line.startswith("ITEM "):
-                raise MediaError(-1, "unexpected snapshot item: " + line)
-            fields = line[5:].split("\t", 2)
-            if len(fields) != 3:
-                raise MediaError(-1, "unexpected snapshot item: " + line)
-            index, url, title = fields
-            if int(index) != len(items):
-                raise MediaError(-1, "snapshot index mismatch")
-            truncated = title.endswith("\ttruncated=1")
-            if truncated:
-                title = title[:-len("\ttruncated=1")]
-            item = {"index": int(index), "url": self._unescape_field(url),
-                    "title": self._unescape_field(title)}
-            if truncated:
-                item["truncated"] = True
-            items.append(item)
-        if self._readline() != "END":
-            raise MediaError(-1, "snapshot missing END")
-        return {"count": int(count), "current": int(current), "repeat": int(repeat),
-                "position": float(position), "items": items}
+        with self._lock:
+            try:
+                self._sock.sendall(b"SNAPSHOT\n")
+                header = self._readline()
+                if not header.startswith("OK SNAP "):
+                    raise MediaProtocolError(-1, "unexpected snapshot response: " + header)
+                _, _, count, current, repeat, position = header.split(" ", 5)
+                items = []
+                for _ in range(int(count)):
+                    line = self._readline()
+                    if not line.startswith("ITEM "):
+                        raise MediaProtocolError(-1, "unexpected snapshot item: " + line)
+                    fields = line[5:].split("\t", 2)
+                    if len(fields) != 3:
+                        raise MediaProtocolError(-1, "malformed snapshot item: " + line)
+                    index, url, title = fields
+                    if int(index) != len(items):
+                        raise MediaProtocolError(-1, "snapshot index mismatch")
+                    truncated = title.endswith("\ttruncated=1")
+                    if truncated:
+                        title = title[:-len("\ttruncated=1")]
+                    item = {"index": int(index), "url": self._unescape_field(url),
+                            "title": self._unescape_field(title)}
+                    if truncated:
+                        item["truncated"] = True
+                    items.append(item)
+                if self._readline() != "END":
+                    raise MediaProtocolError(-1, "snapshot missing END")
+                return {"count": int(count), "current": int(current), "repeat": int(repeat),
+                        "position": float(position), "items": items}
+            except MediaProtocolError:
+                self._close_unlocked()
+                raise
+            except (ValueError, IndexError) as e:
+                self._close_unlocked()
+                raise MediaProtocolError(-1, "malformed snapshot fields: %s" % e)
+            except (OSError, ConnectionError):
+                self._close_unlocked()
+                raise
 
     def get(self, index: int) -> str:
         return self.request("GET %d" % index)
@@ -187,10 +225,8 @@ class MediaClient:
             self.close()
 
     def close(self) -> None:
-        try:
-            self._sock.close()
-        except OSError:
-            pass
+        with self._lock:
+            self._close_unlocked()
 
     def __enter__(self) -> "MediaClient":
         return self

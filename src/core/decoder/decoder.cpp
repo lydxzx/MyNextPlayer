@@ -387,6 +387,9 @@ bool Decoder::init(int streamIndex, AVFormatContext* fmtCtx) {
     // 而渲染端绑的是它，新解码器却出在另一个设备上 ⇒ 首帧 Present 就 DEVICE_REMOVED。
     deferred_fallback_pkt_.reset();
     fallback_deferred_ = false;
+    fallback_gl_shutdown_done_ = false;
+    fallback_next_try_ = {};
+    fallback_retry_shift_ = 0;
     while (!pending_pkts_.empty()) {
         AVPacket* p = pending_pkts_.front();
         pending_pkts_.pop_front();
@@ -759,12 +762,24 @@ bool Decoder::tryOpenHwWithCodec(AVCodecParameters* codecpar, const AVCodec* cod
 // ─────────────────────────────────────────────────────
 bool Decoder::fallbackToSw() {
     if (!codec_ctx_) return false;
+    const bool was_deferred = fallback_deferred_;
+    // GL interop 只在进入延迟回退的首轮清理一次；后续重试只非阻塞检查 pinned 槽，
+    // 不再每次重拆 GL 资源，也不在 codec_mutex_ 里每次 wait_for 2 秒。
+    if (!fallback_gl_shutdown_done_) {
+        jishi::gfx::cuda_gfx_shutdown_gl();
+        fallback_gl_shutdown_done_ = true;
+    }
     fallback_deferred_ = false;
-    if (!jishi::gfx::cuda_gfx_release_session()) {
+    if (!jishi::gfx::cuda_gfx_try_release_session()) {
         fallback_deferred_ = true;
-        MNP_LOGW_ERR("Decoder", "fallback deferred reason=cuda_slots_active");
+        if (!was_deferred) {
+            MNP_LOGW_ERR("Decoder", "fallback deferred reason=cuda_slots_active");
+        }
         return false;
     }
+    fallback_gl_shutdown_done_ = false;
+    fallback_retry_shift_ = 0;
+    fallback_next_try_ = {};
     MNP_LOGW_STREAM_ERR("Decoder", "fallbackToSw: codec="
                     << avcodec_get_name(codec_ctx_->codec_id) << " backend="
                     << (int)active_hw_backend_.load() << " decoded_ok=" << hw_decoded_frames_
@@ -913,17 +928,51 @@ bool Decoder::tryInitSwDecoder(AVCodecParameters* codecpar) {
 // 静默丢弃当前包（demuxLoop 随后 unref），造成 4K 10-bit HEVC 每 GOP
 // 参考链断裂，海量 "Could not find ref with POC" + 内容快进 + 音画失步。
 // ─────────────────────────────────────────────────────
+bool Decoder::decodeBackpressured() const {
+    std::lock_guard<std::mutex> lock(codec_mutex_);
+    // 延迟回退且内部待补发包积压超过 24 个时通知上游稍缓供包（软上限背压）。
+    return fallback_deferred_ && pending_pkts_.size() >= 24;
+}
+
+AVFrame* Decoder::popDeferredOutputFrame() {
+    // 调用方须持 codec_mutex_：把回退延迟前已收干进 out_frames_ 的帧继续交付下游。
+    if (out_frames_.empty()) return nullptr;
+    AVFrame* f = out_frames_.front();
+    out_frames_.pop_front();
+    if (!f) return nullptr;
+    if (isHwPixelFormat((AVPixelFormat)f->format)) {
+        AVFrame* cpu = transferHwFrame(f);
+        av_frame_free(&f);
+        return cpu;
+    }
+    return f;
+}
+
 AVFrame* Decoder::decode(AVPacket* pkt) {
     std::lock_guard<std::mutex> lock(codec_mutex_);
 
     if (!codec_ctx_) return nullptr;
 
     if (fallback_deferred_) {
-        if (!fallbackToSw()) {
-            if (fallback_deferred_) cachePendingPacket(pkt);
-            return nullptr;
+        const auto now = std::chrono::steady_clock::now();
+        bool ready_sw = false;
+        if (now >= fallback_next_try_) {
+            if (fallbackToSw() && !fallback_deferred_) {
+                promoteDeferredFallbackPacket();
+                ready_sw = true;
+            } else if (fallback_deferred_) {
+                // 20ms → 40ms → 80ms → 160ms → 200ms 封顶退避；重试间隔内不再碰释放逻辑。
+                const int shift = std::min(fallback_retry_shift_, 3);
+                const long long interval_ms = 20LL << shift;
+                fallback_retry_shift_ = std::min(fallback_retry_shift_ + 1, 4);
+                fallback_next_try_ = now + std::chrono::milliseconds(interval_ms);
+            }
         }
-        promoteDeferredFallbackPacket();
+        if (!ready_sw) {
+            // 暂存本包保持码流顺序（绝不丢包）；同时继续吐出已收干帧供下游消费与释放引用。
+            if (pkt) cachePendingPacket(pkt);
+            return popDeferredOutputFrame();
+        }
     }
 
     // 1. 按码流顺序补发缓存队列（send EAGAIN 时停止）
@@ -1419,6 +1468,8 @@ bool Decoder::flush() {
 
     // seek/flush 后缓存的 packet 已属于旧序列，必须丢弃
     deferred_fallback_pkt_.reset();
+    fallback_next_try_ = {};
+    fallback_retry_shift_ = 0;
     while (!pending_pkts_.empty()) {
         AVPacket* p = pending_pkts_.front();
         pending_pkts_.pop_front();

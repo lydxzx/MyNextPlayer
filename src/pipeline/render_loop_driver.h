@@ -88,9 +88,9 @@ public:
 
 private:
     // 音频端点自愈调度：只有 run() 调用 ⇒ 随三字段整套迁入。
-    // 语义与原 AsyncPipeline::maybeRecoverAudioDevice 一字不变（恢复动作 =
-    // seek(当前位置)，复用清队列/flush/重开后端/重锚链路）。
-    void maybeRecoverAudioDevice();
+    // 退避调度与日志/OSD：设备重开与时钟桥接收口在 AsyncPipeline::reopenAudioDeviceInPlace()。
+    // reason 取确定原因串（device_lost / default_endpoint_change），供结构化日志输出。
+    void maybeRecoverAudioDevice(const char* reason = "device_lost");
 
     AsyncPipeline& o_;
     ILoopObserver& observer_;   // 对外通知（插件事件两处）
@@ -122,6 +122,7 @@ private:
     bool audio_loss_reported_ = false;
     long long audio_recover_next_ms_ = 0;
     int audio_recover_backoff_ = 0;
+    long long audio_recover_since_ms_ = 0;  // 本轮失败恢复起始时刻（elapsed_ms 用，0=无在途恢复）
 
     // 立即渲染请求（原 AsyncPipeline 裸 bool，主线程写/渲染线程
     // 读+清 ⇒ 真竞争）：atomic 后迁入，渲染线程用 exchange(false) 一次消费。

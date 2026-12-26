@@ -377,6 +377,11 @@ bool AsyncPipeline::decodeAndEnqueueVideoPacket(AVPacket* pkt, double& decode_bu
     demux_phase_.store(kDemuxPhaseDecode, std::memory_order_relaxed);
     auto decode_start = std::chrono::steady_clock::now();
 
+    // 延迟软解回退期间解码器内部暂存包超软水位时上游稍作节流（包留在上游有界队列，
+    // 不丢包也不无限堆进解码器 pending_pkts_），让回退重试尽快追上。
+    if (video_decoder_.decodeBackpressured()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     AVFrame* frame = video_decoder_.decode(pkt);
     const double dec_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - decode_start).count();
@@ -913,7 +918,7 @@ void AsyncPipeline::settleDecodeWindow(double& decode_busy_ms, int& decode_frame
         }
 }
 // EOF/断连分类（原 handleEofOrFailure 段原样迁出）。
-void AsyncPipeline::classifyEofOrNetworkFailure() {
+void AsyncPipeline::classifyEofOrNetworkFailure(int read_ret) {
     // 记录本轮连续读失败起点（断流总时长从这一拍算起）
     if (first_read_fail_ms_ == 0) {
         first_read_fail_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -928,7 +933,7 @@ void AsyncPipeline::classifyEofOrNetworkFailure() {
     // 仅对已打开的上下文判定：重连失败后 ctx 为空且 last_read_ret_
     // 残留 EOF，若走捷径会让 5 次重连预算秒级耗尽 → 落回 2s 节流计数
     if (demuxer_.hasInput() &&
-        demuxer_.lastReadRet() == AVERROR_EOF) {
+        read_ret == AVERROR_EOF) {
         bool fake_eof = is_network_source_;
         if (fake_eof && !is_live_stream_) {
             double pos = clock_offset_.load(std::memory_order_relaxed) + mediaClock();
@@ -1004,7 +1009,7 @@ bool AsyncPipeline::fetchDemuxPacket(AVPacket* pkt, std::deque<AVPacket*>& v_pen
         rd = pumpPacket(pkt);
     }
     if (!rd.ok) {
-        handleEofOrFailure(rd.worker_timeout);
+        handleEofOrFailure(rd.worker_timeout, rd.last_ret);
         return false;
     }
     net_.onReadSuccess();

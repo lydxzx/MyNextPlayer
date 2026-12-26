@@ -7,6 +7,8 @@ build_win_vcpkg*
 build_win_*.log*
 dist/
 dist-packages/
+# 本地一次性脚本与临时产物目录（规则要求临时脚本放 out/，不入库）
+out/
 
 # ===== 测试/门禁/私有资产 =====
 # 目录级忽略（替代逐文件白名单）

@@ -26,7 +26,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mnp_media_client import MediaClient, MediaError  # noqa: E402
+from mnp_media_client import MediaClient, MediaError, MediaProtocolError  # noqa: E402
+
+
+# 使用标准库 HTTPServer 托管 MediaRestHandler 时的共享回退锁（MediaRestServer
+# 自带 media_lock，不走这里）。
+_fallback_lock = threading.Lock()
 
 
 class MediaRestServer(HTTPServer):
@@ -66,7 +71,31 @@ class MediaRestHandler(BaseHTTPRequestHandler):
 
     # ── helpers ──
     def _media(self) -> MediaClient:
-        return self.server.get_media(self.service_port)
+        # 外部显式注入（测试 mock 或嵌入方预置连接）优先保留。
+        if MediaRestHandler.client is not None:
+            return MediaRestHandler.client
+        get_media = getattr(self.server, "get_media", None)
+        if callable(get_media):
+            return get_media(self.service_port)
+        # 兼容标准库 HTTPServer 直接托管：懒创建并缓存在类属性上（与原契约一致）。
+        with _fallback_lock:
+            if MediaRestHandler.client is None:
+                MediaRestHandler.client = MediaClient(port=self.service_port)
+            return MediaRestHandler.client
+
+    def _drop_media(self) -> None:
+        drop = getattr(self.server, "drop_media", None)
+        if callable(drop) and MediaRestHandler.client is None:
+            drop()
+            return
+        with _fallback_lock:
+            c = MediaRestHandler.client
+            MediaRestHandler.client = None
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
     def _json(self, code: int, obj) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -136,12 +165,18 @@ class MediaRestHandler(BaseHTTPRequestHandler):
         try:
             return fn()
         except ValueError as e:
+            # 请求体 JSON/URL 参数错误：尚未或仅正常完成媒体请求，连接帧对齐无需丢弃。
             self._error(400, str(e))
+        except MediaProtocolError as e:
+            # 协议帧错位：残留字节不可信，必须丢弃连接后重连。
+            self._drop_media()
+            self._error(502, "media service protocol error: %s" % e)
         except MediaError as e:
+            # 服务端明确返回的单行业务 ERR：帧边界已消费干净，保留长连接。
             code = 400 if e.code in (-1, -2) else 502
             self._error(code, str(e))
         except (ConnectionError, OSError) as e:
-            self.server.drop_media()
+            self._drop_media()
             self._error(502, "media service unavailable: %s" % e)
         return None
 

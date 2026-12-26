@@ -152,6 +152,8 @@ public:
     void requestImmediateRender();
 
     // ========== 字幕 ==========
+    // 外挂字幕文件接口（字幕注册表 subtitle_files_，不含封装内嵌字幕轨）。
+    // switchSubtitle(i) 按外挂字幕下标激活，i<0 关闭字幕；失败保留原轨道。
     bool loadSubtitle(const std::string& filepath);
     void switchSubtitle(int track_index);
     void toggleSubtitle(bool show);
@@ -176,6 +178,17 @@ public:
     // seek 后 diff 若恒等于 −落点，说明两条时钟不同纪元（画面会进入丢帧风暴、不再呈现）。
     double lastSyncDiff() const { return last_sync_diff_.load(std::memory_order_relaxed); }
     long long renderedFrames() const { return rendered_frames_.load(std::memory_order_relaxed); }
+    // 音频端点丢失/默认端点变化的原位重开结果（供渲染驱动调度退避与日志）。
+    struct AudioReopenOutcome {
+        bool ok = false;            // 本次动作已落地（播放态设备已开或延后态已就绪）
+        double pos_s = 0.0;         // 入口观察到的绝对媒体位置（诊断/日志用）
+        bool clock_bridged = false; // 播放态已桥接原相对音频钟，mediaClock() 连续
+        bool deferred = false;      // 暂停态/门控未放行态延后到恢复/放行时再开设备
+    };
+    // 原位重开音频设备：不 seek、不改 clock_epoch_/first_video_pts_/clock_offset_。
+    // 播放态设备重开后用 resumeAudioClockAfterPause 桥接原 audioClockSeconds()，
+    // 使 video_time 与 mediaClock() 保持同原点；队列内 PCM 与解码器连续供数。
+    AudioReopenOutcome reopenAudioDeviceInPlace();
     // 【回归口径】暂停/播放/seek 循环测试的硬判据：
     // 音频设备时钟必须有效且持续推进；包队列安全阀丢包计数必须为 0。
     double audioClockSecondsForTest() const;
@@ -473,13 +486,14 @@ private:
     struct DemuxReadResult {
         bool ok = false;
         bool worker_timeout = false;
+        int last_ret = 0;     // 本次读取的真实 av_read_frame 返回码（归属本次会话/本次调用）
         double read_ms = 0.0;
     };
     DemuxReadResult pumpPacket(AVPacket* pkt);   // 读包 + 读失败分类
     // 读失败/EOF/断流重连路径：所有分支 sleep 后回到循环顶部。
-    void handleEofOrFailure(bool worker_timeout);
+    void handleEofOrFailure(bool worker_timeout, int read_ret);
     // handleEofOrFailure 的分段（demux_supply.cpp，原样迁出）
-    void classifyEofOrNetworkFailure();
+    void classifyEofOrNetworkFailure(int read_ret);
     void maybeReconnectAfterReadFailure();
     // demuxLoop 的包分发（demux_supply.cpp，原样迁出）。true=本包已消费。
     bool dispatchDemuxPacket(AVPacket* pkt, std::deque<AVPacket*>& v_pending,

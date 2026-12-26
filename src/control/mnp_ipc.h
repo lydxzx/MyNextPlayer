@@ -61,6 +61,11 @@ private:
     int listen_fd_ = -1;
     uint16_t port_ = 0;
     std::string unix_path_;
+    // 本实例绑定成功的 Unix socket inode 身份（POSIX st_dev/st_ino）：
+    // stop() 只在磁盘上该路径仍是同一个 inode 时才 unlink，避免误删后来者的 socket。
+    unsigned long long bound_dev_ = 0;
+    unsigned long long bound_ino_ = 0;
+    bool bound_unix_valid_ = false;
     std::vector<Client> clients_;
 };
 

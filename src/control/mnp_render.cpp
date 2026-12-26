@@ -26,6 +26,7 @@
 #include <SDL2/SDL.h>
 
 #include <condition_variable>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -357,6 +358,10 @@ struct RenderImpl {
     int tonemap_env = -1;
 
     bool sink_checked = false;  // sink 挂接只尝试一次（失败不反复重试）
+    // 当前 GL 资源的创建上下文句柄（Windows HGLRC / Linux GLXContext；EGL 下为 nullptr）。
+    // 用于 forget_context 判断“当前上下文就是属主上下文”才执行 glDelete*，
+    // 防止把新上下文里编号碰巧相同的 VAO/纹理/Program 误删。
+    void* gl_owner_ctx = nullptr;
     CudaInteropState cuda;      // CUDA 零拷贝 sink（跨平台）
 #ifdef _WIN32
     DxInteropState dx;          // D3D11VA 零拷贝 sink
@@ -1042,6 +1047,41 @@ void cuda_cleanup(RenderImpl* im) {
     im->cuda.failures = 0;
 }
 
+void* currentGlContext() {
+#ifdef _WIN32
+    return reinterpret_cast<void*>(wglGetCurrentContext());
+#else
+    return reinterpret_cast<void*>(glXGetCurrentContext());
+#endif
+}
+
+// 跨上下文/无上下文时只丢弃句柄与状态标志，绝不调用任何 glDelete*/interop 注销：
+// GL 对象名是按上下文编号的，在别的上下文（或无上下文）里 glDelete 会误删该上下文
+// 自己的同编号对象。只释放与上下文无关的 CPU/设备句柄内存（dx.inst / fn_close）。
+void zeroGlHandlesNoDelete(RenderImpl* im) {
+    im->quad_ready = false;
+    im->vao = 0;
+    im->vbo = 0;
+    im->rgba_ready = false;
+    im->prog_rgba = 0;
+    im->tex_rgba = 0;
+    im->tex_w = 0;
+    im->tex_h = 0;
+    im->yuv = YuvRes{};
+    im->cuda = CudaInteropState{};
+#ifdef _WIN32
+    DxInteropState& dx = im->dx;
+    if (dx.gl_device && dx.fn_close) dx.fn_close(dx.gl_device);
+    if (dx.inst) mnp_d3d11_interop_free(static_cast<MnpD3D11Interop*>(dx.inst));
+    im->dx = DxInteropState{};
+#endif
+    im->sink_checked = false;
+    im->drawn_seq = UINT64_MAX;
+    im->drawn_w = 0;
+    im->drawn_h = 0;
+    im->drawn_fbo = -1;
+}
+
 void cuda_note_failure(RenderImpl* im, const char* why) {
     if (++im->cuda.failures >= 3) {
         MNP_LOGW_ERR("Renderer", "CUDA interop failed 3x (%s) -> CPU upload fallback", why);
@@ -1274,85 +1314,93 @@ int mnp_render_gl_stop(void) {
 }
 
 int mnp_render_gl_render_frame(int fbo, int w, int h) {
-    std::lock_guard<std::mutex> lk(g_impl_mutex);
-    if (!g_impl || !g_impl->running || !g_impl->pipeline) {
-        return -1;
-    }
-    if (w <= 0 || h <= 0) {
-        return -2;
-    }
-    RenderImpl* im = g_impl;
-    std::lock_guard<std::mutex> glk(im->gl_mutex);
+    try {
+        std::lock_guard<std::mutex> lk(g_impl_mutex);
+        if (!g_impl || !g_impl->running || !g_impl->pipeline) {
+            return -1;
+        }
+        if (w <= 0 || h <= 0) {
+            return -2;
+        }
+        RenderImpl* im = g_impl;
+        std::lock_guard<std::mutex> glk(im->gl_mutex);
 
-    // 没有 current GL 上下文时不许假装画成功：GL 调用会静默变成空操作，
-    // 宿主回读到黑屏却拿到 rc=1（嵌入式 selftest 曾因此把"没画"当成"画了"）。
-    if (!glGetString(GL_VERSION)) {
-        return -3;
-    }
+        // 没有 current GL 上下文时不许假装画成功：GL 调用会静默变成空操作，
+        // 宿主回读到黑屏却拿到 rc=1（嵌入式 selftest 曾因此把"没画"当成"画了"）。
+        if (!glGetString(GL_VERSION)) {
+            return -3;
+        }
 
-    // 宿主上下文第一次就绪时挂接零拷贝 sink（失败一次即定局）
-    maybe_attach_sink(im);
+        if (!im->gl_owner_ctx) im->gl_owner_ctx = currentGlContext();
 
-    AVFrame* f = im->pipeline->lockDisplayFrame();
-    if (!f) {
-        return 0;  // 尚无可显示帧
-    }
+        // 宿主上下文第一次就绪时挂接零拷贝 sink（失败一次即定局）
+        maybe_attach_sink(im);
 
-    // pinned 异步帧：等 DtoH 拷贝完成再读（原生渲染器在 upload 前同样调用）。
-    // 放在 dirty-skip 之前：即使本帧跳过重绘，归还槽位前也必须先排空在途拷贝，
-    // 否则下一次传输会复用仍在写入的锁页内存（4K 真窗口实测：黑屏 0/57462）。
-    if (f->opaque) {
-        jishi::gfx::cuda_gfx_pinned_wait(f->opaque);
-    }
+        struct FrameOwner {
+            AVFrame* p;
+            explicit FrameOwner(AVFrame* f) : p(f) {}
+            ~FrameOwner() { if (p) av_frame_free(&p); }
+        };
+        FrameOwner frame_owner(im->pipeline->lockDisplayFrame());
+        AVFrame* f = frame_owner.p;
+        if (!f) {
+            return 0;  // 尚无可显示帧
+        }
 
-    // 脏帧检测：显示帧序号与目标尺寸均未变 → 跳过重绘（视频 24/30fps 而
-    // 宿主可能 60fps 驱动；llvmpipe 下重复绘制同一帧会打满 GUI 线程，
-    // 与解码线程抢 CPU 造成音画失步——真实窗口运行实测教训）
-    uint64_t seq = im->pipeline->displayFrameSeq();
-    if (seq == im->drawn_seq && fbo == im->drawn_fbo &&
-        w == im->drawn_w && h == im->drawn_h) {
-        av_frame_free(&f);
-        return 2;
-    }
+        // pinned 异步帧：等 DtoH 拷贝完成再读（原生渲染器在 upload 前同样调用）。
+        // 放在 dirty-skip 之前：即使本帧跳过重绘，归还槽位前也必须先排空在途拷贝，
+        // 否则下一次传输会复用仍在写入的锁页内存（4K 真窗口实测：黑屏 0/57462）。
+        if (f->opaque) {
+            jishi::gfx::cuda_gfx_pinned_wait(f->opaque);
+        }
 
-    if (!im->quad_ready && !init_quad(im)) {
-        av_frame_free(&f);
-        return -2;
-    }
+        // 脏帧检测：显示帧序号与目标尺寸均未变 → 跳过重绘
+        uint64_t seq = im->pipeline->displayFrameSeq();
+        if (seq == im->drawn_seq && fbo == im->drawn_fbo &&
+            w == im->drawn_w && h == im->drawn_h) {
+            return 2;   // f 由 frame_owner 析构释放
+        }
 
-    int rc;
-    switch (f->format) {
-        case AV_PIX_FMT_NV12:
-        case AV_PIX_FMT_NV21:
-        case AV_PIX_FMT_YUV420P:
-        case AV_PIX_FMT_P010LE:
-        case AV_PIX_FMT_YUV420P10LE:
-            rc = draw_yuv(im, f, fbo, w, h);
-            break;
-        case AV_PIX_FMT_CUDA:
-            rc = draw_cuda(im, f, fbo, w, h);
-            break;
+        if (!im->quad_ready && !init_quad(im)) {
+            return -2;  // f 由 frame_owner 析构释放
+        }
+
+        int rc;
+        switch (f->format) {
+            case AV_PIX_FMT_NV12:
+            case AV_PIX_FMT_NV21:
+            case AV_PIX_FMT_YUV420P:
+            case AV_PIX_FMT_P010LE:
+            case AV_PIX_FMT_YUV420P10LE:
+                rc = draw_yuv(im, f, fbo, w, h);
+                break;
+            case AV_PIX_FMT_CUDA:
+                rc = draw_cuda(im, f, fbo, w, h);
+                break;
 #ifdef _WIN32
-        case AV_PIX_FMT_D3D11:
-            rc = draw_d3d11(im, f, fbo, w, h);
-            break;
+            case AV_PIX_FMT_D3D11:
+                rc = draw_d3d11(im, f, fbo, w, h);
+                break;
 #endif
-        default:
-            rc = draw_rgba(im, f, fbo, w, h);
-            break;
+            default:
+                rc = draw_rgba(im, f, fbo, w, h);
+                break;
+        }
+        if (rc == 1) {
+            im->drawn_seq = seq;
+            im->drawn_w = w;
+            im->drawn_h = h;
+            im->drawn_fbo = fbo;
+            im->pipeline->notifyFramePresented(seq);
+        }
+        return rc;
+    } catch (const std::exception& e) {
+        MNP_LOGE_ERR("Renderer", "engine.render_exception error=%s", e.what());
+        return -4;
+    } catch (...) {
+        MNP_LOGE_ERR("Renderer", "engine.render_exception error=unknown");
+        return -4;
     }
-    av_frame_free(&f);
-    if (rc == 1) {
-        im->drawn_seq = seq;
-        im->drawn_w = w;
-        im->drawn_h = h;
-        im->drawn_fbo = fbo;
-        // 【冷启动对齐】帧已画完 → 回报管线放行音频门控（详见
-        // AsyncPipeline::notifyFramePresented；必须在真正绘制完成后调用，
-        // 不能在 storeDisplayFrame 时刻提前放行）
-        im->pipeline->notifyFramePresented(seq);
-    }
-    return rc;
 }
 
 void mnp_render_gl_report_swap(void) {
@@ -1370,117 +1418,151 @@ int mnp_render_query_state(const char* key, char* buf, int cap) {
     if (!key || !buf || cap <= 0) {
         return 0;
     }
-    std::lock_guard<std::mutex> lk(g_impl_mutex);
-    if (!g_impl || !g_impl->pipeline) {
+    buf[0] = '\0';   // 所有返回 0 的分支都保证留下合法空字符串，不残留旧内容
+    try {
+        std::lock_guard<std::mutex> lk(g_impl_mutex);
+        if (!g_impl || !g_impl->pipeline) {
+            return 0;
+        }
+        const jishi::pipeline::AsyncPipeline& p = *g_impl->pipeline;
+        std::string v;
+        char num[32];
+        if (strcmp(key, "pos") == 0) {
+            // 内核口径：任何片长下位置不为负，且不越过片长
+            double t = p.getCurrentTime();
+            const double d = p.getDuration();
+            if (!std::isfinite(t) || t < 0.0) t = 0.0;
+            if (d > 0 && t > d) t = d;
+            snprintf(num, sizeof(num), "%.3f", t);
+            v = num;
+        } else if (strcmp(key, "dur") == 0) {
+            snprintf(num, sizeof(num), "%.3f", p.getDuration());
+            v = num;
+        } else if (strcmp(key, "paused") == 0) {
+            v = p.isPaused() ? "1" : "0";
+        } else if (strcmp(key, "eof") == 0) {
+            v = p.eofReached() ? "1" : "0";
+        } else if (strcmp(key, "frame_ready") == 0) {
+            v = (!p.hasVideoStream() || p.hasDisplayFrame()) ? "1" : "0";
+        } else if (strcmp(key, "volume") == 0) {
+            v = std::to_string(p.getVolume());
+        } else if (strcmp(key, "speed") == 0) {
+            snprintf(num, sizeof(num), "%.3f", p.getSpeed());
+            v = num;
+        } else if (strcmp(key, "width") == 0) {
+            v = std::to_string(p.getVideoWidth());
+        } else if (strcmp(key, "height") == 0) {
+            v = std::to_string(p.getVideoHeight());
+        } else {
+            return 0;  // 未知键（buf 已是空串）
+        }
+        const int n = (int)v.size();
+        if (n >= cap) {
+            return 0;  // 缓冲不足（buf 保持空串，不截断写出半截值）
+        }
+        memcpy(buf, v.c_str(), (size_t)n + 1);
+        return n;
+    } catch (...) {
+        buf[0] = '\0';
         return 0;
     }
-    const jishi::pipeline::AsyncPipeline& p = *g_impl->pipeline;
-    std::string v;
-    char num[32];
-    if (strcmp(key, "pos") == 0) {
-        // 内核口径：对外位置不越过片长（EOF 后内部时钟仍可能走）
-        double t = p.getCurrentTime();
-        const double d = p.getDuration();
-        if (d > 0) {
-            if (t < 0) t = 0;
-            if (t > d) t = d;
-        }
-        snprintf(num, sizeof(num), "%.3f", t);
-        v = num;
-    } else if (strcmp(key, "dur") == 0) {
-        snprintf(num, sizeof(num), "%.3f", p.getDuration());
-        v = num;
-    } else if (strcmp(key, "paused") == 0) {
-        v = p.isPaused() ? "1" : "0";
-    } else if (strcmp(key, "eof") == 0) {
-        v = p.eofReached() ? "1" : "0";
-    } else if (strcmp(key, "frame_ready") == 0) {
-        // 【Qt 起播】"有没有可画的第一帧"。宿主起播就绪判据不能用
-        // pos：headless 有音频时媒体钟冻到宿主第一次真正呈现（否则先声后画）。
-        // 纯音频（无视频流）没有可画帧，直接算就绪。
-        v = (!p.hasVideoStream() || p.hasDisplayFrame()) ? "1" : "0";
-    } else if (strcmp(key, "volume") == 0) {
-        v = std::to_string(p.getVolume());
-    } else if (strcmp(key, "speed") == 0) {
-        snprintf(num, sizeof(num), "%.3f", p.getSpeed());
-        v = num;
-    } else if (strcmp(key, "width") == 0) {
-        v = std::to_string(p.getVideoWidth());
-    } else if (strcmp(key, "height") == 0) {
-        v = std::to_string(p.getVideoHeight());
-    } else {
-        return 0;  // 未知键
-    }
-    const int n = (int)v.size();
-    if (n >= cap) {
-        return 0;  // 缓冲不足（调用方 256B 足够）
-    }
-    memcpy(buf, v.c_str(), (size_t)n + 1);
-    return n;
 }
 
 int mnp_render_gl_running(void) {
-    std::lock_guard<std::mutex> lk(g_impl_mutex);
-    return (g_impl && g_impl->running) ? 1 : 0;
+    try {
+        std::lock_guard<std::mutex> lk(g_impl_mutex);
+        return (g_impl && g_impl->running) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 int mnp_render_gl_forget_context(void) {
-    std::lock_guard<std::mutex> lk(g_impl_mutex);
-    if (!g_impl) {
+    try {
+        std::lock_guard<std::mutex> lk(g_impl_mutex);
+        if (!g_impl) {
+            return 0;
+        }
+        RenderImpl* im = g_impl;
+        std::lock_guard<std::mutex> glk(im->gl_mutex);
+        void* cur_ctx = currentGlContext();
+        // 只有“当前有 GL 上下文且与创建资源的属主上下文相同”时，glDelete* 删的才是
+        // 这批句柄原本指向的对象；上下文已销毁/已切换时句柄编号可能已被新上下文重用，
+        // 只能丢弃本地记录，绝不在新上下文里按旧编号删对象。
+        const bool same_owner_context =
+            (cur_ctx != nullptr && im->gl_owner_ctx != nullptr &&
+             cur_ctx == im->gl_owner_ctx);
+        if (!same_owner_context) {
+            const bool any = (im->quad_ready || im->rgba_ready || im->yuv.ready ||
+                              im->yuv.prog != 0 || im->cuda.available ||
+                              im->cuda.tex_y != 0 || im->gl_owner_ctx != nullptr);
+#ifdef _WIN32
+            const bool any_win = (im->dx.inst != nullptr || im->dx.gl_device != nullptr);
+#else
+            const bool any_win = false;
+#endif
+            zeroGlHandlesNoDelete(im);
+            im->gl_owner_ctx = nullptr;
+            if (any || any_win) {
+                MNP_LOGI_ERR("Renderer",
+                             "gl.handles_dropped mode=no_delete_cross_context");
+                return 1;
+            }
+            return 0;
+        }
+
+        bool any = false;
+        // 同上下文内显式释放：互操作对象先解绑再删 GL 纹理。
+        if (im->cuda.available || im->cuda.tex_y) {
+            cuda_cleanup(im);
+            any = true;
+        }
+        im->sink_checked = false;
+#ifdef _WIN32
+        if (im->dx.inst || im->dx.gl_device) {
+            dx_cleanup(im);
+            any = true;
+        }
+#endif
+        if (im->quad_ready) {
+            glDeleteVertexArrays(1, &im->vao);
+            glDeleteBuffers(1, &im->vbo);
+            im->quad_ready = false;
+            im->vao = 0;
+            im->vbo = 0;
+            any = true;
+        }
+        if (im->rgba_ready) {
+            glDeleteTextures(1, &im->tex_rgba);
+            glDeleteProgram(im->prog_rgba);
+            im->rgba_ready = false;
+            im->tex_rgba = 0;
+            im->prog_rgba = 0;
+            im->tex_w = 0;
+            im->tex_h = 0;
+            any = true;
+        }
+        if (im->yuv.ready) {
+            destroy_yuv_resources(im);
+            any = true;
+        }
+        if (im->yuv.prog) {
+            glDeleteProgram(im->yuv.prog);
+            im->yuv.prog = 0;
+            any = true;
+        }
+        im->drawn_seq = UINT64_MAX;  // 强制下次重绘
+        im->drawn_w = 0;
+        im->drawn_h = 0;
+        im->drawn_fbo = -1;
+        im->gl_owner_ctx = nullptr;
+        if (any) {
+            MNP_LOGI_ERR("Renderer", "gl.resources_dropped mode=in_owner_context");
+        }
+        return any ? 1 : 0;
+    } catch (...) {
         return 0;
     }
-    std::lock_guard<std::mutex> glk(g_impl->gl_mutex);
-    bool any = false;
-    // 互操作对象/GL 纹理绑定旧上下文：先解绑；新上下文首帧再挂接。
-    if (g_impl->cuda.available || g_impl->cuda.tex_y) {
-        cuda_cleanup(g_impl);
-        any = true;
-    }
-    g_impl->sink_checked = false;
-#ifdef _WIN32
-    if (g_impl->dx.inst || g_impl->dx.gl_device) {
-        dx_cleanup(g_impl);
-        any = true;
-    }
-#endif
-    // GL 对象绑定创建时的上下文——宿主上下文失效/切换后句柄全部无效，
-    // 全部丢弃让下次 render_frame 在新上下文重新创建（旧对象由已销毁的
-    // 上下文一并回收，此处不做跨上下文 delete）
-    if (g_impl->quad_ready) {
-        glDeleteVertexArrays(1, &g_impl->vao);
-        glDeleteBuffers(1, &g_impl->vbo);
-        g_impl->quad_ready = false;
-        g_impl->vao = 0;
-        g_impl->vbo = 0;
-        any = true;
-    }
-    if (g_impl->rgba_ready) {
-        glDeleteTextures(1, &g_impl->tex_rgba);
-        glDeleteProgram(g_impl->prog_rgba);
-        g_impl->rgba_ready = false;
-        g_impl->tex_rgba = 0;
-        g_impl->prog_rgba = 0;
-        g_impl->tex_w = 0;
-        g_impl->tex_h = 0;
-        any = true;
-    }
-    if (g_impl->yuv.ready) {
-        destroy_yuv_resources(g_impl);
-        any = true;
-    }
-    if (g_impl->yuv.prog) {
-        glDeleteProgram(g_impl->yuv.prog);
-        g_impl->yuv.prog = 0;
-        any = true;
-    }
-    g_impl->drawn_seq = UINT64_MAX;  // 强制下次重绘（资源已全部重建）
-    g_impl->drawn_w = 0;
-    g_impl->drawn_h = 0;
-    g_impl->drawn_fbo = -1;
-    if (any) {
-        MNP_LOGI_ERR("Renderer", "gl.resources_dropped reason=context_switch");
-    }
-    return any ? 1 : 0;
 }
 
 int mnp_render_version(void) {
@@ -1489,6 +1571,7 @@ int mnp_render_version(void) {
 
 // sink 能力查询：宿主必须在自己的 GL 上下文 current 时调用。
 int mnp_render_gl_query_sink_caps(MnpRenderSinkCaps* out) {
+    try {
     if (!out) return -2;
     // 【复审修复】版本必须匹配；0 视为"调用方未填"（Qt ctypes 结构体零初始化，
     // 旧行为就是库回填）——非 0 且不等于本版才拒绝。
@@ -1532,6 +1615,10 @@ int mnp_render_gl_query_sink_caps(MnpRenderSinkCaps* out) {
         }
     }
     return 0;
+    } catch (...) {
+        if (out) out->flags = 0;
+        return -1;
+    }
 }
 
 }  // extern "C"

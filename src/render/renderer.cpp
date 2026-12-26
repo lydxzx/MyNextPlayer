@@ -372,7 +372,9 @@ bool Renderer::interopBrokenForFormat(int av_pix_format) const {
     if (av_pix_format == AV_PIX_FMT_VAAPI) return vaapi_health_.broke;
     if (av_pix_format == AV_PIX_FMT_D3D11 ||
         av_pix_format == AV_PIX_FMT_D3D11VA_VLD) {
-        return d3d11_health_.broke || direct_health_.broke;
+        // D3D11 直采后端只走 direct_health_；GL 后端的 D3D11 帧只走 WGL interop。
+        // 两套路径互斥，破裂标志也各管各的，避免未用路径的破裂连带触发 CPU 回读。
+        return use_d3d11_ ? direct_health_.broke : d3d11_health_.broke;
     }
     return false;
 }
@@ -498,8 +500,10 @@ bool Renderer::render(AVFrame* frame) {
         // 解码纹理 GPU 内拷贝到可共享纹理 → 驱动映射 GL 纹理直接采样，
         // 消除 sync DtoH 回读 + GL 二次上传的双 12~25MB/帧 拷贝
         // ════════════════════════════════════════════════════════
-        if (frame->format == AV_PIX_FMT_D3D11 ||
-            frame->format == AV_PIX_FMT_D3D11VA_VLD) {
+        if (!use_d3d11_ &&
+            (frame->format == AV_PIX_FMT_D3D11 ||
+             frame->format == AV_PIX_FMT_D3D11VA_VLD)) {
+            // 仅 GL 后端走 WGL interop；D3D11 直采后端（use_d3d11_）不进此分支。
             // 视频 pass 再拆两段：D3D11→GL 的 interop 拷贝 与 GL 绘制。
             // 上层 REND-TIMING 的 render= 是这两段之和（本机 1080p 约 4.0ms/帧），
             // 而 GPU 侧只占 0.55ms ⇒ 大头在 CPU 侧提交，必须先知道是哪一段。

@@ -1,6 +1,7 @@
 #ifndef DECODER_H
 #define DECODER_H
 
+#include <chrono>
 #include <mutex>
 #include <atomic>
 #include <deque>
@@ -97,6 +98,9 @@ public:
     std::string hwAdapterName();
     // 查询 HW 帧池 SW 像素格式（NV12/P010...），供管线协商 interop/pinned 传输模式
     AVPixelFormat getHwSwFormat() const;
+    // 延迟软解回退期间内部 pending 队列已达软水位（供上游暂停喂包做闭环背压，
+    // 而不是把无上限包积压进解码器；绝不因此丢包）。线程安全。
+    bool decodeBackpressured() const;
     // 供管线在 interop 运行期失败时手动降级传输（渲染线程调用）。
     // 返回新分配的 CPU 帧（调用方用 VideoFrameQueue::releaseFrame 归还）；
     // **hw_frame 所有权不变**，仍由调用方归还——本函数只借用它做回读。
@@ -221,6 +225,13 @@ private:
     // 回退因 pinned 槽仍活跃而延迟时，触发包必须与后续包分开保存。
     DeferredFallbackPacket deferred_fallback_pkt_;
     bool fallback_deferred_ = false;
+    // 延迟回退的重试退避与一次性 GL interop 清理标志（持 codec_mutex_ 访问）。
+    bool fallback_gl_shutdown_done_ = false;
+    std::chrono::steady_clock::time_point fallback_next_try_{};
+    int fallback_retry_shift_ = 0;
+    // 延迟回退期间弹出 out_frames_ 已收干帧返回下游（标准 CPU 传输，不占 pinned 槽）。
+    // 调用方须持有 codec_mutex_。
+    AVFrame* popDeferredOutputFrame();
 
     // 【POC 修复】收干式驱动的内部帧输出队列。
     // ffplay/CLI 均为 send 后循环 receive 到 EAGAIN（收干解码器输出）；

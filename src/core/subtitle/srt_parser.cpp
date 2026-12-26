@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <iostream>
+#include <vector>
 
 namespace jishi { namespace subtitle {
 
@@ -28,62 +29,53 @@ bool SrtParser::parseFromString(const std::string& raw_content, SubtitleTrack& t
         (unsigned char)content[2] == 0xBF) {
         content.erase(0, 3);
     }
-    std::istringstream stream(content);
-    std::string line;
 
     auto isNumberLine = [](const std::string& s) {
         if (s.empty()) return false;
         for (char c : s) {
-            if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+            if (c < '0' || c > '9') return false;
         }
         return true;
     };
-    auto skipBlockTail = [&]() {
-        std::string skip;
-        while (std::getline(stream, skip)) {
-            if (trim(skip).empty()) break;
+
+    // 按空行切块解析（SRT 块边界以空行为准）：
+    // 每块独立判定序号行（可选）/时间轴行/正文；坏块只丢本块，绝不跨空行吞掉下一块，
+    // 也不存在“序号行后紧跟空行导致后续合法块被跳过循环吞掉”的问题。
+    std::vector<std::string> block;
+    block.reserve(8);
+    auto flushBlock = [&]() {
+        if (block.empty()) return;
+        std::vector<std::string> lines;
+        lines.reserve(block.size());
+        for (const auto& b : block) {
+            if (!trim(b).empty()) lines.push_back(b);
         }
-    };
+        block.clear();
+        if (lines.empty()) return;
 
-    while (std::getline(stream, line)) {
-        std::string l = trim(line);
-        if (l.empty()) continue;
-
-        std::string timeline = l;
-        if (l.find("-->") == std::string::npos) {
-            // 序号行后必须是时间轴；缺失/非数字行不是新块起点，跳到空行再续。
-            if (!isNumberLine(l)) {
-                skipBlockTail();
-                continue;
-            }
-            if (!std::getline(stream, timeline)) break;
-            timeline = trim(timeline);
-            if (timeline.find("-->") == std::string::npos) {
-                skipBlockTail();
-                continue;
-            }
+        size_t tc_idx = 0;
+        if (isNumberLine(trim(lines[0]))) {
+            if (lines.size() < 2) return;
+            tc_idx = 1;
         }
+        const std::string timeline = trim(lines[tc_idx]);
+        const size_t arrow_pos = timeline.find("-->");
+        if (arrow_pos == std::string::npos) return;
 
-        size_t arrow_pos = timeline.find("-->");
-        std::string start_str = trim(timeline.substr(0, arrow_pos));
+        const std::string start_str = trim(timeline.substr(0, arrow_pos));
         std::string end_str = trim(timeline.substr(arrow_pos + 3));
-        // 时间码后可带坐标等尾随字段，但时间字段本身必须严格完整。
-        size_t end_sp = end_str.find_first_of(" \t");
+        // 时间轴允许空白分隔的显示坐标；黏连在数字后的垃圾由严格时间解析拒绝。
+        const size_t end_sp = end_str.find_first_of(" \t");
         if (end_sp != std::string::npos) end_str = end_str.substr(0, end_sp);
 
-        double start_time = parseTimestamp(start_str);
-        double end_time = parseTimestamp(end_str);
-        if (start_time < 0 || end_time < 0 || end_time < start_time) {
-            // 坏块整块跳过直到空行，防止正文中的纯数字行被误当成下一块序号。
-            skipBlockTail();
-            continue;
-        }
+        const double start_time = parseTimestamp(start_str);
+        const double end_time = parseTimestamp(end_str);
+        if (start_time < 0 || end_time < 0 || end_time < start_time) return;
 
         std::string text;
-        std::string text_line;
-        while (std::getline(stream, text_line)) {
-            text_line = trim(text_line);
-            if (text_line.empty()) break;
+        for (size_t i = tc_idx + 1; i < lines.size(); ++i) {
+            const std::string text_line = trim(lines[i]);
+            if (text_line.empty()) continue;
             if (!text.empty()) text += "\n";
             text += text_line;
         }
@@ -94,35 +86,61 @@ bool SrtParser::parseFromString(const std::string& raw_content, SubtitleTrack& t
             event.text = text;
             track.addEvent(event);
         }
-    }
+    };
 
+    std::istringstream stream(content);
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (trim(line).empty()) flushBlock();
+        else block.push_back(line);
+    }
+    flushBlock();
     return !track.isEmpty();
 }
 
 double SrtParser::parseTimestamp(const std::string& timestamp) {
-    // 严格格式: HH:MM:SS,mmm 或 HH:MM:SS.mmm；拒绝负号、越界、尾随垃圾。
-    if (timestamp.empty() ||
-        !std::isdigit(static_cast<unsigned char>(timestamp[0]))) {
-        return -1.0;
-    }
-    long long hours = 0, minutes = 0, seconds = 0, milliseconds = 0;
-    char colon1 = 0, colon2 = 0, sep = 0;
-    int consumed = 0;
-    const int n = sscanf(timestamp.c_str(), "%lld%c%lld%c%lld%c%lld%n",
-                         &hours, &colon1, &minutes, &colon2, &seconds, &sep,
-                         &milliseconds, &consumed);
-    if (n != 7 || consumed != static_cast<int>(timestamp.size())) {
-        return -1.0;
-    }
-    if (colon1 != ':' || colon2 != ':' || (sep != ',' && sep != '.')) {
-        return -1.0;
-    }
-    if (hours < 0 || minutes < 0 || seconds < 0 || milliseconds < 0) return -1.0;
-    if (minutes >= 60) return -1.0;
-    if (seconds >= 60) return -1.0;
-    if (milliseconds >= 1000) return -1.0;
+    // 严格 ASCII 数字段：HH:MM:SS,mmm（毫秒允许 1~3 位并按位补齐到毫秒）。
+    // 拒绝 +/- 号、内部空格（如 00:+1:02、00:00:01, 500）、尾随垃圾与超宽字段，
+    // 不用 sscanf %lld（会吞前导空白和 + 号且溢出属于 UB）。
+    const std::string t = trim(timestamp);
+    if (t.empty() || t[0] < '0' || t[0] > '9') return -1.0;
 
-    return hours * 3600.0 + minutes * 60.0 + seconds + milliseconds / 1000.0;
+    size_t p = 0;
+    auto readDigits = [&](size_t min_d, size_t max_d, long long* out,
+                          int* n_read) -> bool {
+        const size_t start = p;
+        long long v = 0;
+        while (p < t.size() && t[p] >= '0' && t[p] <= '9') {
+            if (p - start >= max_d) return false;   // 位数超上限直接拒绝
+            v = v * 10 + (t[p] - '0');
+            ++p;
+        }
+        const int n = static_cast<int>(p - start);
+        if (n < min_d || n > max_d) return false;
+        *out = v;
+        if (n_read) *n_read = n;
+        return true;
+    };
+    auto eatChar = [&](char c) -> bool {
+        if (p >= t.size() || t[p] != c) return false;
+        ++p;
+        return true;
+    };
+
+    long long h = 0, m = 0, s = 0, ms = 0;
+    int ms_digits = 0;
+    if (!readDigits(1, 6, &h, nullptr) || !eatChar(':')) return -1.0;
+    if (!readDigits(2, 2, &m, nullptr) || !eatChar(':')) return -1.0;
+    if (!readDigits(2, 2, &s, nullptr)) return -1.0;
+    if (p >= t.size() || (t[p] != ',' && t[p] != '.')) return -1.0;
+    ++p;
+    if (!readDigits(1, 3, &ms, &ms_digits) || p != t.size()) return -1.0;
+    if (m < 0 || m >= 60 || s < 0 || s >= 60 || ms < 0 || ms >= 1000) return -1.0;
+
+    if (ms_digits == 1) ms *= 100;        // ,5   -> 500ms
+    else if (ms_digits == 2) ms *= 10;    // ,50  -> 500ms
+    return static_cast<double>(h) * 3600.0 + static_cast<double>(m) * 60.0 +
+           static_cast<double>(s) + static_cast<double>(ms) / 1000.0;
 }
 
 std::string SrtParser::trim(const std::string& str) {

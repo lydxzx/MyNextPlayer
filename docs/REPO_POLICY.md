@@ -48,7 +48,7 @@
 | 内部文档/契约 | `docs/LOGGING.md`、`docs/TSAN.md` | 内部约定与契约，集成方不需要 |
 | 报告 | `BENCHMARK_REPORT_*.md`、`REPO_AUDIT_*.md`、任何 benchmark/审计报告 | 测试过程产物 |
 | 日志/截图/dump | `*.log`、`log/`、`screenshot_*.ppm`、`*.ppm`、`*.dump` | 运行期产物 |
-| 构建产物 | `build*/`、`dist/`、`*.exe`、`*.dll`、`*.so`、`*.a`（`third_party/` 除外）、`*.obj`、`*.pdb` | 可再生成 |
+| 构建产物/本地临时目录 | `build*/`、`dist/`、`out/`、`*.exe`、`*.dll`、`*.so`、`*.a`（`third_party/` 除外）、`*.obj`、`*.pdb` | 可再生成或本地一次性临时文件（`out/` 为本地临时脚本/产物目录，不入库也不强删） |
 | 工具目录 | `.trae/`、`.screenshots/`、`.vscode/`（若含本地配置）、`.qoder/`、`.workbuddy/`、`.codebuddy/` | 本机工具；三个 agent 目录含项目记忆/内部规范，公开快照必须排除 |
 | 播放源/媒体 | 任何 `.m3u`、`.m3u8`、`.ts`、`.m4s`、`.mp4`、`.mkv`、`.mpd`、抓包、截图样本 | **敏感 + 体积** |
 | 一次性脚本 | `auto_verify.sh`、`compare_benchmark.sh`、`monitor_player.sh`、`test_render_backends.sh`、压测/探针脚本 | 私有测试资产 |
@@ -199,6 +199,8 @@ build*/
 build_win_vcpkg*
 build_win_*.log*
 dist/
+# 本地一次性脚本与临时产物目录（不入库）
+out/
 
 # ===== 测试/门禁/私有资产 =====
 # 目录级忽略（替代逐文件白名单）

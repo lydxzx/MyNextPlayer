@@ -136,9 +136,11 @@ private:
     // 整队清空世代：只有 clear() 递增；dropBefore() 保留后缀，不得据此丢弃
     // 正在背压等待入队的新块。
     std::atomic<uint64_t> full_clear_gen_{0};
-    // 最近一次 dropBefore 的落点阈值（无 drop 时为负无穷）：背压块按自身
-    // PTS 判断是否属于应丢弃的前缀，而不是被 clear_mark 的前移一概拒绝。
+    // 最近一次实际前移水位的 dropBefore 落点阈值与世代号：只对“进入 pushBlocking
+    // 之后才发生 dropBefore”的背压块按其有效 PTS 判断；晚到的正常新块和无 PTS
+    // （AV_NOPTS_VALUE/NaN）块绝不受历史阈值残留影响（与 push 行为一致）。
     std::atomic<double> drop_target_pts_{-1.7976931348623157e308};
+    std::atomic<uint64_t> drop_gen_{0};
     // 【修复·seek 旧音残留】clear 时刻的写指针快照：消费线程若发现世代变了，
     // 必须把 read_pos 抬到该快照（丢弃 clear 之前写入的全部旧 PCM）。
     // 之前只靠"拷贝前后校验世代"，只能发现**本次 pop 期间**发生的 clear；
@@ -165,7 +167,7 @@ private:
     uint64_t consumedHorizonLocked() const;
     void pruneLocked();
     bool pushInternal(const uint8_t* data, int size, double pts,
-                      bool require_epoch, uint64_t epoch);
+                      bool from_blocking, uint64_t epoch, uint64_t drop_gen0);
 
     // 生产者视角的"已占用字节"：以逻辑水位
     // horizon = max(read_pos, clear_mark) 为起点。clear()/dropBefore() 已丢弃

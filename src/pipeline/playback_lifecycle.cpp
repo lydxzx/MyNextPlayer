@@ -122,6 +122,70 @@ void AsyncPipeline::restoreAudioAfterResume() {
     }
 }
 
+AsyncPipeline::AudioReopenOutcome AsyncPipeline::reopenAudioDeviceInPlace() {
+    AudioReopenOutcome r;
+    const bool paused = pause_.paused_.load(std::memory_order_relaxed);
+    const bool had_clock = audio_output_.audioClockValid();
+    // 设备还开着且时钟有效时记录相对已播秒数（audioClockSeconds 口径，未乘倍速），
+    // 重开成功后据此桥接锚点；resetDevice 后该值归 0，必须先取。
+    const double rel_before = had_clock ? audio_output_.audioClockSeconds() : 0.0;
+    const double pos_before = getCurrentTime();
+    r.pos_s = pos_before;
+
+    // 销毁旧后端并作废旧锚（resetDevice 内部 invalidateAudioClock + 清 pending）。
+    audio_output_.resetDevice();
+
+    if (paused) {
+        // 暂停态设备本就不开：登记 pending 锚点使恢复时 start()->openDevice()
+        // 后 audioClockValid() 为真，再由 restoreAudioAfterResume 用冻结秒数还原。
+        // 不改 clock_offset_/paused_media_time_，也不递增 clock_epoch_。
+        audio_output_.anchorAudioClock(pos_before);
+        r.ok = true;
+        r.deferred = true;
+        return r;
+    }
+
+    if (pause_.audio_start_gate_.load(std::memory_order_relaxed)) {
+        // 音频启动门控尚未放行（首帧未呈现/在途 seek）：只重建后端不越权开声，
+        // 保持时钟无效，由正常门控放行路径重锚并启动设备。
+        audio_output_.invalidateAudioClock();
+        r.ok = true;
+        r.deferred = true;
+        return r;
+    }
+
+    audio_output_.start();
+    if (!audio_output_.isOpen() || audio_output_.deviceLost()) {
+        // 重开失败：不留半残时钟，交由上层退避续试。
+        audio_output_.invalidateAudioClock();
+        r.ok = false;
+        return r;
+    }
+
+    if (had_clock) {
+        // 关键不变量：clock_offset_ 与 first_video_pts_ 均未变，把设备钟相对秒数
+        // 恢复到重开前的 rel_before ⇒ mediaClock() = audioClockSeconds()*speed*tempo
+        // 连续 ⇒ sync_policy 的 video_time - mediaClock() 不突跳，进度条也不回退。
+        audio_output_.resumeAudioClockAfterPause(rel_before);
+        r.clock_bridged = true;
+    } else {
+        // 重开前时钟本就无效（如设备丢失期间墙钟回退）：不凭空造音频锚，
+        // 保持时钟无效交给后续起播对齐/门控重锚，避免把旧相对秒数硬套到错位的 PCM 上。
+        audio_output_.invalidateAudioClock();
+    }
+
+    // 停走守卫/上一帧采样读数复位：设备刚 start 处于起播瞬态，清掉守卫外推残留；
+    // last_sync_audio_clock_ 置 -1 让下一帧跳过单拍 clock_step 判据。
+    aclk_.guard_off.store(false, std::memory_order_relaxed);
+    aclk_.last_rel.store(-1.0, std::memory_order_relaxed);
+    aclk_.last_ms.store(0, std::memory_order_relaxed);
+    aclk_.stalled.store(false, std::memory_order_relaxed);
+    last_sync_audio_clock_ = -1.0;
+
+    r.ok = true;
+    return r;
+}
+
 void AsyncPipeline::resetResumeSampling() {
     // 【拖动静音】继续播放：恢复 PCM 增益（若连击窗仍在，交给 scrubAudioTick）
     endScrubMute("resume");

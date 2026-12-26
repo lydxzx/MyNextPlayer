@@ -10,6 +10,7 @@
 #include "control/mnp_player.h"
 
 #include "control/mnp_control.h"
+#include "control/mnp_control_internal.h"
 #include "mnp/version.h"
 
 #include <cstdarg>
@@ -37,30 +38,6 @@ int submit(MnpPlayer* p, const char* fmt, ...) {
         return MNP_PLAYER_ERR_INVALID;
     }
     return mnp_ctl_command(ctl_of(p), cmd);
-}
-
-bool get_key(MnpPlayer* p, const char* key, char* buf, size_t cap) {
-    if (!p || !key || !buf || cap == 0) {
-        return false;
-    }
-    buf[0] = '\0';
-    return mnp_ctl_get_state(ctl_of(p), key, buf, cap) > 0;
-}
-
-double get_double(MnpPlayer* p, const char* key, double def) {
-    char b[128];
-    if (!get_key(p, key, b, sizeof(b))) {
-        return def;
-    }
-    return std::atof(b);
-}
-
-int get_int(MnpPlayer* p, const char* key, int def) {
-    char b[128];
-    if (!get_key(p, key, b, sizeof(b))) {
-        return def;
-    }
-    return std::atoi(b);
 }
 
 }  // namespace
@@ -140,30 +117,43 @@ int mnp_player_get_state(MnpPlayer* p, MnpPlayerState* out) {
     if (!p || !out) {
         return MNP_PLAYER_ERR_INVALID;
     }
-    std::memset(out, 0, sizeof(*out));
-    out->abi_version = MNP_PLAYER_ABI_VERSION;
-    out->volume = get_int(p, "volume", -1);
-    out->speed = get_double(p, "speed", -1.0);
-    out->position = get_double(p, "pos", 0.0);
-    out->duration = get_double(p, "dur", 0.0);
-    out->paused = get_int(p, "paused", 0) != 0;
-    out->eof = get_int(p, "eof", 0) != 0;
-    out->width = get_int(p, "width", 0);
-    out->height = get_int(p, "height", 0);
-    // 对外口径与状态查询一致：位置不越过片长，且任何时长下都不为负。
-    if (out->position < 0) out->position = 0;
-    if (out->duration > 0 && out->position > out->duration) {
-        out->position = out->duration;
+    try {
+        std::memset(out, 0, sizeof(*out));
+        out->abi_version = MNP_PLAYER_ABI_VERSION;
+        // 批量一次读取：保持原键序（重入 provider 在 pos 处清除时行为不变），
+        // 快照 map 部分在同一把锁内取齐，避免 10 次独立 get_state 间被穿插改写。
+        char b0[32], b1[64], b2[64], b3[64], b4[16], b5[16], b6[32], b7[32];
+        char b8[sizeof(out->audio_device)], b9[sizeof(out->error)];
+        const char* keys[] = {"volume", "speed", "pos", "dur", "paused", "eof",
+                              "width", "height", "audio_device", "error"};
+        char* bufs[] = {b0, b1, b2, b3, b4, b5, b6, b7, b8, b9};
+        const size_t caps[] = {sizeof(b0), sizeof(b1), sizeof(b2), sizeof(b3),
+                               sizeof(b4), sizeof(b5), sizeof(b6), sizeof(b7),
+                               sizeof(b8), sizeof(b9)};
+        jishi::control::readStateBatch(ctl_of(p), keys, bufs, caps, 10);
+
+        auto num_or = [](const char* s, double def) -> double {
+            return (s && s[0]) ? std::atof(s) : def;
+        };
+        out->volume = (int)num_or(b0, -1.0);
+        out->speed = num_or(b1, -1.0);
+        out->position = num_or(b2, 0.0);
+        out->duration = num_or(b3, 0.0);
+        out->paused = num_or(b4, 0.0) != 0.0 ? 1 : 0;
+        out->eof = num_or(b5, 0.0) != 0.0 ? 1 : 0;
+        out->width = (int)num_or(b6, 0.0);
+        out->height = (int)num_or(b7, 0.0);
+        // 对外口径与状态查询一致：位置不越过片长，且任何时长下都不为负。
+        if (out->position < 0) out->position = 0;
+        if (out->duration > 0 && out->position > out->duration) {
+            out->position = out->duration;
+        }
+        std::snprintf(out->audio_device, sizeof(out->audio_device), "%s", b8);
+        std::snprintf(out->error, sizeof(out->error), "%s", b9);
+        return MNP_PLAYER_OK;
+    } catch (...) {
+        return MNP_PLAYER_ERR_INVALID;
     }
-    char dev[sizeof(out->audio_device)];
-    if (get_key(p, "audio_device", dev, sizeof(dev))) {
-        std::snprintf(out->audio_device, sizeof(out->audio_device), "%s", dev);
-    }
-    char err[sizeof(out->error)];
-    if (get_key(p, "error", err, sizeof(err))) {
-        std::snprintf(out->error, sizeof(out->error), "%s", err);
-    }
-    return MNP_PLAYER_OK;
 }
 
 int mnp_player_poll_event(MnpPlayer* p, int* event, double* arg,

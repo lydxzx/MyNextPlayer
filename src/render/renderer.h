@@ -98,14 +98,15 @@ namespace jishi { namespace render {
 
         // 【方案1】CUDA 零拷贝支持
         bool probeCudaInterop();            // load 阶段探测 CUDA-GL interop（GL 上下文当前）
-        // 是否仍有任一路径处于 interop 破裂状态（诊断/换源日志用）。
-        // 各后端破裂状态互相独立：某一路径判破不会连带另一路径立即判破。
-        bool cudaInteropBroken() const {
+        // 是否仍有任一路径处于 interop 破裂状态（仅诊断/换源日志用，不参与选路）。
+        bool anyInteropBroken() const {
             return cuda_health_.broke || vaapi_health_.broke ||
                    d3d11_health_.broke || direct_health_.broke ||
                    generic_health_.broke;
         }
-        // 按帧像素格式查询对应路径是否破裂（管线降级判定用）
+        // 管线运行期是否需要把该 HW 帧降级为 CPU 传输：按当前渲染后端实际使用的
+        // 路径判定（use_d3d11_ 直采后端看 direct_health_，GL 后端看 d3d11_health_），
+        // 不被未使用路径的破裂标志连带污染。
         bool interopBrokenForFormat(int av_pix_format) const;
 #ifndef _WIN32
         // 【VAAPI 零拷贝】load 阶段探测 EGL dma-buf 导入能力（GL 上下文当前）。

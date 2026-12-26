@@ -1015,12 +1015,9 @@ bool cuda_gfx_release_pinned() {
     return true;
 }
 
-bool cuda_gfx_release_session() {
-    // 旧 CUDA 设备上下文即将销毁：凡属于它的资源都必须在这里归还。
-    // 顺序：先 GL interop 资源，再锁页环，最后自有 stream。
-    cuda_gfx_shutdown_gl();
-    if (!cuda_gfx_release_pinned()) return false;
+namespace {
 
+bool finishSessionRelease() {
     if (g_own_stream && g_stream && g_fns.ok && g_ctx_ready) {
         CtxGuard g;
         if (g.pushed) g_fns.cuStreamDestroy(g_stream);
@@ -1048,6 +1045,44 @@ bool cuda_gfx_release_session() {
     g_ff_fail_count = 0;
     g_slot_w = g_slot_h = 0;
     return true;
+}
+
+}  // namespace
+
+bool cuda_gfx_release_session() {
+    // 旧 CUDA 设备上下文即将销毁：凡属于它的资源都必须在这里归还。
+    // 顺序：先 GL interop 资源，再锁页环，最后自有 stream。
+    cuda_gfx_shutdown_gl();
+    if (!cuda_gfx_release_pinned()) return false;
+    return finishSessionRelease();
+}
+
+// 非阻塞释放 pinned 槽：槽全空闲（无 AVFrame 引用）才释放并返回 true，否则立即返回 false。
+static bool tryReleasePinnedNoWait() {
+    if (!g_fns.ok || g_slots.empty()) {
+        return true;
+    }
+    CtxGuard g;
+    if (!g.pushed) return false;
+    std::lock_guard<std::mutex> lk(g_slot_mutex);
+    const bool all_inactive = std::none_of(
+        g_slots.begin(), g_slots.end(),
+        [](const std::unique_ptr<PinSlot>& s) { return !s || !s->active; });
+    if (!all_inactive) return false;   // 不做 wait_for，立即让调用方退避后再试
+
+    for (auto& sp : g_slots) {
+        PinSlot& s = *sp;
+        if (s.base) { free_slot_mem(s.base, g_malloc_ring); s.base = nullptr; }
+        if (s.ev) { g_fns.cuEventDestroy(s.ev); s.ev = nullptr; }
+    }
+    g_slots.clear();
+    g_slot_count = 0;
+    return true;
+}
+
+bool cuda_gfx_try_release_session() {
+    if (!tryReleasePinnedNoWait()) return false;
+    return finishSessionRelease();
 }
 
 // 测试取证：读/写锁页环四枚降级标志（无 CUDA/GL 副作用）。

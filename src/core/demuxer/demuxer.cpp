@@ -650,8 +650,8 @@ bool Demuxer::readOn(const InputHandle& session, AVPacket* pkt, int* ret) {
     return true;
 }
 
-bool Demuxer::read(AVPacket* pkt) {
-    return readOn(currentInput(), pkt, nullptr);
+bool Demuxer::read(AVPacket* pkt, int* ret) {
+    return readOn(currentInput(), pkt, ret);
 }
 
 bool Demuxer::seek(double timestamp) {

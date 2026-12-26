@@ -51,10 +51,16 @@ public:
     void render(double current_time);
     
     // 获取渲染结果纹理（供外部使用）
-    SDL_Texture* getTexture() const { return subtitle_texture_; }
+    SDL_Texture* getTexture() const {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        return subtitle_texture_;
+    }
     
     // 【OpenGL 支持】获取当前帧的 ASS_Image 链表（不修改 CPU 逻辑）
-    ASS_Image* getAssImageList() const { return current_ass_images_; }
+    ASS_Image* getAssImageList() const {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        return current_ass_images_;
+    }
     
     // 【OpenGL OSD 支持】获取 OSD 状态信息
     enum OsdStaticType { OSD_NONE, OSD_PLAY, OSD_PAUSE, OSD_MUTE };
@@ -110,16 +116,24 @@ public:
     // 注册并激活；nextSubtitleTrack 循环切换（T 键，OSD 显示文件名）
     bool addSubtitleFile(const std::string& filepath);
     void nextSubtitleTrack();
-    const std::string& currentSubtitleName() const { return subtitle_active_name_; }
+    // 返回当前外挂字幕文件名（按值拷贝，跨线程读取不返回成员引用）
+    std::string currentSubtitleName() const {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        return subtitle_active_name_;
+    }
     // 控制条文字：用 OSD 同源字体（libass）把任意文本渲染成
     // 透明底白字 RGBA 位图，供底部控制条合成（与顶栏 OSD 观感一致）。
     bool renderTextImage(const std::string& text, int font_px,
                          std::vector<unsigned char>* rgba,
                          int* out_w, int* out_h);
     // 控制条字幕菜单：文件列表 / 当前激活项 / 关闭字幕
-    size_t subtitleFileCount() const { return subtitle_files_.size(); }
+    size_t subtitleFileCount() const {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        return subtitle_files_.size();
+    }
     std::string subtitleFileName(size_t index) const;
     int activeSubtitleIndex() const {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
         return subtitle_active_valid_ ? (int)subtitle_active_ : -1;
     }
     void disableSubtitle();
@@ -127,8 +141,14 @@ public:
     bool activateSubtitleIndex(int index);
     // 换源：清空所有外挂字幕注册与当前轨（同一管线二次 load）
     void clearSubtitles();
-    void setSubtitlesVisible(bool visible) { subtitles_visible_ = visible; }
-    bool subtitlesVisible() const { return subtitles_visible_; }
+    void setSubtitlesVisible(bool visible) {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        subtitles_visible_ = visible;
+    }
+    bool subtitlesVisible() const {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        return subtitles_visible_;
+    }
     SDL_Texture* getOsdTexture() const { return osd_texture_; }
     
     // 【死命令】获取OSD位图原始数据（RGBA格式），用于直接上传OpenGL
@@ -343,6 +363,8 @@ private:
     // 【复审修复】OSD 事件来自 demux（重连/切档）与渲染（按键）两路，合成只在
     // 渲染线程；recursive 允许合成入口与内部 getter 重入。
     mutable std::recursive_mutex osd_mu_;
+    // 保护外挂字幕轨道/文件表/激活状态/字幕纹理：渲染读取与跨线程切轨/关闭/换源互斥。
+    mutable std::recursive_mutex sub_mu_;
     
     // 【底部状态栏】固定区域渲染
     // 【统一缩放】按用户实测校准的两级比例：

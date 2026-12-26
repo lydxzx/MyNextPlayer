@@ -1620,19 +1620,19 @@ AsyncPipeline::DemuxReadResult AsyncPipeline::pumpPacket(AVPacket* pkt) {
     bool read_ok;
     bool worker_timeout = false;   // worker 队列空 50ms ≠ 读失败
     demux_phase_.store(kDemuxPhasePop, std::memory_order_relaxed);
+    int read_ret = 0;
     if (io_worker_active_) {
         int wret = 0;
         read_ok = io_worker_->pop(pkt, 50, &wret);
         if (!read_ok) {
             if (wret != 0) {
-                // 错误/EOF 记录：同步到 Demuxer 的错误码语义（供下方判定）
-                demuxer_.setLastReadRet(wret);
+                read_ret = wret;   // 直接使用本次 worker 投递的错误码，不跨会话猜 input_->last_ret
             } else {
                 worker_timeout = true;
             }
         }
     } else {
-        read_ok = demuxer_.read(pkt);
+        read_ok = demuxer_.read(pkt, &read_ret);
     }
     double read_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - read_start).count();
@@ -1644,13 +1644,14 @@ AsyncPipeline::DemuxReadResult AsyncPipeline::pumpPacket(AVPacket* pkt) {
     DemuxReadResult result;
     result.ok = read_ok;
     result.worker_timeout = worker_timeout;
+    result.last_ret = read_ret;
     result.read_ms = read_ms;
     return result;
 }
 
 // demuxLoop 的读失败段（原样搬出）：worker 超时重试、真 EOF 置位、网络源
 // 断流重连。所有分支都只 sleep 后回到循环顶部（原 continue 改 return）。
-void AsyncPipeline::handleEofOrFailure(bool worker_timeout) {
+void AsyncPipeline::handleEofOrFailure(bool worker_timeout, int read_ret) {
     // pop 超时不是读失败：worker 还在读，只是 50ms 内没交出包
     // （seek 停车清队后、drvfs 慢读时很常见）。旧代码这时仍去看
     // lastReadRet()——那是**上一次**的真实错误码，于是"真 EOF 之后 seek
@@ -1665,7 +1666,7 @@ void AsyncPipeline::handleEofOrFailure(bool worker_timeout) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         return;
     }
-    classifyEofOrNetworkFailure();
+    classifyEofOrNetworkFailure(read_ret);
     maybeReconnectAfterReadFailure();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }

@@ -20,7 +20,9 @@ namespace jishi { namespace core {
         bool open(const std::string& path);
         int getVideoStreamIndex() const;
         int getAudioStreamIndex() const;
-        bool read(AVPacket* pkt);
+        // 读取一个包；ret 非空时带回本次 av_read_frame 的原始返回码（调用方应直接用
+        // 该出参判 EOF/错误，不要跨会话猜 lastReadRet()）。
+        bool read(AVPacket* pkt, int* ret = nullptr);
 
         // 会话句柄：IO worker 在 start 时绑定自己的连接，之后
         // 即使 Demuxer 已 close/open 换代，残留的旧线程也只读自己那条连接

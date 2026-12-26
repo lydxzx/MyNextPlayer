@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -21,7 +22,9 @@ using SockLen = int;
 #define MNP_INVALID_SOCKET INVALID_SOCKET
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using SockLen = socklen_t;
@@ -50,7 +53,29 @@ void sleepMs(int ms) {
 #endif
 }
 
+bool wouldBlockIo() {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+bool setNonBlocking(int fd) {
+#ifdef _WIN32
+    u_long mode = 1;
+    return ioctlsocket((SOCKET)fd, FIONBIO, &mode) == 0;
+#else
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return false;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
+#endif
+}
+
+// 在非阻塞 socket 上完整发完 text：遇到 EAGAIN 等 select 可写再发，
+// 单次发送最长等待 5s（防止卡死读取的慢客户端拖死整个多客户端循环）。
 bool sendAll(int fd, const std::string& text) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     size_t off = 0;
     while (off < text.size()) {
 #ifdef _WIN32
@@ -58,8 +83,30 @@ bool sendAll(int fd, const std::string& text) {
 #else
         ssize_t n = ::send(fd, text.data() + off, text.size() - off, MSG_NOSIGNAL);
 #endif
-        if (n <= 0) return false;
-        off += (size_t)n;
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && wouldBlockIo()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            const long long remain_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            timeval tv{};
+            tv.tv_sec = static_cast<long>(remain_ms / 1000);
+            tv.tv_usec = static_cast<long>((remain_ms % 1000) * 1000);
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+#ifdef _WIN32
+            int sel = ::select(0, nullptr, &wfds, nullptr, &tv);
+#else
+            int sel = ::select(fd + 1, nullptr, &wfds, nullptr, &tv);
+#endif
+            if (sel <= 0) return false;
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -420,57 +467,128 @@ int main(int argc, char** argv) {
     MNP_LOGI_OUT("Media", "listen.ready host=127.0.0.1 port=%d count=%d", port,
                  mnp_media_count(list));
 
+    // 非阻塞 listen + 非阻塞客户端 + select 多路复用：
+    // REST 等前端会持有常驻长连接，旧实现 accept 后阻塞 recv 到该连接断开才 accept 下一个，
+    // 导致长连接占住服务端后第二个客户端永远得不到服务。单线程共享同一个 Session，
+    // 不引入额外线程或锁。
+    setNonBlocking(server);
+    struct ClientConn {
+        int fd;
+        std::string pending;
+    };
+    constexpr size_t kMaxClients = 32;   // Windows FD_SETSIZE=64：server + 32 客户端远小于上限
+    std::vector<ClientConn> clients;
+
     bool running = true;
     int acceptFailures = 0;
     while (running) {
-        int client = (int)accept(server, nullptr, nullptr);
-        if (client == (int)MNP_INVALID_SOCKET) {
-            // 忙等退避：连续失败按指数退避睡眠（封顶 100ms），避免 accept 瞬时
-            // 失败时占满 CPU；不引入额外线程。
-            sleepMs(mnp_media::acceptBackoffMs(acceptFailures));
-            ++acceptFailures;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(server, &rfds);
+        int max_fd = server;
+        for (const auto& c : clients) {
+            FD_SET(c.fd, &rfds);
+            if (c.fd > max_fd) max_fd = c.fd;
+        }
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 50000;   // 50ms tick：空闲时低占用，有连接即醒
+#ifdef _WIN32
+        int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+        int sel = ::select(max_fd + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+        if (sel < 0) {
+#ifdef _WIN32
+            if (WSAGetLastError() == WSAEINTR) continue;
+#else
+            if (errno == EINTR) continue;
+#endif
+            sleepMs(5);
             continue;
         }
-        acceptFailures = 0;
-        std::string pending;
-        char chunk[4096];
-        bool client_open = true;
-        while (client_open) {
-#ifdef _WIN32
-            int n = ::recv((SOCKET)client, chunk, sizeof(chunk), 0);
-#else
-            ssize_t n = ::recv(client, chunk, sizeof(chunk), 0);
-#endif
-            if (n <= 0) break;
-            pending.append(chunk, (size_t)n);
-            // 客户端持续不发 '\n' 时 pending 无上界增长：超过 2*kLineMax 即断开该
-            // 连接并记日志，不等换行（kLineMax 只在切出换行后才检查单行长度）。
-            if (pending.size() > (size_t)2 * kLineMax) {
-                MNP_LOGW_ERR("Media", "client fd=%d pending=%zu exceeded cap, drop",
-                             client, pending.size());
-                reply(client, "ERR -1 buffer overflow");
-                client_open = false;
-                break;
-            }
-            size_t nl = 0;
-            while ((nl = pending.find('\n')) != std::string::npos) {
-                std::string line = pending.substr(0, nl);
-                pending.erase(0, nl + 1);
-                if (line.size() > kLineMax) {
-                    reply(client, "ERR -1 line too long");
+
+        // 1) 接入新连接
+        if (FD_ISSET(server, &rfds)) {
+            for (int guard = 0; guard < 16; ++guard) {
+                int client = (int)accept(server, nullptr, nullptr);
+                if (client == (int)MNP_INVALID_SOCKET) {
+                    if (wouldBlockIo()) break;
+                    // 连续非阻塞 accept 失败退避，避免占满 CPU。
+                    sleepMs(mnp_media::acceptBackoffMs(acceptFailures));
+                    ++acceptFailures;
+                    break;
+                }
+                acceptFailures = 0;
+                setNonBlocking(client);
+                if (clients.size() >= kMaxClients) {
+                    reply(client, "ERR -1 too many clients");
+                    closeSocket(client);
                     continue;
                 }
-                if (!handleLine(session, client, line)) {
-                    running = false;
-                    client_open = false;
+                clients.push_back({client, std::string()});
+            }
+        }
+
+        // 2) 服务已连接客户端（断开即清理并按脏标记落盘）
+        for (size_t i = 0; i < clients.size() && running;) {
+            const int fd = clients[i].fd;
+            bool closed = false;
+            if (FD_ISSET(fd, &rfds)) {
+                char chunk[4096];
+                for (;;) {
+#ifdef _WIN32
+                    int n = ::recv((SOCKET)fd, chunk, sizeof(chunk), 0);
+#else
+                    ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+#endif
+                    if (n > 0) {
+                        clients[i].pending.append(chunk, (size_t)n);
+                        // 客户端持续不发 '\n' 时 pending 无上界增长：超过 2*kLineMax 即断开。
+                        if (clients[i].pending.size() > (size_t)2 * kLineMax) {
+                            MNP_LOGW_ERR("Media", "client fd=%d pending=%zu exceeded cap, drop",
+                                         fd, clients[i].pending.size());
+                            reply(fd, "ERR -1 buffer overflow");
+                            closed = true;
+                            break;
+                        }
+                        size_t nl = 0;
+                        while ((nl = clients[i].pending.find('\n')) != std::string::npos) {
+                            std::string line = clients[i].pending.substr(0, nl);
+                            clients[i].pending.erase(0, nl + 1);
+                            if (line.size() > kLineMax) {
+                                reply(fd, "ERR -1 line too long");
+                                continue;
+                            }
+                            if (!handleLine(session, fd, line)) {
+                                running = false;
+                                closed = true;
+                                break;
+                            }
+                        }
+                        if (closed) break;
+                        continue;
+                    }
+                    if (n == 0) {
+                        closed = true;
+                        break;
+                    }
+                    if (wouldBlockIo()) break;
+                    closed = true;
                     break;
                 }
             }
+            if (closed) {
+                closeSocket(fd);
+                clients.erase(clients.begin() + i);
+                persist(session);
+                continue;
+            }
+            ++i;
         }
-        closeSocket(client);
-        if (running) persist(session);
     }
 
+    for (const auto& c : clients) closeSocket(c.fd);
     closeSocket(server);
     if (!state_path.empty()) persist(session);
     mnp_media_destroy(list);

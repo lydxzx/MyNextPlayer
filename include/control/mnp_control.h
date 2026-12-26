@@ -33,7 +33,11 @@ int mnp_ctl_version(void);
 
 typedef struct MnpControl MnpControl;
 
-/* 创建/销毁控制上下文 */
+/* 创建/销毁控制上下文。
+ * 契约：销毁前调用方须确保其它线程不再并发调用同一非默认句柄。
+ * 在 provider 回调内由同线程调用 mnp_ctl_destroy 会被安全拒绝且不释放句柄
+ *（只记一条 [SDK] 告警日志），句柄仍可在回调退出后正常销毁。
+ * mnp_ctl_default() 是进程内静态对象，mnp_ctl_destroy 对它恒为幂等 no-op。 */
 MnpControl* mnp_ctl_create(void);
 void mnp_ctl_destroy(MnpControl* ctl);
 
@@ -57,6 +61,9 @@ int mnp_ctl_poll(MnpControl* ctl, int* event, double* arg,
                  char* str_buf, size_t str_cap);
 
 /* 状态键值（宿主写入、客户端读取；近似读快照）
+ * 说明：mnp_ctl_set_state 是宿主本地快照写入接口；跨进程 IPC 的 "set <k> <v>"
+ * 命令仅允许自定义键，写 pos/dur/volume/speed/paused/eof/width/height/audio_device/error
+ * 等保留状态键会被拒绝（返回 ERR reserved_state），防止外部客户端伪造播放状态。
  * set：0=成功，-1=参数无效；get：返回写入字节数，0=未知 key */
 int mnp_ctl_set_state(MnpControl* ctl, const char* key, const char* value);
 int mnp_ctl_get_state(MnpControl* ctl, const char* key, char* buf, size_t cap);

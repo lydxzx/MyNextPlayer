@@ -712,7 +712,7 @@ void AsyncPipeline::resetSessionForLoad() {
     // 上一片的 interop 失败不该锁住本片（只置位、无复位 = 进程余生走 CPU 回读）。
     // 打在复位之前：门禁要证的是"复位发生在 load 时序里、且知道上一片的状态"。
     MNP_LOGD_STREAM_OUT("Config", "interop health reset (was_broken=" <<
-                    (renderer_.cudaInteropBroken() ? "1" : "0") << ")");
+                    (renderer_.anyInteropBroken() ? "1" : "0") << ")");
     renderer_.resetInteropHealth();
     interop_downgrade_logged_ = false;      // 每个源允许报一次真实降级原因
     seek_coord_.seek_done_flag_.store(0);   // 随迁

@@ -19,6 +19,7 @@ extern "C" {
 namespace jishi { namespace render {
 
 void SubtitleRenderer::render(double current_time) {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     // 字幕延迟：正延迟=字幕延后显示（渲染时间轴后移）
     double delayed_time = current_time - subtitle_delay_;
 
@@ -186,6 +187,7 @@ void SubtitleRenderer::processAssImages(ASS_Image* img_list, SDL_Texture*& textu
 }
 
 void SubtitleRenderer::renderTo(SDL_Renderer* renderer, int video_width, int video_height) {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     if (!renderer) {
         return;
     }
@@ -342,6 +344,7 @@ void SubtitleRenderer::renderTo(SDL_Renderer* renderer, int video_width, int vid
 }
 
 void SubtitleRenderer::cleanup() {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     // 位图双缓冲池 / 频谱池是 malloc 裸块，与 libass 是否初始化无关：先释放，
     // 避免"未走 libass 初始化但池已扩容"这条析构路径漏 free 裸块。
     if (osd_bitmap_data_) {

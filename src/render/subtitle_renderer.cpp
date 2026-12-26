@@ -404,6 +404,93 @@ static std::string lowerAscii(std::string s) {
     return s;
 }
 
+// 解析 <font color="..."> 属性值（#RRGGBB、#RGB 或常见命名颜色）为 RGB。
+static bool parseFontColorValue(const std::string& raw_val, int* r, int* g, int* b) {
+    const std::string val = lowerAscii(raw_val);
+    if (val.empty()) return false;
+    auto hexv = [](char h) -> int {
+        if (h >= '0' && h <= '9') return h - '0';
+        if (h >= 'a' && h <= 'f') return 10 + (h - 'a');
+        return -1;
+    };
+    if (val[0] == '#') {
+        if (val.size() == 7) {
+            int v[6];
+            for (int k = 0; k < 6; ++k) {
+                v[k] = hexv(val[k + 1]);
+                if (v[k] < 0) return false;
+            }
+            *r = v[0] * 16 + v[1];
+            *g = v[2] * 16 + v[3];
+            *b = v[4] * 16 + v[5];
+            return true;
+        }
+        if (val.size() == 4) {
+            int v[3];
+            for (int k = 0; k < 3; ++k) {
+                v[k] = hexv(val[k + 1]);
+                if (v[k] < 0) return false;
+            }
+            *r = v[0] * 17;
+            *g = v[1] * 17;
+            *b = v[2] * 17;
+            return true;
+        }
+        return false;
+    }
+    struct Named { const char* name; int r, g, b; };
+    static const Named kNamed[] = {
+        {"red", 255, 0, 0},       {"blue", 0, 0, 255},       {"green", 0, 128, 0},
+        {"lime", 0, 255, 0},      {"yellow", 255, 255, 0},   {"white", 255, 255, 255},
+        {"black", 0, 0, 0},       {"cyan", 0, 255, 255},     {"aqua", 0, 255, 255},
+        {"magenta", 255, 0, 255}, {"fuchsia", 255, 0, 255},  {"orange", 255, 165, 0},
+        {"purple", 128, 0, 128},  {"gray", 128, 128, 128},   {"grey", 128, 128, 128},
+        {"silver", 192, 192, 192},{"maroon", 128, 0, 0},     {"navy", 0, 0, 128},
+        {"teal", 0, 128, 128},    {"olive", 128, 128, 0},    {"brown", 165, 42, 42},
+        {"pink", 255, 192, 203},
+    };
+    for (const auto& n : kNamed) {
+        if (val == n.name) {
+            *r = n.r; *g = n.g; *b = n.b;
+            return true;
+        }
+    }
+    return false;
+}
+
+// 从 <font ...> 标签内容里提取 color= 属性值（支持单双引号或无引号；不匹配 bgcolor 等子串）。
+static std::string extractFontColorAttr(const std::string& tag) {
+    const std::string lt = lowerAscii(tag);
+    size_t cp = lt.find("color");
+    while (cp != std::string::npos) {
+        const bool boundary_ok = (cp > 0 &&
+                                  (std::isspace((unsigned char)lt[cp - 1]) || lt[cp - 1] == '/'));
+        if (boundary_ok) {
+            size_t q = cp + 5;
+            while (q < tag.size() && std::isspace((unsigned char)tag[q])) ++q;
+            if (q < tag.size() && tag[q] == '=') {
+                ++q;
+                while (q < tag.size() && std::isspace((unsigned char)tag[q])) ++q;
+                if (q >= tag.size()) return std::string();
+                if (tag[q] == '"' || tag[q] == '\'') {
+                    const char quote = tag[q++];
+                    const size_t end = tag.find(quote, q);
+                    if (end == std::string::npos) return tag.substr(q);
+                    return tag.substr(q, end - q);
+                }
+                size_t end = q;
+                while (end < tag.size() &&
+                       !std::isspace((unsigned char)tag[end]) && tag[end] != '>') {
+                    ++end;
+                }
+                return tag.substr(q, end - q);
+            }
+        }
+        cp = lt.find("color", cp + 5);
+    }
+    return std::string();
+}
+
 static std::string sanitizeSrtText(const std::string& in) {
     std::string out;
     out.reserve(in.size() + 16);
@@ -432,43 +519,16 @@ static std::string sanitizeSrtText(const std::string& in) {
                         out += "\\N";
                     } else if (name == "font") {
                         if (closing) {
-                            out += "{\\r}";
+                            // 只复位主色到样式默认（{\c}），不连带清掉 <i>/<b> 等其他样式。
+                            out += "{\\c}";
                         } else {
-                            const std::string lt = lowerAscii(tag);
-                            size_t cp = lt.find("color");
-                            bool mapped = false;
-                            while (!mapped && cp != std::string::npos) {
-                                size_t q = cp + 5;
-                                while (q < tag.size() && std::isspace((unsigned char)tag[q])) ++q;
-                                if (q < tag.size() && tag[q] == '=') {
-                                    ++q;
-                                    while (q < tag.size() && std::isspace((unsigned char)tag[q])) ++q;
-                                    if (q < tag.size() && (tag[q] == '"' || tag[q] == '\'')) ++q;
-                                    if (q + 6 < tag.size() + 1 && tag[q] == '#') {
-                                        auto hexv = [](char h) -> int {
-                                            if (h >= '0' && h <= '9') return h - '0';
-                                            if (h >= 'a' && h <= 'f') return 10 + h - 'a';
-                                            if (h >= 'A' && h <= 'F') return 10 + h - 'A';
-                                            return -1;
-                                        };
-                                        int v[6];
-                                        bool ok = q + 7 <= tag.size();
-                                        for (int k = 0; ok && k < 6; ++k) {
-                                            v[k] = hexv(tag[q + 1 + k]);
-                                            if (v[k] < 0) ok = false;
-                                        }
-                                        if (ok) {
-                                            const int r = v[0] * 16 + v[1];
-                                            const int g = v[2] * 16 + v[3];
-                                            const int b = v[4] * 16 + v[5];
-                                            char buf[32];
-                                            snprintf(buf, sizeof(buf), "{\\c&H%02X%02X%02X&}", b, g, r);
-                                            out += buf;
-                                            mapped = true;
-                                        }
-                                    }
-                                }
-                                cp = lt.find("color", cp + 5);
+                            int r = 0, g = 0, b = 0;
+                            const std::string col_val = extractFontColorAttr(tag);
+                            if (parseFontColorValue(col_val, &r, &g, &b)) {
+                                char buf[32];
+                                // ASS &HBBGGRR&
+                                snprintf(buf, sizeof(buf), "{\\c&H%02X%02X%02X&}", b, g, r);
+                                out += buf;
                             }
                         }
                     }
@@ -544,7 +604,11 @@ static bool srtTimeToMs(const std::string& raw, long long* out_ms) {
     if (!parseSrtDigits(t, p, 2, 2, &s)) return false;
     if (p >= t.size() || (t[p] != ',' && t[p] != '.')) return false;
     ++p;
-    if (!parseSrtDigits(t, p, 3, 3, &ms)) return false;
+    const size_t ms_start = p;
+    if (!parseSrtDigits(t, p, 1, 3, &ms)) return false;
+    const size_t ms_len = p - ms_start;
+    if (ms_len == 1) ms *= 100;       // ,5  -> 500ms
+    else if (ms_len == 2) ms *= 10;   // ,50 -> 500ms
     if (p != t.size()) return false;
     if (m < 0 || m >= 60 || s < 0 || s >= 60 || ms < 0 || ms >= 1000) return false;
     *out_ms = ((h * 60 + m) * 60 + s) * 1000 + ms;
@@ -813,15 +877,17 @@ void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
 
 // 激活指定索引的外挂字幕（重建 ASS 轨道）
 bool SubtitleRenderer::activateSubtitleFile(size_t index) {
-    if (index >= subtitle_files_.size()) {
-        return false;
+    std::string filepath;
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        if (index >= subtitle_files_.size()) {
+            return false;
+        }
+        if (!ensureInitialized()) {
+            return false;
+        }
+        filepath = subtitle_files_[index];
     }
-    // 按需初始化 libass
-    if (!ensureInitialized()) {
-        return false;
-    }
-
-    const std::string& filepath = subtitle_files_[index];
 
     // 读取字幕文件内容（外挂字幕来自用户路径：限制 32MB 上限，
     // 超大/畸形文件不再整体读进内存把解析拖死）
@@ -876,23 +942,34 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
     // 样式覆盖（config/env）：SRT 转换轨道与原生 ASS/SSA 轨道统一走此路径
     applyStyleOverrides(new_track);
 
-    if (subtitle_track_) {
-        ass_free_track(subtitle_track_);
+    size_t kept_events = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        if (index >= subtitle_files_.size()) {
+            // 读盘/解析期间另一线程执行了 clearSubtitles：丢弃本次结果不安装。
+            ass_free_track(new_track);
+            return false;
+        }
+        if (subtitle_track_) {
+            ass_free_track(subtitle_track_);
+        }
+        subtitle_track_ = new_track;
+        subtitle_active_ = index;
+        subtitle_active_valid_ = true;
+        subtitles_visible_ = true;
+        // 显示名： basename（无目录）
+        const size_t slash = filepath.find_last_of("/\\");
+        subtitle_active_name_ = (slash == std::string::npos) ? filepath
+                                                             : filepath.substr(slash + 1);
+        kept_events = (size_t)subtitle_track_->n_events;
     }
-    subtitle_track_ = new_track;
-    subtitle_active_ = index;
-    subtitle_active_valid_ = true;
-    subtitles_visible_ = true;
-    // 显示名： basename（无目录）
-    size_t slash = filepath.find_last_of("/\\");
-    subtitle_active_name_ = (slash == std::string::npos) ? filepath
-                                                         : filepath.substr(slash + 1);
-    MNP_LOGI_OUT("Subtitle", "Loaded %d subtitle events from: %s",
-                 (int)subtitle_track_->n_events, filepath.c_str());
+    MNP_LOGI_OUT("Subtitle", "subtitle.track_loaded events=%zu path=%s",
+                 kept_events, filepath.c_str());
     return true;
 }
 
 bool SubtitleRenderer::addSubtitleFile(const std::string& filepath) {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     // 去重（同路径不重复注册）
     for (const auto& p : subtitle_files_) {
         if (p == filepath) {
@@ -906,6 +983,7 @@ bool SubtitleRenderer::addSubtitleFile(const std::string& filepath) {
 }
 
 bool SubtitleRenderer::loadSubtitleFile(const std::string& filepath) {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     addSubtitleFile(filepath);
     // 激活指定路径对应的那条：addSubtitleFile 对已注册路径去重不追加，
     // 此时表尾是别的字幕——必须按路径回查真实索引（旧实现恒取 size()-1，
@@ -924,6 +1002,7 @@ bool SubtitleRenderer::loadSubtitleFile(const std::string& filepath) {
 }
 
 bool SubtitleRenderer::activateSubtitleIndex(int index) {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     if (index < 0) {
         disableSubtitle();
         return true;
@@ -936,6 +1015,7 @@ bool SubtitleRenderer::activateSubtitleIndex(int index) {
 
 // 循环切换外挂字幕（T 键）
 void SubtitleRenderer::nextSubtitleTrack() {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     if (subtitle_files_.empty()) {
         MNP_LOGI_OUT("Subtitle", "no external subtitle to switch");
         return;
@@ -957,14 +1037,16 @@ void SubtitleRenderer::nextSubtitleTrack() {
 
 // 控制条：菜单项显示名（basename）
 std::string SubtitleRenderer::subtitleFileName(size_t index) const {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     if (index >= subtitle_files_.size()) return std::string();
-    const std::string& p = subtitle_files_[index];
+    const std::string p = subtitle_files_[index];
     const size_t slash = p.find_last_of("/\\");
     return (slash == std::string::npos) ? p : p.substr(slash + 1);
 }
 
 // 换源：清空外部字幕注册表与当前轨（同管线二次 load）
 void SubtitleRenderer::clearSubtitles() {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     if (subtitle_track_) {
         ass_free_track(subtitle_track_);
         subtitle_track_ = nullptr;
@@ -982,6 +1064,7 @@ void SubtitleRenderer::clearSubtitles() {
 
 // 控制条：关闭字幕（保留注册表，随时可在菜单里重新选）
 void SubtitleRenderer::disableSubtitle() {
+    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     if (subtitle_track_) {
         ass_free_track(subtitle_track_);
         subtitle_track_ = nullptr;

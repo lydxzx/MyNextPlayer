@@ -8,6 +8,7 @@
 // =====================================================================
 #include "control/mnp_control.h"
 #include "control/mnp_control_internal.h"
+#include "util/log.h"
 
 #include <cstring>
 #include <deque>
@@ -16,6 +17,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 #include <utility>
 
 #include "core/plugin/command_bus.h"
@@ -113,6 +115,65 @@ bool clearStateProviderIf(MnpControl* ctl, void* user) {
     return true;
 }
 
+bool isReservedStateKey(const char* key) {
+    if (!key) return false;
+    static const char* const kReserved[] = {
+        "pos", "dur", "volume", "speed", "paused",
+        "eof", "width", "height", "audio_device", "error"};
+    for (const char* r : kReserved) {
+        if (std::strcmp(key, r) == 0) return true;
+    }
+    return false;
+}
+
+void readStateBatch(MnpControl* ctl, const char* const* keys, char** bufs,
+                    const size_t* caps, size_t n) {
+    if (!ctl || !keys || !bufs || !caps) return;
+    for (size_t i = 0; i < n; ++i) {
+        if (bufs[i] && caps[i] > 0) bufs[i][0] = '\0';
+    }
+    try {
+        MnpControlImpl* im = as_impl(ctl);
+        std::vector<bool> from_provider(n, false);
+        for (size_t i = 0; i < n; ++i) {
+            if (!bufs[i] || caps[i] == 0 || !keys[i]) continue;
+            MnpStateProviderFn fn = nullptr;
+            void* user = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(im->mu);
+                fn = im->provider;
+                user = im->provider_user;
+                if (fn) {
+                    ++im->provider_calls;
+                    ++im->provider_threads[std::this_thread::get_id()];
+                }
+            }
+            if (fn) {
+                int rc = 0;
+                {
+                    ProviderCallGuard guard{im, true, std::this_thread::get_id()};
+                    rc = fn(user, keys[i], bufs[i], caps[i]);
+                }
+                if (rc > 0) {
+                    // C ABI provider 允许只写 rc 字节不写 '\0'，按返回长度补终止符，
+                    // 防止调用方 atof/printf 越界读到栈上残留字节。
+                    const size_t len = (size_t)rc < caps[i] ? (size_t)rc : caps[i] - 1;
+                    bufs[i][len] = '\0';
+                    from_provider[i] = true;
+                }
+            }
+        }
+        // 未由 provider 覆盖的键在同一把锁内一次取齐，避免逐键加锁间被并发写穿插。
+        std::lock_guard<std::mutex> lk(im->mu);
+        for (size_t i = 0; i < n; ++i) {
+            if (from_provider[i] || !bufs[i] || caps[i] == 0 || !keys[i]) continue;
+            auto it = im->state.find(keys[i]);
+            if (it != im->state.end()) copy_out(it->second, bufs[i], caps[i]);
+        }
+    } catch (...) {
+    }
+}
+
 }}  // namespace jishi::control
 
 extern "C" {
@@ -139,6 +200,17 @@ void mnp_ctl_destroy(MnpControl* ctl) {
         }
         {
             std::unique_lock<std::mutex> lk(im->mu);
+            // 在 provider 回调内由同线程销毁：clearProviderLocked 不会等本线程
+            // 的回调帧退出，若此刻 delete 会让外层 get_state 栈帧与守卫析构
+            // 访问已释放对象。安全拒绝并保留句柄，回调退出后可再次销毁。
+            auto self_it =
+                im->provider_threads.find(std::this_thread::get_id());
+            if (self_it != im->provider_threads.end() && self_it->second > 0) {
+                lk.unlock();
+                MNP_LOGW_ERR("SDK",
+                             "ctl.destroy_rejected reason=inside_provider_callback");
+                return;
+            }
             clearProviderLocked(lk, im);
         }
         delete im;

@@ -90,6 +90,13 @@ bool cuda_gfx_release_pinned();
 // 写入过小的锁页缓冲（越界崩溃）。
 bool cuda_gfx_release_session();
 
+// 延迟回退热路径专用的非阻塞会话释放尝试：
+// 调用方须已在进入延迟回退时调过 cuda_gfx_shutdown_gl()；本函数只检查并释放
+// 当前已不活跃（active=false）的 pinned 槽与自有 stream/上下文镜像，不做 wait_for
+// 条件等待、不重复拆 GL interop。任一槽仍 active 立即返回 false（耗时亚毫秒级），
+// 避免在 codec_mutex_ 内每次重试最多阻塞 2 秒。
+bool cuda_gfx_try_release_session();
+
 // ---- 测试取证（无产品行为副作用）：锁页环四枚降级标志。B5-A 换会话复位回归钉用。
 // 读：malloc_ring / sync_memcpy / ffmpeg_transfer / ff_fail_count；任一出参为 nullptr 跳过。
 void cuda_gfx_pinned_flags_for_test(bool* malloc_ring, bool* sync_memcpy,

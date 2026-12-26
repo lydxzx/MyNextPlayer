@@ -95,59 +95,56 @@ bool RenderLoopDriver::pumpPaused() {
 // 端点自愈（原 AsyncPipeline::maybeRecoverAudioDevice，逐句搬入；
 // 渲染线程调用、showOsd 限渲染线程的限制不变）
 // ---------------------------------------------------------------------
-// 恢复动作 = seek(当前位置)：复用既有整条链路——seek() 清队列 → executeSeek
-// 里 flushDevice() 停设备丢旧样 → 首帧门控 → start() → openDevice()。关键在
-// openDevice()：失联后端 isOpen()=false（WASAPI/Pulse 同语义）⇒ backend_
-// 整体重建 ⇒ 重新解析（新）默认端点并清 lost_。"重开"与"迁移到新默认端点"
-// 是同一条路径，不在各后端里另造一套重连状态机。
-// 直播（时长未知）不做：位置不可靠，seek 语义不成立（seek() 内部同样拒绝）。
-// 退避：1.5s → 3 → 6 → 12 → 24 → 30s 封顶；设备恢复健康即清零（下次从头快速重试）。
+// 恢复动作：原位重开音频后端并桥接时钟（不 seek、不清解码器/队列纪元），
+// 由 AsyncPipeline::reopenAudioDeviceInPlace() 收口，VOD 与直播通用；
+// 暂停态与门控未放行态只重建后端，延后到恢复/门控放行时启动。
+// 退避：1.5s → 3 → 6 → 12 → 24 → 30s 封顶；恢复成功即清零（下次从头快速重试）。
 // =====================================================================
-void RenderLoopDriver::maybeRecoverAudioDevice() {
+void RenderLoopDriver::maybeRecoverAudioDevice(const char* reason) {
     const long long now_ms = uiNowMs();
     if (now_ms < audio_recover_next_ms_) return;   // 退避窗口未到
+    if (audio_recover_since_ms_ == 0) audio_recover_since_ms_ = now_ms;
+    const long long elapsed_ms = now_ms - audio_recover_since_ms_;
 
     // 系统里还有没有设备可开：必须用**静态**枚举——重开彻底失败后 backend_
     // 已被 reset() 置空，走实例转发会恒拿空列表，自愈会永久卡死在这里。
     if (AudioOutput::listDevicesDetailed().empty()) {
+        const double wait_s = std::min(30.0, 1.5 * (1 << std::min(audio_recover_backoff_, 4)));
         audio_recover_backoff_ = std::min(audio_recover_backoff_ + 1, 5);
-        const double wait_s = std::min(30.0, 1.5 * (1 << std::min(audio_recover_backoff_ - 1, 5)));
         audio_recover_next_ms_ = now_ms + (long long)(wait_s * 1000.0);
-        MNP_LOGW_ERR("Pipeline", "音频自愈：系统暂无输出设备，%.0fs 后重试\n", wait_s);
+        MNP_LOGW_ERR("Pipeline",
+                     "audio.recover state=wait reason=no_output_device "
+                     "elapsed_ms=%lld retry_s=%.1f",
+                     elapsed_ms, wait_s);
         return;
     }
-    // 默认端点迁移/端点丢失都在原位重开：记录当前真实媒体位置与暂停态，
-    // 重开后按该位置重锚时钟，不再 seek（seek 会把 VOD 拉回 clock_offset_，
-    // 直播也会被“时长未知不做自愈”的守卫永久拒绝）。
-    const bool paused = o_.pause_.paused_.load(std::memory_order_relaxed);
-    const double pos = services_.getCurrentTime();
-    const bool had_clock = o_.audio_output_.audioClockValid();
-    MNP_LOGW_ERR("Pipeline", "音频自愈：重开音频设备（pos %.2fs）\n", pos);
+
+    MNP_LOGI_OUT("Pipeline", "audio.recover state=begin reason=%s elapsed_ms=%lld",
+                 reason ? reason : "device_lost", elapsed_ms);
     overlay_.showOsd("正在恢复音频设备…", 2000, 1);
 
-    o_.audio_output_.resetDevice();
-    if (paused) {
-        // 暂停态保持关闭、不启动回调：登记待生效锚点，恢复时 start()→openDevice()
-        // 应用锚点，再由 restoreAudioAfterResume() 的暂停冻结秒数还原位置。
-        if (had_clock) o_.audio_output_.anchorAudioClock(pos);
+    const auto r = o_.reopenAudioDeviceInPlace();
+    if (r.ok) {
+        MNP_LOGI_OUT("Pipeline",
+                     "audio.recover state=ok mode=%s clock_bridged=%d "
+                     "pos_s=%.3f elapsed_ms=%lld",
+                     r.deferred ? "deferred" : "in_place",
+                     r.clock_bridged ? 1 : 0, r.pos_s,
+                     now_ms - audio_recover_since_ms_);
         audio_recover_backoff_ = 0;
         audio_recover_next_ms_ = 0;
+        audio_recover_since_ms_ = 0;
         return;
     }
 
-    // 播放态：媒体绝对位置连续 = clock_offset_（新位置）+ 音频钟从 0 起算。
-    o_.clock_offset_.store(pos, std::memory_order_relaxed);
-    o_.audio_output_.anchorAudioClock(pos);   // 设备未开：记为 pending anchor
-    o_.audio_output_.start();                  // 打开新默认端点并起播
-    if (o_.audio_output_.isOpen() && !o_.audio_output_.deviceLost()) {
-        audio_recover_backoff_ = 0;
-        audio_recover_next_ms_ = 0;
-        return;
-    }
     // 重开失败：按退避续试（直播/VOD 同一口径，不看时长）。
+    const double wait_s = std::min(30.0, 1.5 * (1 << std::min(audio_recover_backoff_, 4)));
     audio_recover_backoff_ = std::min(audio_recover_backoff_ + 1, 5);
-    const double wait_s = std::min(30.0, 1.5 * (1 << std::min(audio_recover_backoff_ - 1, 5)));
     audio_recover_next_ms_ = now_ms + (long long)(wait_s * 1000.0);
+    MNP_LOGW_ERR("Pipeline",
+                 "audio.recover state=retry reason=open_failed "
+                 "elapsed_ms=%lld retry_s=%.1f",
+                 now_ms - audio_recover_since_ms_, wait_s);
 }
 
 // =====================================================================
@@ -164,6 +161,7 @@ LoopOutcome RenderLoopDriver::run() {
     audio_loss_reported_ = false;
     audio_recover_next_ms_ = 0;
     audio_recover_backoff_ = 0;
+    audio_recover_since_ms_ = 0;
     // / 的 static 局部量改为会话成员（此处复位/重读）。
     // 这两个都是门禁诊断钩子；单会话行为与 static 版本一致（MNP_STALL_FAKE_MS
     // 只停一次、MNP_CTL_CMD 只注入一次），不再跨会话带状态。
@@ -337,24 +335,28 @@ LoopOutcome RenderLoopDriver::run() {
             // 默认端点变化通知若同时挂起：取走丢弃——恢复重开后端时必然落到
             // （新）默认端点，恢复成功后再迁一次是重复动作。
             o_.audio_output_.takeDefaultDeviceChanged();
-            maybeRecoverAudioDevice();
+            maybeRecoverAudioDevice("device_lost");
         } else {
             audio_loss_reported_ = false;
             // 【复检·端点自愈】续试：重开彻底失败会 reset 掉后端（backend_ 置空），
             // deviceLost() 从此恒 false——只靠它触发，"无设备可开"场景会永久哑火。
             // backoff>0 且设备未开 = 上一轮恢复没成功，继续按退避续试。
             if (audio_recover_backoff_ > 0 && !o_.audio_output_.isOpen()) {
-                maybeRecoverAudioDevice();
+                maybeRecoverAudioDevice("device_lost");
             } else if (o_.audio_output_.isOpen()) {
                 audio_recover_backoff_ = 0;   // 设备健康：清退避，下次丢失从头快速重试
-                // 默认端点变化 + 正跟随默认 ⇒ 无缝迁移到新端点（不失声、不停播）。
+                audio_recover_since_ms_ = 0;
+                // 默认端点变化 + 正跟随默认 ⇒ 原位迁移到新端点（保持时钟与队列连续）。
                 // 具名选中的设备不迁（用户指定优先）；通知取走即消费，不积压。
                 if (o_.audio_output_.takeDefaultDeviceChanged() &&
                         o_.audio_output_.usedDefaultDevice()) {
-                    MNP_LOGW_ERR("Pipeline", "音频：默认端点已变化，自动迁移到新默认端点\n");
+                    MNP_LOGI_OUT("Pipeline",
+                                 "audio.endpoint_migrate state=trigger "
+                                 "reason=default_endpoint_change");
                     audio_recover_next_ms_ = 0;   // 健康路径迁移：立即执行
                     audio_recover_backoff_ = 0;
-                    maybeRecoverAudioDevice();
+                    audio_recover_since_ms_ = 0;
+                    maybeRecoverAudioDevice("default_endpoint_change");
                 }
             }
         }

@@ -64,7 +64,8 @@ int  mnp_render_gl_stop(void);
  * 返回 1=已绘制；2=同帧未重绘（显示帧序号未变，宿主 FBO 保持上一帧，
  *       宿主可跳过 swap/重绘）；0=当前无帧；-1=未启动；-2=参数无效；
  *      -3=没有 current GL 上下文（不再假装画成功——GL 调用会静默
- *        变空操作，宿主会回读到黑屏却拿到 1） */
+ *        变空操作，宿主会回读到黑屏却拿到 1）；-4=内部异常已拦截（未穿
+ *        越 C ABI 边界；所有路径已取出的显示帧均自动释放引用） */
 int  mnp_render_gl_render_frame(int fbo, int w, int h);
 
 /* 呈现完成回报（预留：时序锚定喂狗；当前实现为 no-op） */
@@ -72,14 +73,17 @@ void mnp_render_gl_report_swap(void);
 
 /* 引擎是否在运行（1/0） */
 int  mnp_render_gl_running(void);
-// 【嵌入式前端·状态查询】同进程直读管线快照（pos/dur/width/height）。
-// 存在的理由：mnp_ctl_get_state 的快照 map 由渲染循环写入，headless 引擎
-// 不走那段 → 恒为空。键集与 mnp_ctl_get_state 的对应键语义一致。
+// 【嵌入式前端·状态查询】同进程直读管线快照。
+// 支持键：pos / dur / paused / eof / frame_ready / volume / speed / width / height
+// （pos 任意片长下均 >= 0，dur>0 时不越片长；与 mnp_render_query_state 键集一一对应）。
+// 返回：写入字节数（不含结尾 NUL）；0=参数无效/引擎未启动/未知键/缓冲不足——
+// 凡 cap>0 且 buf 非空，返回 0 时 buf[0] 保证为 '\0'（不残留旧数据，不输出截断值）。
 int  mnp_render_query_state(const char* key, char* buf, int cap);
 
-/* 丢弃已创建的 GL 资源（纹理/着色器/VAO 等），下次 render_frame 在
- * "当前"上下文重新创建。宿主上下文失效/切换后调用（GL 对象绑定创建
- * 时的上下文，跨上下文无效；VAO 更是上下文本地对象）。
+/* 丢弃已创建的 GL 资源的本地记录，下次 render_frame 在当前上下文重新创建。
+ * 上下文已失效/切换（当前无 GL 上下文，或当前上下文不是资源创建时的属主上下文）时，
+ * 只清零句柄与状态标志、释放非上下文内存，绝不调用 glDelete* 去删其它上下文里
+ * 编号相同的对象；仅当当前上下文正是属主上下文时才执行真实 glDelete 清理。
  * 返回 0=无引擎或本就未初始化；1=已丢弃 */
 int  mnp_render_gl_forget_context(void);
 

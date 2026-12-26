@@ -1114,9 +1114,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_interop_health.cpp")
 endif()
 # resetDevice 作废音频钟（默认端点迁移后旧时钟不得残留有效）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_reset_clock.cpp")
-    mnp_add_test(test_audio_reset_clock engine tests/test_audio_reset_clock.cpp)
+    mnp_add_test(test_audio_reset_clock engine tests/test_audio_reset_clock.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_audio_reset_clock ${MNP_SUBTITLE_DEPS})
     mnp_test_env(test_audio_reset_clock "SDL_AUDIODRIVER=dummy")
     mnp_test_env(test_audio_reset_clock "MNP_AUDIO_BACKEND=sdl")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_recover_sync.cpp")
+    mnp_add_test(test_audio_recover_sync device tests/test_audio_recover_sync.cpp
+        ARGS "${MNP_TEST_MEDIA}")
+    mnp_test_env(test_audio_recover_sync "SDL_AUDIODRIVER=dummy")
+    mnp_test_env(test_audio_recover_sync "MNP_AUDIO_BACKEND=sdl")
 endif()
 mnp_add_test(test_playlist_switch device tests/test_playlist_switch.cpp
     ARGS "${MNP_TEST_MEDIA}")

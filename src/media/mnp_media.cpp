@@ -18,11 +18,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -64,21 +67,28 @@ bool writeFileAtomically(const std::string& path, Writer&& writer) {
 #ifdef _WIN32
     const std::string tag = std::to_string(GetCurrentProcessId()) + "." +
                              std::to_string(sequence.fetch_add(1));
-#else
-    const std::string tag = std::to_string(::getpid()) + "." +
-                             std::to_string(sequence.fetch_add(1));
-#endif
     std::filesystem::path temp = target;
     temp += ".tmp." + tag;
-
-    #ifndef _WIN32
+#else
     // 历史/列表文件可能保存带 query token 的完整 URL：临时文件从创建起就是
     // 0600，rename 后目标天然保持属主读写权限，不留下先写后 chmod 的窗口。
-    {
-        const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-        if (fd < 0) return false;
-        ::close(fd);
+    // 若 PID 复用撞上旧进程崩溃遗留的同名临时文件（EEXIST），递增序号换新名
+    // 重试，既不删来路不明的文件也不会永久写失败。
+    std::filesystem::path temp;
+    const std::string pid_tag = std::to_string(::getpid()) + ".";
+    for (int try_i = 0; try_i < 32; ++try_i) {
+        std::filesystem::path cand = target;
+        cand += ".tmp." + pid_tag +
+                std::to_string(sequence.fetch_add(1));
+        const int fd = ::open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) {
+            ::close(fd);
+            temp = std::move(cand);
+            break;
+        }
+        if (errno != EEXIST) return false;
     }
+    if (temp.empty()) return false;
 #endif
     std::ofstream output(temp, std::ios::binary | std::ios::trunc);
     if (!output || !writer(output)) {
@@ -102,8 +112,24 @@ bool writeFileAtomically(const std::string& path, Writer&& writer) {
     }
 
 #ifdef _WIN32
-    if (!MoveFileExW(temp.c_str(), target.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    // Windows Defender/搜索索引会在目标文件刚被替换时短暂持句柄（不给删除共享），
+    // 密集替换同一目标文件时 MoveFileExW 间歇返回 ACCESS_DENIED(5) 或
+    // SHARING_VIOLATION(32)。这类瞬时占用做短退避重试；非瞬时错误或重试耗尽才判失败。
+    bool moved = false;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (MoveFileExW(temp.c_str(), target.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        const DWORD err = GetLastError();
+        const bool transient = (err == ERROR_ACCESS_DENIED ||
+                                err == ERROR_SHARING_VIOLATION ||
+                                err == ERROR_LOCK_VIOLATION);
+        if (!transient || attempt == 5) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
+    }
+    if (!moved) {
         std::error_code ignored;
         std::filesystem::remove(temp, ignored);
         return false;
@@ -160,6 +186,12 @@ std::string base_name(const std::string& path) {
 // 排列）；重复 URL 列表不能用 URL find_if 反查，否则会串到第一条同名项。
 bool parse_int_full(const std::string& s, int& out) {
     if (s.empty()) return false;
+    // 仅允许可选 '-' 后跟纯 ASCII 数字（允许合法值 current=-1），拒绝前导空白与 '+'。
+    size_t i = (s[0] == '-') ? 1 : 0;
+    if (i >= s.size()) return false;
+    for (; i < s.size(); ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
     errno = 0;
     char* end = nullptr;
     const long v = std::strtol(s.c_str(), &end, 10);
@@ -347,11 +379,79 @@ bool looks_like_playlist(const std::string& path) {
 namespace {
 
 struct MnpMediaHistoryImpl {
-    mutable std::mutex mu;
-    std::string path;
+    mutable std::mutex mu;    // 只保护内存字段，磁盘 I/O 期间不持有
+    std::mutex io_mu;         // 串行化本历史对象的磁盘写/删，锁序恒为 io_mu -> mu
+    std::string path;         // 创建后不变
     std::string url;
     double pos = 0.0;
+    uint64_t seq = 0;         // 每次 set/clear 递增；用于判断 I/O 期间是否有更新快照
+    bool disk_dirty = false;  // 内存快照尚未提交到磁盘
+    bool pending_remove = false;  // 最新待落盘动作是删除历史文件（clear）
 };
+
+// 把当前最新内存快照串行提交到磁盘（锁外执行 I/O，仅持 io_mu 串行化本对象的写者）。
+// 已落盘的调用立即返回；并发后到的旧请求不会把新快照或 clear 结果写回磁盘。
+// 注意：必须放在匿名命名空间（C++ 链接）而非 extern "C" 块内，MSVC /EHsc 假定
+// extern "C" 函数不抛 C++ 异常，带非平凡局部对象时异常穿过该栈帧会 fast-fail。
+int persistHistoryLatest(MnpMediaHistoryImpl* im) {
+    try {
+        std::lock_guard<std::mutex> iolk(im->io_mu);
+
+        std::string snap_url, snap_path;
+        double snap_pos = 0.0;
+        uint64_t snap_seq = 0;
+        bool snap_remove = false;
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            if (!im->disk_dirty) {
+                return MNP_MEDIA_OK;   // 前一个写者已把不旧于本请求的快照写到磁盘
+            }
+            snap_url = im->url;
+            snap_pos = im->pos;
+            snap_seq = im->seq;
+            snap_remove = im->pending_remove;
+            snap_path = im->path;
+        }
+
+        bool ok = false;
+        if (snap_remove) {
+            // clear 删文件同样可能撞上瞬时文件锁，短退避重试；文件本就不存在算成功。
+            for (int attempt = 0; attempt < 6; ++attempt) {
+                std::error_code ec;
+                std::filesystem::remove(pathFromUtf8(snap_path), ec);
+                if (!ec || ec == std::errc::no_such_file_or_directory) {
+                    ok = true;
+                    break;
+                }
+                if (ec != std::errc::permission_denied &&
+                    ec != std::errc::resource_unavailable_try_again &&
+                    ec != std::errc::device_or_resource_busy) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
+            }
+        } else {
+            ok = writeFileAtomically(snap_path, [&](std::ostream& f) {
+                f << "MNP_HISTORY_V1\n";
+                char pbuf[64];
+                std::snprintf(pbuf, sizeof(pbuf), "%.6f", snap_pos);
+                f << pbuf << "\n";
+                f << snap_url << "\n";
+                return static_cast<bool>(f);
+            });
+        }
+
+        if (!ok) return MNP_MEDIA_ERR_IO;
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            // 只有期间没有更新写入时才清 dirty；否则排在后面的写者接着提交更新快照。
+            if (im->seq == snap_seq) im->disk_dirty = false;
+        }
+        return MNP_MEDIA_OK;
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
+}
 
 struct MnpMediaCoordinatorImpl {
     MnpMediaList* list = nullptr;
@@ -863,8 +963,24 @@ int mnp_media_load(MnpMediaList* list, const char* path) {
         if (!ec && fbytes > kPlaylistMaxBytes) return MNP_MEDIA_ERR_LIMIT;
         std::ifstream f(file_path, std::ios::binary);
         if (!f) return MNP_MEDIA_ERR_IO;
+        // 流式累计字节上限读取：不依赖 file_size 一定成功（FIFO/特殊文件会失败），
+        // 也绝不先用 getline 把无换行的超大行整行进内存再查长度。最多读入
+        // kPlaylistMaxBytes + 1 块缓冲大小，超出立即判 LIMIT。
+        std::string raw;
+        raw.reserve(std::min<size_t>((size_t)kPlaylistMaxBytes + 1, 65536));
+        char chunk[16384];
+        const size_t max_bytes = static_cast<size_t>(kPlaylistMaxBytes);
+        while (raw.size() <= max_bytes) {
+            f.read(chunk, sizeof(chunk));
+            const std::streamsize got = f.gcount();
+            if (got <= 0) break;
+            raw.append(chunk, static_cast<size_t>(got));
+            if (raw.size() > max_bytes) return MNP_MEDIA_ERR_LIMIT;
+        }
+        if (!f.eof() && f.fail()) return MNP_MEDIA_ERR_IO;
+        std::istringstream ss(raw);
         std::string header;
-        std::getline(f, header);
+        std::getline(ss, header);
         if (header.size() > kPlaylistMaxLineBytes) return MNP_MEDIA_ERR_LIMIT;
         header = trim_cr(header);
         const bool v2 = (header == "MNP_MEDIA_V2");
@@ -872,7 +988,7 @@ int mnp_media_load(MnpMediaList* list, const char* path) {
             return MNP_MEDIA_ERR_STATE;
         }
         std::string cur_line, pos_line;
-        if (!std::getline(f, cur_line) || !std::getline(f, pos_line)) {
+        if (!std::getline(ss, cur_line) || !std::getline(ss, pos_line)) {
             return MNP_MEDIA_ERR_STATE;
         }
         if (cur_line.size() > kPlaylistMaxLineBytes ||
@@ -895,7 +1011,7 @@ int mnp_media_load(MnpMediaList* list, const char* path) {
         }
         std::vector<MediaEntry> items;
         std::string line;
-        while (std::getline(f, line)) {
+        while (std::getline(ss, line)) {
             if (line.size() > kPlaylistMaxLineBytes) return MNP_MEDIA_ERR_LIMIT;
             line = trim_cr(line);
             if (!v2) {
@@ -908,7 +1024,7 @@ int mnp_media_load(MnpMediaList* list, const char* path) {
             // V2 成对：URL 行 + 标题行。URL 行为空时也要把成对标题行读掉，
             // 否则标题行被当成下一条 URL、后续条目整体串位；成对标题缺失即文件结束。
             std::string title;
-            if (!std::getline(f, title)) break;
+            if (!std::getline(ss, title)) break;
             if (title.size() > kPlaylistMaxLineBytes) return MNP_MEDIA_ERR_LIMIT;
             title = trim_cr(title);
             if (!line.empty()) {
@@ -916,7 +1032,7 @@ int mnp_media_load(MnpMediaList* list, const char* path) {
                 items.push_back({line, title});
             }
         }
-        if (!f.eof() && f.fail()) return MNP_MEDIA_ERR_IO;
+        if (!ss.eof() && ss.fail()) return MNP_MEDIA_ERR_IO;
         if (current < 0 || current >= static_cast<int>(items.size())) {
             current = -1;
         }
@@ -982,25 +1098,19 @@ int mnp_media_history_set(MnpMediaHistory* h, const char* url,
         }
         auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
         const double pos = seconds > 0.0 ? seconds : 0.0;
-        // 内存更新与落盘放入同一把锁：否则并发 set/clear 可能让旧快照后写完，
-        // 把已删除的历史文件重新“复活”。
-        std::lock_guard<std::mutex> lk(im->mu);
-        im->url = u;
-        im->pos = pos;
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            im->url = u;
+            im->pos = pos;
+            im->pending_remove = false;
+            im->disk_dirty = true;
+            ++im->seq;
+        }
         // 测试/门禁进程禁止落盘（与 stopSessionRuntime 的开关同义）：历史存的是
         // 带查询串的完整地址，e2e 每开一个流就会把它写进真实历史文件。内存态
         // 照旧更新，进程内 get 语义不变，只有"跨进程重开"看不到。
         if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
-        const std::string path = im->path;
-        const bool ok = writeFileAtomically(path, [&](std::ostream& f) {
-            f << "MNP_HISTORY_V1\n";
-            char pbuf[64];
-            std::snprintf(pbuf, sizeof(pbuf), "%.6f", pos);
-            f << pbuf << "\n";
-            f << u << "\n";
-            return static_cast<bool>(f);
-        });
-        return ok ? MNP_MEDIA_OK : MNP_MEDIA_ERR_IO;
+        return persistHistoryLatest(im);
 
     } catch (...) {
         return MNP_MEDIA_ERR_NOMEM;
@@ -1024,16 +1134,16 @@ int mnp_media_history_clear(MnpMediaHistory* h) {
     try {
         if (!h) return MNP_MEDIA_ERR_INVALID;
         auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
-        std::lock_guard<std::mutex> lk(im->mu);
-        im->url.clear();
-        im->pos = 0.0;
-        // 与 history_set 同锁串行：clear 不会被并发旧快照写盘复活。
-        std::error_code ec;
-        std::filesystem::remove(pathFromUtf8(im->path), ec);
-        if (ec && ec != std::errc::no_such_file_or_directory) {
-            return MNP_MEDIA_ERR_IO;
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            im->url.clear();
+            im->pos = 0.0;
+            im->pending_remove = true;
+            im->disk_dirty = true;
+            ++im->seq;
         }
-        return MNP_MEDIA_OK;
+        // clear 也走 io_mu 串行落盘队列：不会被并发旧 set 快照“复活”到磁盘。
+        return persistHistoryLatest(im);
 
     } catch (...) {
         return MNP_MEDIA_ERR_NOMEM;
