@@ -14,6 +14,7 @@
 #include "util/log.h"
 #include "common/mnp_open_policy.h"   // 网络源判定与协议白名单同源
 #include "util/mnp_home.h"
+#include "util/utf8_file.h"
 #include "util/thread_factory.h"
 
 #include <algorithm>
@@ -518,7 +519,7 @@ bool AsyncPipeline::writeDashMpd(const std::string& body) {
     std::string target = dash_mpd_path_;
     if (target.empty()) {
         // 统一家目录语义（Windows 原生进程没有 HOME，旧写法会直接失败）。
-        const std::string home = jishi::util::homeDir();
+        const std::string home = jishi::util::homeDirUtf8();
         if (home.empty()) return false;
         target = home + "/.jishi_player_dash." +
                  std::to_string(pid) + "." +
@@ -527,7 +528,9 @@ bool AsyncPipeline::writeDashMpd(const std::string& body) {
 
     const std::string temp = target + ".tmp." + std::to_string(pid) + "." +
                              std::to_string(sequence.fetch_add(1));
-    FILE* file = fopen(temp.c_str(), "wb");
+    // 临时 MPD 的路径随后会作为 open_url 交给 FFmpeg（按 UTF-8 解析），
+    // 写入/替换也必须走 UTF-8 宽字符 API，中文用户名下才不落空。
+    FILE* file = jishi::util::openCFileUtf8(temp, "wb");
     if (!file) return false;
 
     const size_t wrote = fwrite(body.data(), 1, body.size(), file);
@@ -541,13 +544,16 @@ bool AsyncPipeline::writeDashMpd(const std::string& body) {
     ok = ok && close_rc == 0;
 
 #ifdef _WIN32
-    ok = ok && MoveFileExA(temp.c_str(), target.c_str(),
-                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    const std::wstring wtemp = jishi::util::utf8ToWidePathString(temp);
+    const std::wstring wtarget = jishi::util::utf8ToWidePathString(target);
+    ok = ok && !wtemp.empty() && !wtarget.empty() &&
+         MoveFileExW(wtemp.c_str(), wtarget.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 #else
     ok = ok && rename(temp.c_str(), target.c_str()) == 0;
 #endif
     if (!ok) {
-        remove(temp.c_str());
+        jishi::util::removeFileUtf8(temp);
         return false;
     }
     dash_mpd_path_ = target;

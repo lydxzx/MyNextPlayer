@@ -48,9 +48,15 @@ public:
     void flush() override;
     void setFillCallback(FillFn fn) override { fill_ = std::move(fn); }
 
-    int actualSampleRate() const override { return actual_rate_; }
-    int actualChannels() const override { return actual_channels_; }
-    int bytesPerSample() const override { return bytes_per_sample_; }
+    int actualSampleRate() const override {
+        return actual_rate_.load(std::memory_order_relaxed);
+    }
+    int actualChannels() const override {
+        return actual_channels_.load(std::memory_order_relaxed);
+    }
+    int bytesPerSample() const override {
+        return bytes_per_sample_.load(std::memory_order_relaxed);
+    }
     int latencyMs() const override;
     // 设备里还没播出去的那一段（EMA 平滑后的 padding，秒）
     double outputPaddingSeconds() const override { return pad_ema_.load(std::memory_order_relaxed); }
@@ -60,7 +66,9 @@ public:
     bool supportsPadding() const override { return true; }
     // 按 endpoint id / 友好名选择渲染端点
     std::vector<AudioDeviceInfo> enumerateOutputDevices() override;
-    bool usedDefaultDevice() const override { return used_default_; }
+    bool usedDefaultDevice() const override {
+        return used_default_.load(std::memory_order_relaxed);
+    }
     // 【复检·端点自愈】取走默认端点变化通知（IMMNotificationClient 回写）
     bool takeDefaultDeviceChanged() override;
 
@@ -81,7 +89,7 @@ private:
     Impl* impl_ = nullptr;
 
     FillFn fill_;
-    bool used_default_ = true;   // 实际打开的是不是默认端点
+    std::atomic<bool> used_default_{true};   // 实际打开的是不是默认端点
     // 渲染线程的**生命周期**串行化。原来 stop() 里是"先 joinable() 再 join()"，
     // 两步不原子：EOF 路径（play 线程）与 stopPlayback（控制/主线程）会同时进
     // shutdownRenderThread，先到的 join 成功并 CloseHandle，后到的拿着失效句柄
@@ -104,16 +112,20 @@ private:
     // 测试钩子 fake_default 注入用标志（真实 IMMNotificationClient 回写已改为
     // DefaultDeviceNotify 内部自持，由 takeDefaultDeviceChanged 统一汇总读取）。
     std::atomic<bool> default_changed_{false};
-    int actual_rate_ = 0;
-    int actual_channels_ = 0;
-    int bytes_per_sample_ = 2;
-    int samples_per_buffer_ = 0;
+    std::atomic<int> actual_rate_{0};
+    std::atomic<int> actual_channels_{0};
+    std::atomic<int> bytes_per_sample_{2};
+    std::atomic<int> samples_per_buffer_{0};
     std::atomic<double> pad_ema_{0.0};   // 平滑后的设备内未播出秒数
     // 位置秒数换算分母：设备混音格式采样率（GetMixFormat 的 nSamplesPerSec）。
     // IAudioClock2::GetDevicePosition 返回设备引擎采样帧位置，在 48k 混音设备上
     // 无论流请求 48k/44.1k/32k 每秒都走 48000 帧；不能用请求流采样率（会快 8.8%/50%），
     // 也不能盲目用 GetFrequency（部分驱动返回流字节率如 176400 而非采样帧率）。
     std::atomic<unsigned long long> position_rate_{0};
+    // IAudioClock::GetPosition 的换算分母必须与 IAudioClock::GetFrequency 配套
+    // （微软文档：GetPosition 单位只保证与 GetFrequency 兼容，部分驱动按字节率计）。
+    // 仅当 c2(GetDevicePosition) 不可用/失败、回退到 c1(GetPosition) 时使用。
+    std::atomic<unsigned long long> clock_freq_{0};
     // MNP_FAKE_AUDIO_LOST 测试钩子计数（原为函数级 static：重开设备后
     // 计数不重置、多实例共享；改实例成员，每个设备会话独立，仅渲染线程读写）
     int fake_loss_count_ = 0;

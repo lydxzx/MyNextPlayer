@@ -942,10 +942,26 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
     if (!looks_ass) {
         converted = srtToAssText(content);
     }
-    const std::string& ass_input = converted.empty() ? content : converted;
     if (!converted.empty()) {
         MNP_LOGD_STREAM_OUT("Subtitle", "SRT detected, converted to ASS ("
                   << converted.size() << " bytes)");
+    }
+    // 候选列表全部在锁外构造（零拷贝移入）：绝不在 sub_mu_ 内做 SRT↔ASS 转换
+    // 或大字符串复制，否则 32MB 上限的字幕会把每帧 render() 拖住。
+    // 首选解析失败或产出 0 条事件且仍有下一候选时，依次回退。
+    std::vector<std::string> candidates;
+    candidates.reserve(2);
+    if (!converted.empty()) {
+        candidates.push_back(std::move(converted));  // SRT 转换结果优先
+        candidates.push_back(std::move(content));    // 原始文本兜底
+    } else if (looks_ass) {
+        // 行首 [Script Info] 可能是 SRT 台词正文（误判 ASS）：原生解析失败/空轨时
+        // 回退到锁外预先算好的 SRT 转换文本。
+        std::string fallback_srt = srtToAssText(content);
+        candidates.push_back(std::move(content));
+        if (!fallback_srt.empty()) candidates.push_back(std::move(fallback_srt));
+    } else {
+        candidates.push_back(std::move(content));
     }
 
     // 重新上锁检查请求代号：clearSubtitles/disableSubtitle/cleanup 或更新的
@@ -963,16 +979,7 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
             return false;
         }
 
-        // 候选回退（libass 轨道解析与替换受 sub_mu_ 保护）：
-        // 首选解析失败或产出 0 条事件且仍有下一候选时，试下一候选（如 SRT↔ASS 转换）。
-        std::vector<std::string> candidates;
-        candidates.push_back(ass_input);
-        if (ass_input != content) {
-            candidates.push_back(content);
-        } else {
-            std::string fallback_srt = srtToAssText(content);
-            if (!fallback_srt.empty()) candidates.push_back(std::move(fallback_srt));
-        }
+        // libass 轨道解析与替换受 sub_mu_ 保护；候选字符串已就绪，锁内只解析/安装。
         for (size_t ci = 0; ci < candidates.size(); ++ci) {
             ASS_Track* t = ass_read_memory(ass_library_,
                                            const_cast<char*>(candidates[ci].c_str()),

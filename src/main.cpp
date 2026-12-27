@@ -47,7 +47,7 @@ extern "C" {
 // 【媒体层】内核外历史文件：与配置文件分开，内核不读不写。
 static std::string mediaHistoryPath() {
     // 家目录语义统一走 util/mnp_home.h（Windows 原生进程没有 HOME）。
-    const std::string home = jishi::util::homeDir();
+    const std::string home = jishi::util::homeDirUtf8();
     return (home.empty() ? std::string(".") : home) + "/.mnp_media_history";
 }
 
@@ -620,13 +620,18 @@ int main(int argc, char* argv[]) {
         bool converted_all = true;
         for (int i = 0; i < wargc; ++i) {
             const int len = static_cast<int>(wcslen(wargv[i]));
+            if (len == 0) {
+                argv_utf8_storage.emplace_back();
+                continue;
+            }
             const int un = WideCharToMultiByte(CP_UTF8, 0, wargv[i], len, nullptr,
                                                0, nullptr, nullptr);
-            if (un < 0) { converted_all = false; break; }
+            if (un <= 0) { converted_all = false; break; }
             std::string s(static_cast<size_t>(un), '\0');
-            if (un > 0) {
-                WideCharToMultiByte(CP_UTF8, 0, wargv[i], len, &s[0], un,
-                                    nullptr, nullptr);
+            if (WideCharToMultiByte(CP_UTF8, 0, wargv[i], len, &s[0], un,
+                                    nullptr, nullptr) != un) {
+                converted_all = false;
+                break;
             }
             argv_utf8_storage.push_back(std::move(s));
         }

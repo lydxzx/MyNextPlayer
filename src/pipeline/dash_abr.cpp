@@ -11,6 +11,7 @@
 #include "dash_abr.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 
 namespace jishi { namespace pipeline {
@@ -77,6 +78,130 @@ std::string elemText(const std::string& s, size_t open_end, const char* name,
 
 bool isHttpUrl(const std::string& u) {
     return u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0;
+}
+
+// rewriteMpd 用的轻量 XML 元素树：只为准确知道 BaseURL / SegmentTemplate
+// 的真实祖先与作用域（文本 rfind 会被已删除/保留的音频 Representation 干扰）。
+struct MpdXmlNode {
+    std::string name;
+    size_t start = 0;        // '<' 位置
+    size_t open_end = 0;     // 开标签 '>' 位置
+    size_t close_start = std::string::npos;  // "</name>" 的 '<' 位置
+    size_t end = 0;          // 元素结束后一位
+    int parent = -1;
+    bool closed = false;
+    bool self_closing = false;
+    std::vector<int> children;
+};
+
+bool isMpdScopeName(const std::string& name) {
+    return name == "MPD" || name == "Period" || name == "AdaptationSet" ||
+           name == "Representation";
+}
+
+size_t findXmlTagEnd(const std::string& s, size_t lt) {
+    char quote = 0;
+    for (size_t i = lt + 1; i < s.size(); ++i) {
+        const char c = s[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
+std::vector<MpdXmlNode> buildMpdTree(const std::string& src) {
+    std::string scan = src;
+    stripComments(scan);   // 等长空格替换，偏移与原文一致
+    std::vector<MpdXmlNode> nodes;
+    std::vector<int> stack;
+    size_t pos = 0;
+    while (pos < scan.size()) {
+        const size_t lt = scan.find('<', pos);
+        if (lt == std::string::npos || lt + 1 >= scan.size()) break;
+        const char c = scan[lt + 1];
+        if (c == '?' || c == '!') {   // XML 声明 / DOCTYPE / CDATA 等
+            const size_t gt = findXmlTagEnd(scan, lt);
+            if (gt == std::string::npos) break;
+            pos = gt + 1;
+            continue;
+        }
+        const bool closing = (c == '/');
+        size_t name_start = lt + (closing ? 2 : 1);
+        size_t name_end = name_start;
+        while (name_end < scan.size()) {
+            const unsigned char ch = static_cast<unsigned char>(scan[name_end]);
+            if (std::isalnum(ch) || ch == '_' || ch == '-' || ch == ':' || ch == '.') {
+                ++name_end;
+            } else {
+                break;
+            }
+        }
+        if (name_end == name_start) {
+            pos = lt + 1;
+            continue;
+        }
+        const std::string name = scan.substr(name_start, name_end - name_start);
+        const size_t gt = findXmlTagEnd(scan, lt);
+        if (gt == std::string::npos) break;
+        if (closing) {
+            int match = -1;
+            for (int k = static_cast<int>(stack.size()) - 1; k >= 0; --k) {
+                if (nodes[stack[k]].name == name) {
+                    match = k;
+                    break;
+                }
+            }
+            if (match >= 0) {
+                const int idx = stack[match];
+                nodes[idx].close_start = lt;
+                nodes[idx].end = gt + 1;
+                nodes[idx].closed = true;
+                // match 之上的未闭合子元素保持 closed=false（畸形输入跳过）
+                stack.resize(static_cast<size_t>(match));
+            }
+            pos = gt + 1;
+            continue;
+        }
+        const bool self_closing = (gt > lt && scan[gt - 1] == '/');
+        MpdXmlNode node;
+        node.name = name;
+        node.start = lt;
+        node.open_end = gt;
+        node.parent = stack.empty() ? -1 : stack.back();
+        node.self_closing = self_closing;
+        if (self_closing) {
+            node.closed = true;
+            node.close_start = gt + 1;
+            node.end = gt + 1;
+        }
+        const int idx = static_cast<int>(nodes.size());
+        nodes.push_back(std::move(node));
+        if (nodes[idx].parent >= 0) {
+            nodes[nodes[idx].parent].children.push_back(idx);
+        }
+        if (!self_closing) stack.push_back(idx);
+        pos = gt + 1;
+    }
+    return nodes;
+}
+
+std::string nodeTextTrimmed(const std::string& s, const MpdXmlNode& n) {
+    if (!n.closed || n.self_closing || n.close_start == std::string::npos ||
+        n.close_start <= n.open_end + 1) {
+        return "";
+    }
+    const size_t begin = n.open_end + 1;
+    const size_t end_exclusive = n.close_start;
+    const size_t first = s.find_first_not_of(" \t\r\n", begin);
+    if (first == std::string::npos || first >= end_exclusive) return "";
+    const size_t last = s.find_last_not_of(" \t\r\n", end_exclusive - 1);
+    if (last == std::string::npos || last < first) return "";
+    return s.substr(first, last - first + 1);
 }
 
 }  // namespace
@@ -237,105 +362,130 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
         }
     }
 
-    // 2) 残留文本相对 URL 绝对化
-    //    a) 全部 <BaseURL> 元素文本
-    {
-        size_t p = 0;
-        while (true) {
-            size_t bt = s.find("<BaseURL", p);
-            if (bt == std::string::npos) break;
-            size_t oe = s.find('>', bt);
-            if (oe == std::string::npos) break;
-            size_t elem_end = 0;
-            std::string b = elemText(s, oe + 1, "BaseURL", &elem_end);
-            std::string trimmed = b;
-            size_t nb = trimmed.find_first_not_of(" \t\r\n");
-            size_t ne = trimmed.find_last_not_of(" \t\r\n");
-            trimmed = (nb == std::string::npos) ? ""
-                                                : trimmed.substr(nb, ne - nb + 1);
-            // 非 http(s):// 一律绝对化（含 // 协议相对 URL：产物是本地临时文件，
-            // 保留 // 会被 dashdec 按 file:// 本地/UNC 路径解析而偏离源站）。
-            if (!trimmed.empty() && !isHttpUrl(trimmed)) {
-                std::string abs = DashAbr::joinUrl(base_url, trimmed);
-                s.replace(oe + 1, b.size(), abs);
-                elem_end += (int)abs.size() - (int)b.size();
+    // 2) 残留文本相对 URL 绝对化（按 XML 真实父子层级解析作用域，不再用
+    //    文本 rfind 猜祖先；文档里仍有被保留的音频 Representation）。
+    struct TextEdit {
+        size_t pos;
+        size_t len;
+        std::string text;
+    };
+    auto applyEditsDesc = [](std::string& target, std::vector<TextEdit>& edits) {
+        std::sort(edits.begin(), edits.end(),
+                  [](const TextEdit& a, const TextEdit& b) { return a.pos > b.pos; });
+        for (const auto& e : edits) {
+            if (e.pos <= target.size() && e.len <= target.size() - e.pos) {
+                target.replace(e.pos, e.len, e.text);
             }
-            p = elem_end;
         }
-    }
-    //    b) SegmentTemplate 的 initialization/media 属性（保留 $...$ 模板）。
-    //       寻址基准规则（DASH BaseURL + SegmentTemplate 层级）：
-    //       - 属性值本身以 // 开头（协议相对优先级高于 BaseURL，且本地 MPD 下
-    //         scheme 会变成 file:）：必须绝对化为 http(s):// 绝对 URL；
-    //       - 普通相对值且作用域内已有 2)a 绝对化好的 <BaseURL>：保持相对不改，
-    //         交给 dashdec 按 BaseURL 拼接（否则用 base_url 绝对化会绕过 <BaseURL>
-    //         的目录/CDN 前缀，例如丢掉 <BaseURL>media/</BaseURL> 里的 media/）；
-    //       - 作用域内无可用 <BaseURL>：用 MPD 的 base_url 兜底绝对化。
+    };
+
+    // 2)a <BaseURL>：按层级解析（子级相对 BaseURL 相对父作用域地址拼接；
+    //     协议相对 // 继承父级/MPD 的 scheme；畸形/空/未闭合元素跳过）。
     {
-        auto trimStr = [](const std::string& x) -> std::string {
-            const size_t b = x.find_first_not_of(" \t\r\n");
-            if (b == std::string::npos) return "";
-            const size_t e = x.find_last_not_of(" \t\r\n");
-            return x.substr(b, e - b + 1);
-        };
-        // 查找 [scope_begin, upper) 内最后一个直接子级 <BaseURL> 文本
-        auto lastBaseInRange = [&](size_t scope_begin, size_t upper) -> std::string {
-            size_t last_b = std::string::npos;
-            size_t pos = scope_begin;
-            while (true) {
-                size_t bt = s.find("<BaseURL", pos);
-                if (bt == std::string::npos || bt >= upper) break;
-                // 排除 <BaseURLFoo 这类非精确标签名
-                if (bt + 8 < upper &&
-                    (s[bt + 8] == '>' || s[bt + 8] == ' ' || s[bt + 8] == '\t' ||
-                     s[bt + 8] == '\r' || s[bt + 8] == '\n' || s[bt + 8] == '/')) {
-                    last_b = bt;
+        const std::vector<MpdXmlNode> nodes = buildMpdTree(s);
+        std::vector<std::string> resolved_base(nodes.size());
+        std::vector<TextEdit> edits;
+        for (int idx = 0; idx < static_cast<int>(nodes.size()); ++idx) {
+            if (!isMpdScopeName(nodes[idx].name)) continue;
+            std::string parent_base = base_url;
+            for (int p = nodes[idx].parent; p >= 0; p = nodes[p].parent) {
+                if (isMpdScopeName(nodes[p].name)) {
+                    parent_base = resolved_base[p];
+                    break;
                 }
-                pos = bt + 8;
             }
-            if (last_b == std::string::npos) return "";
-            size_t gt = s.find('>', last_b);
-            size_t end = (gt != std::string::npos) ? s.find("</BaseURL>", gt)
-                                                  : std::string::npos;
-            if (gt == std::string::npos || end == std::string::npos || gt >= upper) {
-                return "";
+            std::string own_base;
+            for (int c : nodes[idx].children) {
+                const MpdXmlNode& cn = nodes[c];
+                if (cn.name != "BaseURL") continue;
+                const std::string text = nodeTextTrimmed(s, cn);
+                if (text.empty()) continue;
+                const std::string abs =
+                    isHttpUrl(text)
+                        ? text
+                        : DashAbr::joinUrl(parent_base.empty() ? base_url : parent_base, text);
+                if (!isHttpUrl(abs)) continue;
+                if (abs != text && cn.closed && !cn.self_closing) {
+                    const size_t pos = cn.open_end + 1;
+                    edits.push_back({pos, cn.close_start - pos, abs});
+                }
+                if (own_base.empty()) own_base = abs;
             }
-            return trimStr(s.substr(gt + 1, end - gt - 1));
+            resolved_base[idx] = own_base.empty() ? parent_base : own_base;
+        }
+        applyEditsDesc(s, edits);
+    }
+    // 2)b SegmentTemplate 的 initialization/media 属性（保留 $...$ 模板）。
+    //       - 属性值本身是 //（协议相对，优先级高于 BaseURL）：必须绝对化为
+    //         http(s):// 绝对 URL（本地临时 MPD 下 scheme 会变 file:）；
+    //       - 普通相对值且模板作用域内存在已绝对化的 <BaseURL>：保持相对，
+    //         交给 dashdec 按 BaseURL 层级拼接；
+    //       - 作用域内无可用 <BaseURL>：用 MPD 的 base_url 兜底绝对化。
+    //       AdaptationSet/Period/MPD 级模板的“作用域”还要覆盖其下每个
+    //       Representation（模板可被 Representation 自己的 BaseURL 承接），
+    //       且不能把文档前面其它 AdaptationSet 的 BaseURL 误当自己的。
+    {
+        const std::vector<MpdXmlNode> nodes = buildMpdTree(s);
+        auto hasDirectAbsBase = [&](int idx) -> bool {
+            for (int c : nodes[idx].children) {
+                const MpdXmlNode& cn = nodes[c];
+                if (cn.name != "BaseURL") continue;
+                const std::string text = nodeTextTrimmed(s, cn);
+                if (!text.empty() && isHttpUrl(text)) return true;
+            }
+            return false;
         };
-        // 由内向外按 BaseURL 覆盖语义查最近的有效 BaseURL
-        auto resolveScopeBaseUrl = [&](size_t st_pos) -> std::string {
-            const char* ancestors[] = {"<Representation", "<AdaptationSet",
-                                       "<Period", "<MPD"};
-            const char* child_tags[] = {"<Representation", "<AdaptationSet",
-                                        "<AdaptationSet", nullptr};
-            for (int i = 0; i < 4; ++i) {
-                size_t sc = s.rfind(ancestors[i], st_pos);
-                if (sc == std::string::npos) continue;
-                size_t gt = s.find('>', sc);
-                if (gt == std::string::npos || gt >= st_pos) continue;
-                // 父元素自身的 BaseURL 位于其开标签后、首个子级容器之前
-                size_t upper = st_pos;
-                if (child_tags[i]) {
-                    size_t first_child = s.find(child_tags[i], gt + 1);
-                    if (first_child != std::string::npos && first_child < upper) {
-                        upper = first_child;
+        auto templateHasAbsBase = [&](int tpl_idx) -> bool {
+            std::vector<int> scopes;
+            for (int p = nodes[tpl_idx].parent; p >= 0; p = nodes[p].parent) {
+                if (isMpdScopeName(nodes[p].name)) scopes.push_back(p);
+            }
+            bool inside_rep = false;
+            for (int sc : scopes) {
+                if (nodes[sc].name == "Representation") {
+                    inside_rep = true;
+                    break;
+                }
+            }
+            for (int sc : scopes) {
+                if (hasDirectAbsBase(sc)) return true;
+            }
+            if (inside_rep || scopes.empty()) return false;
+            const int scope = scopes.front();
+            int rep_count = 0;
+            for (int idx = 0; idx < static_cast<int>(nodes.size()); ++idx) {
+                if (nodes[idx].name != "Representation") continue;
+                bool descendant = false;
+                for (int p = nodes[idx].parent; p >= 0; p = nodes[p].parent) {
+                    if (p == scope) {
+                        descendant = true;
+                        break;
                     }
                 }
-                std::string b = lastBaseInRange(gt + 1, upper);
-                if (!b.empty()) return b;
+                if (!descendant) continue;
+                ++rep_count;
+                bool rep_has_base = false;
+                for (int p = idx; p >= 0 && p != scope; p = nodes[p].parent) {
+                    if (isMpdScopeName(nodes[p].name) && hasDirectAbsBase(p)) {
+                        rep_has_base = true;
+                        break;
+                    }
+                }
+                if (!rep_has_base) return false;
             }
-            return "";
+            return rep_count > 0;
         };
 
-        size_t p = 0;
-        while (true) {
-            size_t st = s.find("<SegmentTemplate", p);
-            if (st == std::string::npos) break;
-            size_t oe = s.find('>', st);
-            if (oe == std::string::npos) break;
-            const std::string scope_base = resolveScopeBaseUrl(st);
-            const bool has_abs_base = isHttpUrl(scope_base);
-            std::string tag = s.substr(st, oe - st);
+        std::vector<TextEdit> edits;
+        for (int idx = 0; idx < static_cast<int>(nodes.size()); ++idx) {
+            if (nodes[idx].name != "SegmentTemplate") continue;
+            const MpdXmlNode& tn = nodes[idx];
+            const size_t st = tn.start;
+            const size_t oe = tn.open_end;
+            if (oe <= st || oe >= s.size()) continue;
+            const bool has_abs_base = templateHasAbsBase(idx);
+            const std::string tag_orig = s.substr(st, oe - st);
+            std::string tag = tag_orig;
 
             struct ValueSpan { size_t vs, ve; };
             std::vector<ValueSpan> spans;
@@ -381,9 +531,11 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
                 const std::string abs = DashAbr::joinUrl(base_url, val);
                 tag.replace(it->vs, it->ve - it->vs, abs);
             }
-            s.replace(st, oe - st, tag);
-            p = st + tag.size();  // 新 '>' 的下一字符位置（tag 替换后已变长）
+            if (tag != tag_orig) {
+                edits.push_back({st, oe - st, std::move(tag)});
+            }
         }
+        applyEditsDesc(s, edits);
     }
 
     out = std::move(s);

@@ -42,10 +42,14 @@ std::string trim(const std::string& s) {
 std::string removeDotSegments(const std::string& path) {
     std::vector<std::string> segs;
     size_t i = 1;  // 跳过开头的 '/'
+    bool trailing_dot_seg = false;
     for (;;) {
         const size_t j = path.find('/', i);
         const std::string seg =
             path.substr(i, j == std::string::npos ? std::string::npos : j - i);
+        if (j == std::string::npos) {
+            trailing_dot_seg = (seg == "." || seg == "..");
+        }
         if (seg == "..") {
             if (!segs.empty()) segs.pop_back();
         } else if (seg != ".") {
@@ -59,7 +63,9 @@ std::string removeDotSegments(const std::string& path) {
         out += '/';
         out += s;
     }
-    // 末段是 ".."/"." 被吃掉时按根收尾（如 /a/b/.. → /）
+    // RFC 3986 §5.2.4：末段是 ".."/"." 被消去后必须保留目录含义的尾 '/'
+    // （/a/b/.. → /a/，不是 /a；否则后续再按目录拼接会落到父目录）。
+    if (trailing_dot_seg && (out.empty() || out.back() != '/')) out += '/';
     return out.empty() ? std::string("/") : out;
 }
 

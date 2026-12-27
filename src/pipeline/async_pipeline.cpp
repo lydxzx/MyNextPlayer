@@ -5,9 +5,7 @@
 #include "pipeline/live_duration_policy.h"
 #include "pipeline/seek_clamp.h"
 #include "util/log.h"
-#ifdef _WIN32
-#include "util/mnp_home.h"            // 临时目录唯一入口（stall 转储落点，仅 Windows 侧）
-#endif
+#include "util/mnp_home.h"
 #include "pipeline/startup_probe.h"
 #include "pipeline/sync_windows.h"
 #include "subtitle/osd_manager.h"
@@ -255,7 +253,7 @@ AsyncPipeline::AsyncPipeline(jishi::subtitle::OsdManager* osd_manager,
             if (p && *p) {
                 path = p;
             } else {
-                const std::string home = jishi::util::homeDir();
+                const std::string home = jishi::util::homeDirUtf8();
                 if (!home.empty()) {
                     path = home + "/.jishi_player_telemetry.jsonl";
                 }

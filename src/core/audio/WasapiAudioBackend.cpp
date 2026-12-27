@@ -41,7 +41,7 @@ struct WasapiAudioBackend::Impl {
     IAudioClock2*        clock2     = nullptr;   // sample 级设备位置（Win8+）
     IMMNotificationClient* notify = nullptr;
     HANDLE               event      = nullptr;      // 缓冲就绪事件
-    UINT32               buffer_frames = 0;         // 设备缓冲（帧）
+    std::atomic<UINT32>  buffer_frames{0};         // 设备缓冲（帧）；查询线程可并发读
     DWORD                com_init_tid = 0;          // 首次成功 Init 所在线程（COM 套间是每线程状态）
     int                  com_init_count = 0;        // 本对象自己成功 Init 的次数
 
@@ -145,7 +145,7 @@ bool WasapiAudioBackend::open(int sample_rate, int channels, int samples_per_buf
             return false;
         }
     }
-    used_default_ = !resolved;
+    used_default_.store(!resolved, std::memory_order_relaxed);
 
     // 测试钩子：MNP_FAKE_ACTIVATE_FAIL=1 强制 Activate 失败，用于验证
     // "enumerator/device 已持有、client 未创建"这条失败路径的资源回收。
@@ -234,13 +234,15 @@ bool WasapiAudioBackend::open(int sample_rate, int channels, int samples_per_buf
         return false;
     }
 
-    hr = impl_->client->GetBufferSize(&impl_->buffer_frames);
+    UINT32 buffer_frames = 0;
+    hr = impl_->client->GetBufferSize(&buffer_frames);
     if (FAILED(hr)) {
         MNP_LOGE_ERR("Audio", "wasapi.open.failed step=get_buffer_size hr=0x%08lx",
                      (unsigned long)hr);
         close();
         return false;
     }
+    impl_->buffer_frames.store(buffer_frames, std::memory_order_relaxed);
 
     hr = impl_->client->GetService(__uuidof(IAudioRenderClient),
                                    reinterpret_cast<void**>(&impl_->render));
@@ -267,6 +269,16 @@ bool WasapiAudioBackend::open(int sample_rate, int channels, int samples_per_buf
         MNP_LOGW_ERR("Audio", "wasapi.audio_clock.unavailable fallback=delivered");
     }
 
+    // IAudioClock::GetPosition 的固件换算分母：只用于 c1 降级分支。
+    clock_freq_.store(0, std::memory_order_relaxed);
+    if (impl_->clock) {
+        UINT64 freq = 0;
+        if (SUCCEEDED(impl_->clock->GetFrequency(&freq)) && freq > 0) {
+            clock_freq_.store(static_cast<unsigned long long>(freq),
+                              std::memory_order_relaxed);
+        }
+    }
+
     // 位置时钟分母取设备混音采样率：优先 Initialize 后回读的 MixFormat；
     // 位置计数按引擎采样帧步进（48k 混音设备上恒 48000/s），与流请求采样率解耦。
     position_rate_.store(static_cast<unsigned long long>(
@@ -284,13 +296,13 @@ bool WasapiAudioBackend::open(int sample_rate, int channels, int samples_per_buf
         }
     }
 
-    actual_rate_         = sample_rate;
-    actual_channels_     = channels;
-    bytes_per_sample_    = 2;                       // 16-bit PCM（见上方 fmt）
-    samples_per_buffer_  = samples_per_buffer > 0
-                               ? samples_per_buffer
-                               : static_cast<int>(impl_->buffer_frames);
-    initialized_         = true;
+    actual_rate_.store(sample_rate, std::memory_order_relaxed);
+    actual_channels_.store(channels, std::memory_order_relaxed);
+    bytes_per_sample_.store(2, std::memory_order_relaxed);  // 16-bit PCM（见上方 fmt）
+    samples_per_buffer_.store(samples_per_buffer > 0 ? samples_per_buffer
+                                                      : static_cast<int>(buffer_frames),
+                              std::memory_order_relaxed);
+    initialized_.store(true, std::memory_order_release);
 
     // 【复检·端点自愈】注册默认端点变化监听（失败不致命：管线层还有
     // deviceLost 轮询 + 指数退避恢复兜底，这里只是"立即感知"的加速器）
@@ -320,8 +332,10 @@ bool WasapiAudioBackend::open(int sample_rate, int channels, int samples_per_buf
     MNP_LOGD_ERR("Audio",
                  "opened: %d Hz, %dch, devbuf=%u frames, "
                  "req=%d samples, backend=%s",
-                 actual_rate_, actual_channels_, impl_->buffer_frames,
-                 samples_per_buffer_, name());
+                 actual_rate_.load(std::memory_order_relaxed),
+                 actual_channels_.load(std::memory_order_relaxed),
+                 buffer_frames,
+                 samples_per_buffer_.load(std::memory_order_relaxed), name());
     return true;
 }
 
@@ -344,7 +358,9 @@ void WasapiAudioBackend::renderLoop() {
     const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_owned = SUCCEEDED(com_hr);
 
-    const UINT32 frame_bytes = static_cast<UINT32>(actual_channels_ * bytes_per_sample_);
+    const UINT32 frame_bytes = static_cast<UINT32>(
+        actual_channels_.load(std::memory_order_relaxed) *
+        bytes_per_sample_.load(std::memory_order_relaxed));
     // 测试钩子：第 30 个缓冲伪造 AUDCLNT_E_DEVICE_INVALIDATED。
     // 改为每次 renderLoop 启动时读取（非 static）：
     // 测试可以在进程中途注入环境而不必重开进程；生产环境变量本就固定，语义不变。
@@ -407,11 +423,12 @@ void WasapiAudioBackend::renderLoop() {
         // τ≈100ms——远大于一个周期（滤得掉锯齿），又远小于一个内容帧（不会把真实漂移抹平）。
         {
             const double e = pad_ema_.load(std::memory_order_relaxed);
-            const double p = (actual_rate_ > 0)
-                                 ? (double)padding / (double)actual_rate_ : 0.0;
+            const int rate = actual_rate_.load(std::memory_order_relaxed);
+            const double p = (rate > 0) ? (double)padding / (double)rate : 0.0;
             pad_ema_.store(e + 0.1 * (p - e), std::memory_order_relaxed);
         }
-        UINT32 avail = impl_->buffer_frames - padding;
+        const UINT32 dev_frames = impl_->buffer_frames.load(std::memory_order_relaxed);
+        UINT32 avail = dev_frames > padding ? dev_frames - padding : 0;
         if (avail == 0) continue;
 
         BYTE* data = nullptr;
@@ -569,7 +586,11 @@ void WasapiAudioBackend::close() {
     // 导致 COM 引用与 CoInitialize 计数累积（端点自愈每轮重建后端对象）。
     // stop() 对未 open 的实例已早退，这里无条件进入是安全的。
     if (!impl_) return;
+    // 关闭全程持有 thread_mu_：stop/flush/start 及正在建立的 render_thread_
+    // 都不能在接口指针释放窗口插进来（递归锁：下面 stop() 会再次进入）。
+    std::lock_guard<std::recursive_mutex> thread_lk(thread_mu_);
     stop();
+    initialized_.store(false, std::memory_order_release);
 
     {
         std::lock_guard<std::mutex> lk(com_mu_);
@@ -577,6 +598,14 @@ void WasapiAudioBackend::close() {
         MNP_SAFE_RELEASE(impl_->clock2);
         MNP_SAFE_RELEASE(impl_->clock);
         MNP_SAFE_RELEASE(impl_->client);
+        // 位置/速率快照与接口指针在同一把锁下清零，避免查询线程看到
+        // "指针还在但分母已归零"或反之的中间态。
+        position_rate_.store(0, std::memory_order_relaxed);
+        clock_freq_.store(0, std::memory_order_relaxed);
+        impl_->buffer_frames.store(0, std::memory_order_relaxed);
+        actual_rate_.store(0, std::memory_order_relaxed);
+        actual_channels_.store(0, std::memory_order_relaxed);
+        samples_per_buffer_.store(0, std::memory_order_relaxed);
     }
     MNP_SAFE_RELEASE(impl_->device);
     // 【复检·端点自愈】注销要在 enumerator 释放**之前**（回调持有 enumerator
@@ -594,15 +623,9 @@ void WasapiAudioBackend::close() {
         CloseHandle(impl_->event);
         impl_->event = nullptr;
     }
-    impl_->buffer_frames = 0;
     pad_ema_.store(0.0, std::memory_order_relaxed);   // 换设备/重开后不许沿用上段的读数
-    position_rate_.store(0, std::memory_order_relaxed);
 
     impl_->comRefUninit();   // 按记账次数、且只在当初 init 的线程上配对释放
-    initialized_ = false;
-    actual_rate_ = 0;
-    actual_channels_ = 0;
-    samples_per_buffer_ = 0;
 }
 
 bool WasapiAudioBackend::takeDefaultDeviceChanged() {
@@ -615,9 +638,13 @@ bool WasapiAudioBackend::takeDefaultDeviceChanged() {
 }
 
 int WasapiAudioBackend::latencyMs() const {
-    if (!initialized_ || actual_rate_ <= 0 || impl_->buffer_frames == 0) return 0;
-    return static_cast<int>((static_cast<double>(impl_->buffer_frames) /
-                             static_cast<double>(actual_rate_)) * 1000.0);
+    std::lock_guard<std::mutex> lk(com_mu_);
+    if (!initialized_.load(std::memory_order_acquire) || !impl_) return 0;
+    const int rate = actual_rate_.load(std::memory_order_relaxed);
+    const UINT32 frames = impl_->buffer_frames.load(std::memory_order_relaxed);
+    if (rate <= 0 || frames == 0) return 0;
+    return static_cast<int>((static_cast<double>(frames) /
+                             static_cast<double>(rate)) * 1000.0);
 }
 
 double WasapiAudioBackend::outputPositionSeconds() const {
@@ -625,36 +652,47 @@ double WasapiAudioBackend::outputPositionSeconds() const {
     // 并发：锁内检查 initialized_ 并对局部接口 AddRef 保活，解锁后再调 COM。
     IAudioClock2* c2 = nullptr;
     IAudioClock* c1 = nullptr;
-    int fallback_rate = 0;
+    unsigned long long c2_rate = 0;
+    unsigned long long c1_rate = 0;
     {
         std::lock_guard<std::mutex> lk(com_mu_);
-        if (!initialized_ || !impl_) return -1.0;
+        if (!initialized_.load(std::memory_order_acquire) || !impl_) return -1.0;
         c2 = impl_->clock2;
         if (c2) c2->AddRef();
         c1 = impl_->clock;
         if (c1) c1->AddRef();
-        fallback_rate = actual_rate_;
+        const int fallback = actual_rate_.load(std::memory_order_relaxed);
+        c2_rate = position_rate_.load(std::memory_order_relaxed);
+        if (c2_rate == 0 && fallback > 0) {
+            c2_rate = static_cast<unsigned long long>(fallback);
+        }
+        c1_rate = clock_freq_.load(std::memory_order_relaxed);
+        if (c1_rate == 0 && fallback > 0) {
+            c1_rate = static_cast<unsigned long long>(fallback);
+        }
     }
     if (!c2 && !c1) return -1.0;
 
     UINT64 pos = 0;
     UINT64 qpc100 = 0;
     HRESULT hr = E_FAIL;
+    bool used_c2 = false;
     if (c2) {
         hr = c2->GetDevicePosition(&pos, &qpc100);
+        used_c2 = SUCCEEDED(hr);
     }
     if (FAILED(hr) && c1) {
         hr = c1->GetPosition(&pos, &qpc100);
     }
     if (c1) c1->Release();
     if (c2) c2->Release();
-    if (FAILED(hr) || fallback_rate <= 0) return -1.0;
+    if (FAILED(hr)) return -1.0;
 
-    // 位置计数是设备引擎采样帧（IAudioClock2::GetDevicePosition 每秒走混音采样率
-    // 个单位），用设备混音采样率换算成秒；不能用请求流采样率 actual_rate_。
-    const unsigned long long pr = position_rate_.load(std::memory_order_relaxed);
-    const double rate = static_cast<double>(
-        pr > 0 ? pr : static_cast<unsigned long long>(fallback_rate));
+    // GetDevicePosition 是设备引擎采样帧，用混音采样率 position_rate_ 换算；
+    // GetPosition 回退分支必须用 IAudioClock::GetFrequency 配套的频率 clock_freq_。
+    const unsigned long long rate_u64 = used_c2 ? c2_rate : c1_rate;
+    if (rate_u64 == 0) return -1.0;
+    const double rate = static_cast<double>(rate_u64);
     double s = static_cast<double>(pos) / rate;
     // qpcPosition 是 100ns 单位（不是裸 QPC 计数）；用它把位置插值到"现在"，
     // 这样 render 线程两次采样之间不会看到 10ms 级台阶。
