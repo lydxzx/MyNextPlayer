@@ -65,4 +65,10 @@ private:
 // 返回 false 时 body 置空。用于 master playlist 预解析。
 bool fetchHlsUrl(const std::string& url, std::string& body, int timeout_ms);
 
+namespace detail {
+// HLS/DASH 共用的相对引用解析（RFC 3986 §5.2 子集）：继承 base scheme，
+// 处理协议相对 //、根相对 /、纯 query 引用（保留 base 文件名）与普通相对路径。
+std::string resolvePlaylistUrl(const std::string& uri, const std::string& base_url);
+}  // namespace detail
+
 }} // namespace jishi::pipeline

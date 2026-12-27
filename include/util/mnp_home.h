@@ -52,6 +52,15 @@ static inline const char* mnp_temp_dir(void) {
 
 #ifdef __cplusplus
 #include <string>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 namespace jishi {
 namespace util {
 inline std::string homeDir() {
@@ -61,6 +70,34 @@ inline std::string homeDir() {
 inline std::string tempDir() {
     const char* t = mnp_temp_dir();
     return t ? std::string(t) : std::string();
+}
+// UTF-8 家目录：供使用 openIfstreamUtf8/openCFileUtf8/pathFromUtf8 等宽字符
+// 路径 API 的模块使用。Windows 原生窄字符 getenv("USERPROFILE") 是 ANSI(ACP)
+// 字节，直接交给 CP_UTF8 解码会把中文用户名转成乱码目录。
+inline std::string homeDirUtf8() {
+#ifdef _WIN32
+    auto readEnvW = [](const wchar_t* name) -> std::wstring {
+        const DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
+        if (n == 0) return std::wstring();
+        std::wstring buf(static_cast<size_t>(n), L'\0');
+        const DWORD written = GetEnvironmentVariableW(name, &buf[0], n);
+        if (written == 0 || written >= n) return std::wstring();
+        buf.resize(static_cast<size_t>(written));
+        return buf;
+    };
+    std::wstring w = readEnvW(L"USERPROFILE");
+    if (w.empty()) w = readEnvW(L"HOME");
+    if (w.empty()) return std::string();
+    const int len = static_cast<int>(w.size());
+    const int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), len, nullptr, 0,
+                                       nullptr, nullptr);
+    if (un <= 0) return std::string();
+    std::string out(static_cast<size_t>(un), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), len, &out[0], un, nullptr, nullptr);
+    return out;
+#else
+    return homeDir();
+#endif
 }
 }  // namespace util
 }  // namespace jishi

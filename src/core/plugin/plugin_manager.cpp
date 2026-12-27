@@ -5,6 +5,7 @@
 #include "control/player_controller.h"
 #include "util/log.h"
 #include "util/mnp_home.h"
+#include "util/utf8_file.h"
 
 #include <atomic>
 #include <chrono>
@@ -98,7 +99,14 @@ bool PluginManager::loadOne(const std::string& path) {
     if (path.empty()) return false;
 
 #if defined(_WIN32)
-    HMODULE h = LoadLibraryA(path.c_str());
+    // 路径来源编码不唯一：--plugin（已转 UTF-8）为 UTF-8，MNP_PLUGINS 与默认
+    // 家目录（getenv）为 ANSI。优先按 UTF-8 走宽字符 API，失败再退回 ANSI 原样，
+    // 两种来源的中文路径都能加载且不误报。
+    std::wstring wpath = jishi::util::utf8ToWidePathString(path);
+    HMODULE h = wpath.empty() ? nullptr : LoadLibraryW(wpath.c_str());
+    if (!h) {
+        h = LoadLibraryA(path.c_str());
+    }
 #else
     void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif

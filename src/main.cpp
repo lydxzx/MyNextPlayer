@@ -24,6 +24,17 @@
 #include <thread>
 #include <iostream>   // 构建标识行
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>   // CommandLineToArgvW
+#endif
+
 extern "C" {
     #include <libavutil/log.h>
     #include <SDL2/SDL.h>
@@ -589,12 +600,44 @@ static void mnpResetRpsGapCounter() {
 }
 
 int main(int argc, char* argv[]) {
+    // 存储区生命周期必须覆盖整个 main，不能放在内层花括号作用域里。
+    std::vector<std::string> argv_utf8_storage;
+    std::vector<char*> argv_utf8_ptrs;
 #ifdef _WIN32
     // 把视频拖到 exe 上启动时不会经过 .bat，控制台保持默认 936(GBK)，
     // 而日志/路径是 UTF-8 → 中文显示成乱码（"迅雷下载"变"杩呴浄涓嬭浇"）。
     // 这里主动把控制台输入/输出切到 UTF-8；输出被重定向时失败无副作用。
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
+    // MSVC 的 main argv 是 ANSI(ACP) 窄字符，而内部文件接口（openIfstreamUtf8、
+    // FFmpeg 等）统一按 UTF-8 解析路径；改用宽命令行重新取参并转 UTF-8，
+    // 保证中文文件名经命令行/拖到图标启动时与窗口内拖放行为一致。
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc > 0) {
+        argv_utf8_storage.reserve(static_cast<size_t>(wargc));
+        argv_utf8_ptrs.reserve(static_cast<size_t>(wargc) + 1);
+        bool converted_all = true;
+        for (int i = 0; i < wargc; ++i) {
+            const int len = static_cast<int>(wcslen(wargv[i]));
+            const int un = WideCharToMultiByte(CP_UTF8, 0, wargv[i], len, nullptr,
+                                               0, nullptr, nullptr);
+            if (un < 0) { converted_all = false; break; }
+            std::string s(static_cast<size_t>(un), '\0');
+            if (un > 0) {
+                WideCharToMultiByte(CP_UTF8, 0, wargv[i], len, &s[0], un,
+                                    nullptr, nullptr);
+            }
+            argv_utf8_storage.push_back(std::move(s));
+        }
+        if (converted_all) {
+            for (auto& s : argv_utf8_storage) argv_utf8_ptrs.push_back(s.data());
+            argv_utf8_ptrs.push_back(nullptr);
+            argc = static_cast<int>(argv_utf8_storage.size());
+            argv = argv_utf8_ptrs.data();
+        }
+    }
+    if (wargv) LocalFree(wargv);
 #endif
     // 【构建标识】日志文件始终落盘，首行写 head+编译时刻；控制台按是否可用单独输出。
     char build_line[192];

@@ -63,18 +63,56 @@ std::string removeDotSegments(const std::string& path) {
     return out.empty() ? std::string("/") : out;
 }
 
-std::string resolveUrl(const std::string& uri, const std::string& base_url) {
+// 解析主体放在 detail::resolvePlaylistUrl（HLS 与 DASH 共用，避免两份实现漂移）。
+
+// 从 EXT-X-STREAM-INF 属性串提取单个 NAME=VALUE（VALUE 可带引号）。
+// 必须按属性边界精确匹配 NAME：裸子串查找会让 "BANDWIDTH=" 命中
+// "AVERAGE-BANDWIDTH=" 的后半截（当 AVERAGE-BANDWIDTH 排在前面时读错带宽）。
+std::string attrValue(const std::string& attrs, const char* name) {
+    const std::string key = std::string(name) + "=";
+    size_t pos = 0;
+    while (pos <= attrs.size()) {
+        bool in_quotes = false;
+        size_t end = attrs.size();
+        for (size_t i = pos; i < attrs.size(); ++i) {
+            const char c = attrs[i];
+            if (c == '"') in_quotes = !in_quotes;
+            else if (c == ',' && !in_quotes) { end = i; break; }
+        }
+        std::string tok = trim(attrs.substr(pos, end - pos));
+        if (tok.rfind(key, 0) == 0) {
+            std::string val = tok.substr(key.size());
+            if (!val.empty() && val[0] == '"') {
+                size_t e = val.find('"', 1);
+                if (e == std::string::npos) return "";
+                return val.substr(1, e - 1);
+            }
+            return val;
+        }
+        if (end == attrs.size()) break;
+        pos = end + 1;
+    }
+    return "";
+}
+
+} // namespace
+
+namespace detail {
+
+std::string resolvePlaylistUrl(const std::string& uri, const std::string& base_url) {
+    if (uri.empty()) {
+        return base_url.substr(0, base_url.find('#'));
+    }
     if (uri.rfind("http://", 0) == 0 || uri.rfind("https://", 0) == 0) {
         return uri;
     }
-    const std::string base = base_url.substr(0, base_url.find_first_of("?#"));
+    const std::string base_no_frag = base_url.substr(0, base_url.find('#'));
+    const std::string base = base_no_frag.substr(0, base_no_frag.find('?'));
     // scheme://host 前缀与 base 路径分开取：②③只用前缀，④只用路径。
-    // base 没有 "://" 时整条按路径处理（目录拼接不依赖 scheme 的旧口径）。
     const size_t scheme_end = base.find("://");
     const bool has_scheme = scheme_end != std::string::npos;
     const size_t path_start =
         has_scheme ? base.find('/', scheme_end + 3) : 0;
-    // substr(0, npos) = 整串：base 无路径（http://host）时前缀即整条 base
     const std::string origin =
         has_scheme ? base.substr(0, path_start) : std::string();
     const std::string base_path =
@@ -87,13 +125,21 @@ std::string resolveUrl(const std::string& uri, const std::string& base_url) {
     const std::string ref_tail =
         ref_cut == std::string::npos ? std::string() : uri.substr(ref_cut);
 
+    // 纯 query（?v=720p）或纯 fragment（#frag）引用：路径必须继承 base
+    // （RFC 3986 §5.2.2），不能拿 base 目录拼空路径把文件名 master.m3u8 丢掉。
+    if (ref_path.empty()) {
+        if (!ref_tail.empty() && ref_tail[0] == '?') {
+            return base + ref_tail;
+        }
+        return base_no_frag + ref_tail;
+    }
     // ② 协议相对 //host/...：只继承 scheme，host 与路径全按 ref 原文
     if (ref_path.rfind("//", 0) == 0) {
         return has_scheme ? base.substr(0, scheme_end) + ":" + uri : uri;
     }
-    // ③ 根相对 /path：origin + ref 路径（base 自身路径不参与）
-    if (!ref_path.empty() && ref_path[0] == '/') {
-        return origin + ref_path + ref_tail;
+    // ③ 根相对 /path：origin + 归一后的 ref 路径（base 自身路径不参与）
+    if (ref_path[0] == '/') {
+        return origin + removeDotSegments(ref_path) + ref_tail;
     }
     // ④ 普通相对：合并 base 所在目录后归一
     const size_t slash = base_path.find_last_of('/');
@@ -102,23 +148,7 @@ std::string resolveUrl(const std::string& uri, const std::string& base_url) {
     return origin + removeDotSegments(dir + ref_path) + ref_tail;
 }
 
-// 从 EXT-X-STREAM-INF 属性串提取单个 NAME=VALUE（VALUE 可带引号）
-std::string attrValue(const std::string& attrs, const char* name) {
-    std::string key = std::string(name) + "=";
-    size_t p = attrs.find(key);
-    if (p == std::string::npos) return "";
-    p += key.size();
-    if (p < attrs.size() && attrs[p] == '"') {
-        size_t e = attrs.find('"', p + 1);
-        if (e == std::string::npos) return "";
-        return attrs.substr(p + 1, e - p - 1);
-    }
-    size_t e = attrs.find(',', p);
-    if (e == std::string::npos) e = attrs.size();
-    return attrs.substr(p, e - p);
-}
-
-} // namespace
+}  // namespace detail
 
 bool HlsAbr::isMasterBody(const std::string& body) {
     return body.find("#EXT-X-STREAM-INF") != std::string::npos;
@@ -179,7 +209,7 @@ bool HlsAbr::parseMaster(const std::string& body, const std::string& base_url,
 
         // 非 # 行 = URI
         if (pending) {
-            cur.uri = resolveUrl(line, base_url);
+            cur.uri = detail::resolvePlaylistUrl(line, base_url);
             out.push_back(cur);
             pending = false;
         }

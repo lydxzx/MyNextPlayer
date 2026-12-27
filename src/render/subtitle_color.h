@@ -6,8 +6,11 @@
 //   - "&HAABBGGRR" / "&HBBGGRR"：原生 ASS 色串原样透传（保留 alpha 字节）
 // 返回 true=解析成功；空串 / 长度不符 / 非法 hex → false。
 
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace jishi {
@@ -17,15 +20,19 @@ inline bool parseSubtitleColor(const std::string& in, uint32_t& out) {
     if (in.empty()) return false;
 
     // 原生 ASS 色串："&H" 前缀 + 8(或 6) 位 hex；整值透传，不拆字节。
+    // 严格限制 6 或 8 位纯 hex：sscanf("%x") 会接受尾随垃圾、任意长度，且
+    // 超出 unsigned 可表示范围时按 C 标准属于未定义行为。
     if (in[0] == '&') {
         const char* p = in.c_str() + 1;
         if (*p == 'H' || *p == 'h') ++p;  // 跳过 &H 前缀
-        unsigned v = 0;
-        if (std::sscanf(p, "%x", &v) == 1) {
-            out = v;
-            return true;
+        const size_t len = std::strlen(p);
+        if (len != 6 && len != 8) return false;
+        for (size_t i = 0; i < len; ++i) {
+            const unsigned char c = static_cast<unsigned char>(p[i]);
+            if (!std::isxdigit(c)) return false;
         }
-        return false;
+        out = static_cast<uint32_t>(std::strtoul(p, nullptr, 16));
+        return true;
     }
 
     if (in.size() != 6) return false;

@@ -81,25 +81,11 @@ bool isHttpUrl(const std::string& u) {
 
 }  // namespace
 
-// ---- joinUrl：与 HLS parseMaster 同语义的相对 URL 拼接 ----
+// ---- joinUrl：与 HLS parseMaster 共用 detail::resolvePlaylistUrl ----
+// 原先这里协议相对硬编码 "http:"（HTTPS 源降级 HTTP），且未剥离 base 的
+// query/fragment 就用 find_last_of('/') 截目录（query 内含 '/' 时截坏 URL）。
 std::string DashAbr::joinUrl(const std::string& base_url, const std::string& rel) {
-    if (rel.empty()) return base_url;
-    if (isHttpUrl(rel)) return rel;
-    if (rel.rfind("//", 0) == 0) return "http:" + rel;
-    if (rel.rfind("/", 0) == 0) {
-        // scheme://host 基（去掉 path 部分）
-        size_t scheme_end = base_url.find("://");
-        if (scheme_end == std::string::npos) return rel;
-        size_t host_end = base_url.find('/', scheme_end + 3);
-        return host_end == std::string::npos
-                   ? base_url + rel
-                   : base_url.substr(0, host_end) + rel;
-    }
-    // base 目录（保留最后一个 '/'）
-    size_t slash = base_url.find_last_of('/');
-    std::string dir = (slash == std::string::npos) ? std::string()
-                                                   : base_url.substr(0, slash + 1);
-    return dir + rel;
+    return detail::resolvePlaylistUrl(rel, base_url);
 }
 
 bool DashAbr::isMpdBody(const std::string& body) {
@@ -267,8 +253,9 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
             size_t ne = trimmed.find_last_not_of(" \t\r\n");
             trimmed = (nb == std::string::npos) ? ""
                                                 : trimmed.substr(nb, ne - nb + 1);
-            if (!trimmed.empty() && !isHttpUrl(trimmed) &&
-                trimmed.rfind("//", 0) != 0) {
+            // 非 http(s):// 一律绝对化（含 // 协议相对 URL：产物是本地临时文件，
+            // 保留 // 会被 dashdec 按 file:// 本地/UNC 路径解析而偏离源站）。
+            if (!trimmed.empty() && !isHttpUrl(trimmed)) {
                 std::string abs = DashAbr::joinUrl(base_url, trimmed);
                 s.replace(oe + 1, b.size(), abs);
                 elem_end += (int)abs.size() - (int)b.size();
@@ -276,42 +263,126 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
             p = elem_end;
         }
     }
-    //    b) SegmentTemplate 的 initialization/media 属性（保留 $...$ 模板）
+    //    b) SegmentTemplate 的 initialization/media 属性（保留 $...$ 模板）。
+    //       寻址基准规则（DASH BaseURL + SegmentTemplate 层级）：
+    //       - 属性值本身以 // 开头（协议相对优先级高于 BaseURL，且本地 MPD 下
+    //         scheme 会变成 file:）：必须绝对化为 http(s):// 绝对 URL；
+    //       - 普通相对值且作用域内已有 2)a 绝对化好的 <BaseURL>：保持相对不改，
+    //         交给 dashdec 按 BaseURL 拼接（否则用 base_url 绝对化会绕过 <BaseURL>
+    //         的目录/CDN 前缀，例如丢掉 <BaseURL>media/</BaseURL> 里的 media/）；
+    //       - 作用域内无可用 <BaseURL>：用 MPD 的 base_url 兜底绝对化。
     {
+        auto trimStr = [](const std::string& x) -> std::string {
+            const size_t b = x.find_first_not_of(" \t\r\n");
+            if (b == std::string::npos) return "";
+            const size_t e = x.find_last_not_of(" \t\r\n");
+            return x.substr(b, e - b + 1);
+        };
+        // 查找 [scope_begin, upper) 内最后一个直接子级 <BaseURL> 文本
+        auto lastBaseInRange = [&](size_t scope_begin, size_t upper) -> std::string {
+            size_t last_b = std::string::npos;
+            size_t pos = scope_begin;
+            while (true) {
+                size_t bt = s.find("<BaseURL", pos);
+                if (bt == std::string::npos || bt >= upper) break;
+                // 排除 <BaseURLFoo 这类非精确标签名
+                if (bt + 8 < upper &&
+                    (s[bt + 8] == '>' || s[bt + 8] == ' ' || s[bt + 8] == '\t' ||
+                     s[bt + 8] == '\r' || s[bt + 8] == '\n' || s[bt + 8] == '/')) {
+                    last_b = bt;
+                }
+                pos = bt + 8;
+            }
+            if (last_b == std::string::npos) return "";
+            size_t gt = s.find('>', last_b);
+            size_t end = (gt != std::string::npos) ? s.find("</BaseURL>", gt)
+                                                  : std::string::npos;
+            if (gt == std::string::npos || end == std::string::npos || gt >= upper) {
+                return "";
+            }
+            return trimStr(s.substr(gt + 1, end - gt - 1));
+        };
+        // 由内向外按 BaseURL 覆盖语义查最近的有效 BaseURL
+        auto resolveScopeBaseUrl = [&](size_t st_pos) -> std::string {
+            const char* ancestors[] = {"<Representation", "<AdaptationSet",
+                                       "<Period", "<MPD"};
+            const char* child_tags[] = {"<Representation", "<AdaptationSet",
+                                        "<AdaptationSet", nullptr};
+            for (int i = 0; i < 4; ++i) {
+                size_t sc = s.rfind(ancestors[i], st_pos);
+                if (sc == std::string::npos) continue;
+                size_t gt = s.find('>', sc);
+                if (gt == std::string::npos || gt >= st_pos) continue;
+                // 父元素自身的 BaseURL 位于其开标签后、首个子级容器之前
+                size_t upper = st_pos;
+                if (child_tags[i]) {
+                    size_t first_child = s.find(child_tags[i], gt + 1);
+                    if (first_child != std::string::npos && first_child < upper) {
+                        upper = first_child;
+                    }
+                }
+                std::string b = lastBaseInRange(gt + 1, upper);
+                if (!b.empty()) return b;
+            }
+            return "";
+        };
+
         size_t p = 0;
         while (true) {
             size_t st = s.find("<SegmentTemplate", p);
             if (st == std::string::npos) break;
             size_t oe = s.find('>', st);
             if (oe == std::string::npos) break;
+            const std::string scope_base = resolveScopeBaseUrl(st);
+            const bool has_abs_base = isHttpUrl(scope_base);
             std::string tag = s.substr(st, oe - st);
 
-            struct AttrSpec { const char* name; };
-            const AttrSpec specs[] = {{"initialization"}, {"media"}};
-            // 从后往前替换（偏移稳定）；属性名须空白前导（防子串误匹配）
-            for (int k = 1; k >= 0; k--) {
-                std::string pat = std::string(specs[k].name) + "=\"";
-                size_t ap = 0;
-                while ((ap = tag.find(pat, ap)) != std::string::npos) {
-                    if (ap == 0 || tag[ap - 1] == ' ' || tag[ap - 1] == '\t' ||
-                        tag[ap - 1] == '\n') {
-                        break;
-                    }
-                    ap += 1;
+            struct ValueSpan { size_t vs, ve; };
+            std::vector<ValueSpan> spans;
+            size_t i = sizeof("<SegmentTemplate") - 1;  // 跳过标签名
+            while (i < tag.size()) {
+                while (i < tag.size() &&
+                       (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\n' ||
+                        tag[i] == '\r')) {
+                    ++i;
                 }
-                if (ap == std::string::npos) continue;
-                size_t vs = ap + pat.size();
-                size_t ve = tag.find('"', vs);
-                if (ve == std::string::npos) continue;
-                std::string val = tag.substr(vs, ve - vs);
-                if (val.empty() || isHttpUrl(val) || val.rfind("//", 0) == 0) {
+                if (i >= tag.size() || tag[i] == '/' || tag[i] == '>') break;
+                const size_t ns = i;
+                while (i < tag.size() &&
+                       (tag[i] != '=' && tag[i] != ' ' && tag[i] != '\t' &&
+                        tag[i] != '\n' && tag[i] != '\r' && tag[i] != '>' &&
+                        tag[i] != '/')) {
+                    ++i;
+                }
+                const std::string aname = tag.substr(ns, i - ns);
+                size_t j = i;
+                while (j < tag.size() && (tag[j] == ' ' || tag[j] == '\t')) ++j;
+                if (j >= tag.size() || tag[j] != '=') { i = j; continue; }
+                ++j;
+                while (j < tag.size() && (tag[j] == ' ' || tag[j] == '\t')) ++j;
+                if (j >= tag.size() || (tag[j] != '"' && tag[j] != '\'')) {
+                    i = j;
                     continue;
                 }
-                std::string abs = DashAbr::joinUrl(base_url, val);
-                tag.replace(vs, ve - vs, abs);
+                const char q = tag[j++];
+                const size_t vs = j;
+                const size_t ve = tag.find(q, j);
+                if (ve == std::string::npos) break;
+                if (aname == "initialization" || aname == "media") {
+                    spans.push_back({vs, ve});
+                }
+                i = ve + 1;
+            }
+            for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+                const std::string val = tag.substr(it->vs, it->ve - it->vs);
+                if (val.empty() || isHttpUrl(val)) continue;
+                // 协议相对 // 必须绝对化；普通相对值在有绝对 <BaseURL> 承接时保持相对
+                if (val.rfind("//", 0) != 0 && has_abs_base) continue;
+                const std::string abs = DashAbr::joinUrl(base_url, val);
+                tag.replace(it->vs, it->ve - it->vs, abs);
             }
             s.replace(st, oe - st, tag);
-            p = st + tag.size();  // '>' 之后（tag 替换后长度不变）
+            p = st + tag.size();  // 新 '>' 的下一字符位置（tag 替换后已变长）
         }
     }
 

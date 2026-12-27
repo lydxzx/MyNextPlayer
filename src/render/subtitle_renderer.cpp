@@ -918,10 +918,26 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
         return false;
     }
 
-    // 纯文本 SRT 转换先在锁外做；ASS/SSA 原样交给 libass。
-    const bool looks_ass = content.find("[Script Info]") != std::string::npos ||
-                           content.find("[Events]") != std::string::npos ||
-                           content.find("Dialogue:") != std::string::npos;
+    // 纯文本 SRT 转换先在锁外做；ASS/SSA 按行首 [Script Info] 节名识别。
+    // 不能用正文子串（如 Dialogue: / [Events]）判 ASS：SRT 台词正文完全可能
+    // 含这些词，一旦误判跳过 SRT 转换，无 SubRip 解析器的 libass 会整份拒收。
+    bool looks_ass = false;
+    {
+        std::istringstream ss(content);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t b = line.find_first_not_of(" \t");
+            if (b == std::string::npos) continue;
+            static const char kScriptInfoTag[] = "[Script Info]";
+            if (line.compare(b, sizeof(kScriptInfoTag) - 1, kScriptInfoTag) == 0 &&
+                line.find_first_not_of(" \t", b + sizeof(kScriptInfoTag) - 1) ==
+                    std::string::npos) {
+                looks_ass = true;
+                break;
+            }
+        }
+    }
     std::string converted;
     if (!looks_ass) {
         converted = srtToAssText(content);
@@ -947,11 +963,29 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
             return false;
         }
 
-        // libass 轨道解析与替换受 sub_mu_ 保护（ASS_Library/ASS_Renderer 非线程安全）。
-        new_track = ass_read_memory(ass_library_,
-                                    const_cast<char*>(ass_input.c_str()),
-                                    ass_input.size(),
-                                    "UTF-8");
+        // 候选回退（libass 轨道解析与替换受 sub_mu_ 保护）：
+        // 首选解析失败或产出 0 条事件且仍有下一候选时，试下一候选（如 SRT↔ASS 转换）。
+        std::vector<std::string> candidates;
+        candidates.push_back(ass_input);
+        if (ass_input != content) {
+            candidates.push_back(content);
+        } else {
+            std::string fallback_srt = srtToAssText(content);
+            if (!fallback_srt.empty()) candidates.push_back(std::move(fallback_srt));
+        }
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            ASS_Track* t = ass_read_memory(ass_library_,
+                                           const_cast<char*>(candidates[ci].c_str()),
+                                           candidates[ci].size(),
+                                           "UTF-8");
+            if (!t) continue;
+            if (t->n_events == 0 && ci + 1 < candidates.size()) {
+                ass_free_track(t);
+                continue;
+            }
+            new_track = t;
+            break;
+        }
         if (!new_track) {
             MNP_LOGE_ERR("Subtitle", "subtitle.parse_failed");
             return false;

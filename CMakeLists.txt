@@ -827,6 +827,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_config_roundtrip.cpp")
     mnp_add_test(test_config_roundtrip logic tests/test_config_roundtrip.cpp
         src/core/config/config.cpp)
 endif()
+# 中文 USERPROFILE（UTF-16 非 ASCII）下默认配置 load/save 路径一致性回归
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_config_utf8_home.cpp")
+    mnp_add_test(test_config_utf8_home logic tests/test_config_utf8_home.cpp
+        src/core/config/config.cpp)
+endif()
 
 # SRT 坏样本健壮性（不崩/不越界/干净返回，九类畸形输入）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_robust.cpp")
@@ -855,6 +860,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_to_ass_renderer.cpp")
     mnp_add_test(test_srt_to_ass_renderer engine tests/test_srt_to_ass_renderer.cpp)
     target_link_libraries(test_srt_to_ass_renderer ${MNP_SUBTITLE_DEPS})
     mnp_test_env(test_srt_to_ass_renderer "SDL_AUDIODRIVER=dummy")
+endif()
+# 外挂 SRT 激活加载回归（正文含 ASS 标记词时仍须按 SRT 转换并渲染出位图）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srt_activate_regression.cpp")
+    mnp_add_test(test_srt_activate_regression engine tests/test_srt_activate_regression.cpp)
+    target_link_libraries(test_srt_activate_regression ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_srt_activate_regression "SDL_AUDIODRIVER=dummy")
+endif()
+# WASAPI 位置时钟频率与跨线程查询并发（仅 Windows device 测试，本机有声卡才实跑）
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasapi_clock_and_uaf.cpp")
+    mnp_add_test(test_wasapi_clock_and_uaf device tests/test_wasapi_clock_and_uaf.cpp)
+    mnp_test_env(test_wasapi_clock_and_uaf "SDL_AUDIODRIVER=dummy")
 endif()
 mnp_add_test(test_frame_scheduler logic tests/test_frame_scheduler.cpp
     src/pipeline/frame_scheduler.cpp)

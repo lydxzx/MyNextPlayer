@@ -88,7 +88,7 @@ using PvcKeyParam = std::conditional_t<kPvcKeyByValue,
 
 class DefaultDeviceNotify final : public IMMNotificationClient {
 public:
-    explicit DefaultDeviceNotify(std::atomic<bool>* flag) : flag_(flag) {}
+    DefaultDeviceNotify() = default;
 
     STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
@@ -114,13 +114,19 @@ public:
     STDMETHODIMP OnDeviceAdded(LPCWSTR) override { return S_OK; }
     STDMETHODIMP OnDeviceRemoved(LPCWSTR) override { return S_OK; }
     STDMETHODIMP OnDefaultDeviceChanged(EDataFlow flow, ERole, LPCWSTR) override {
-        if (flow == eRender && flag_) flag_->store(true, std::memory_order_relaxed);
+        if (flow == eRender) changed_.store(true, std::memory_order_relaxed);
         return S_OK;
     }
     STDMETHODIMP OnPropertyValueChanged(LPCWSTR, PvcKeyParam) override { return S_OK; }
 
+    bool takeChanged() {
+        return changed_.exchange(false, std::memory_order_relaxed);
+    }
+
 private:
-    std::atomic<bool>* flag_;
+    // 状态存放在监听对象自身（生命周期由 COM AddRef/Release 保活）：
+    // 即使注销回调后仍有在飞的 RPC 回调，也绝不会写外部已析构的宿主地址。
+    std::atomic<bool> changed_{false};
     std::atomic<ULONG> refs_{1};
 };
 
@@ -170,8 +176,13 @@ std::vector<AudioDeviceInfo> enumerateWasapiOutputDevices(
     return out;
 }
 
-IMMNotificationClient* createDefaultDeviceNotify(std::atomic<bool>* changed) {
-    return new DefaultDeviceNotify(changed);
+IMMNotificationClient* createDefaultDeviceNotify() {
+    return new DefaultDeviceNotify();
+}
+
+bool consumeDefaultDeviceChanged(IMMNotificationClient* notify) {
+    if (!notify) return false;
+    return static_cast<DefaultDeviceNotify*>(notify)->takeChanged();
 }
 
 HRESULT registerDefaultDeviceNotify(IMMDeviceEnumerator* enumerator,

@@ -2,6 +2,7 @@
 #include "core/config/mnp_env.h"
 #include "util/log.h"
 #include "util/mnp_home.h"
+#include "util/utf8_file.h"
 
 #include <algorithm>
 #include <cctype>
@@ -140,7 +141,7 @@ std::string KeyBindings::defaultPath() {
     if (env && env[0]) {
         return std::string(env);
     }
-    const std::string home = jishi::util::homeDir();
+    const std::string home = jishi::util::homeDirUtf8();
     if (home.empty()) {
         return "";
     }
@@ -152,7 +153,7 @@ bool KeyBindings::load(const std::string& path) {
     if (p.empty()) {
         return false;
     }
-    std::ifstream in(p);
+    std::ifstream in = jishi::util::openIfstreamUtf8(p);
     if (!in.is_open()) {
         return false;  // 无绑定文件 → 保留默认键位（不报错）
     }

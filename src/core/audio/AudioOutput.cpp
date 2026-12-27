@@ -23,8 +23,9 @@ AudioOutput::AudioOutput() {
 AudioOutput::~AudioOutput() {
     stop();
     // 设备资源归后端所有
-    if (backend_) {
-        backend_->close();
+    auto b = backendSnapshot();
+    if (b) {
+        b->close();
     }
 }
 
@@ -65,7 +66,8 @@ bool AudioOutput::init(int sampleRate, int channels, AVSampleFormat format) {
 }
 
 bool AudioOutput::openDevice() {
-    if (backend_ && backend_->isOpen()) {
+    auto existing = backendSnapshot();
+    if (existing && existing->isOpen()) {
         return true;  // 已打开（幂等）
     }
     // 【期间发现的存量缺陷】下面的"创建 + open"整块原先被 `if (!backend_)`
@@ -74,9 +76,9 @@ bool AudioOutput::openDevice() {
     // 并返回 true —— 也就是**切换音频设备其实从未重开设备**（声音留在旧端点或全无），
     // 而调用方看到的是成功。停后再启不受影响（stop() 只暂停、isOpen() 仍真）。
     // 修法：关闭状态的后端对象没有复用价值（换设备还必须按新后端命名空间解析），
-    // 直接丢弃，让创建+open 全流程重跑。
-    if (backend_) {
-        backend_.reset();
+    // 直接丢弃，让创建+open 全流程重跑。清空成员指针后由快照持有至本函数结束。
+    if (existing) {
+        setBackendPtr(nullptr);
     }
     if (!params_ready_) {
         return false;
@@ -105,7 +107,7 @@ bool AudioOutput::openDevice() {
     // 后端懒创建 + 选择（原生优先 + SDL 兜底）：
     //   Windows 默认 WASAPI（第 2 批），Linux 默认 PulseAudio（第 3 批）；
     //   MNP_AUDIO_BACKEND=sdl 可强制走 SDL（回退路径验证/门禁用）。
-    if (!backend_) {
+    if (!backendSnapshot()) {
         auto attach = [this](jishi::audio::IAudioSystem* b) {
             b->setFillCallback([this](uint8_t* buf, int len) -> int {
                 return this->fillAudio(buf, len);
@@ -116,10 +118,10 @@ bool AudioOutput::openDevice() {
 
 #ifdef _WIN32
         if (!force_sdl) {
-            auto wasapi = std::make_unique<jishi::audio::WasapiAudioBackend>();
+            auto wasapi = std::make_shared<jishi::audio::WasapiAudioBackend>();
             attach(wasapi.get());
             if (wasapi->open(sample_rate_, channels_, samples, dev)) {
-                backend_ = std::move(wasapi);
+                setBackendPtr(std::move(wasapi));
             } else {
                 MNP_LOGW_ERR("Audio", "backend.fallback from=wasapi to=sdl");
             }
@@ -131,34 +133,35 @@ bool AudioOutput::openDevice() {
         // 默认 PipeWire，其 pipewire-pulse 兼容层使 libpulse 客户端零改动
         // 工作；老 PulseAudio 系统直连 daemon；极简环境 open 失败 → 下方
         // 回退 SDL，兜底链完备）。WSLg 已实测（tlength 30ms / diff ±50ms）。
-        if (!backend_ && !force_sdl) {
-            auto pulse = std::make_unique<jishi::audio::PulseAudioBackend>();
+        if (!backendSnapshot() && !force_sdl) {
+            auto pulse = std::make_shared<jishi::audio::PulseAudioBackend>();
             attach(pulse.get());
             if (pulse->open(sample_rate_, channels_, samples, dev)) {
-                backend_ = std::move(pulse);
+                setBackendPtr(std::move(pulse));
             } else {
                 MNP_LOGW_ERR("Audio", "backend.fallback from=pulse to=sdl");
             }
         }
 #endif
-        if (!backend_) {
+        if (!backendSnapshot()) {
             // SDL 兜底路径：低延迟设备探测仅此分支可用（SDL 专有 API）
             std::string sdl_dev = dev;
             if (sdl_dev.empty() && low_latency_) {
                 sdl_dev = probeLowLatencyDevice();
             }
-            auto sdl = std::make_unique<jishi::audio::SdlAudioBackend>();
+            auto sdl = std::make_shared<jishi::audio::SdlAudioBackend>();
             attach(sdl.get());
             if (!sdl->open(sample_rate_, channels_, samples, sdl_dev)) {
                 return false;   // 兜底也失败才算失败
             }
-            backend_ = std::move(sdl);
+            setBackendPtr(std::move(sdl));
         }
     }
 
+    auto cur_backend = backendSnapshot();
     MNP_LOGI_OUT("Audio", "initialized rate=%d ch=%d samples=%d backend=%s",
-                 backend_->actualSampleRate(), backend_->actualChannels(), samples,
-                 backend_->name());
+                 cur_backend->actualSampleRate(), cur_backend->actualChannels(), samples,
+                 cur_backend->name());
 
     // 口径必须自己说清楚：开着（默认开启）时 mediaClock 减掉
     // "设备里还没播出去"的那一段，说的是**耳朵正在听第几秒**；关着说的是
@@ -179,7 +182,7 @@ bool AudioOutput::openDevice() {
     {
         std::lock_guard<std::mutex> lk(device_mu_);
         requested = device_name_;
-        effective = backend_->usedDefaultDevice() ? std::string() : requested;
+        effective = cur_backend->usedDefaultDevice() ? std::string() : requested;
         effective_device_ = effective;
     }
     if (effective.empty() && !requested.empty()) {
@@ -308,8 +311,8 @@ bool AudioOutput::setDevice(const std::string& name) {
     const bool was_playing = playing_;
 
     // 已打开 → 关闭设备，避免音频线程持有已释放对象
-    if (backend_) {
-        backend_->close();   // 设备关闭归后端
+    if (auto b = backendSnapshot()) {
+        b->close();   // 设备关闭归后端
         // 设备关闭后时钟不再有效：此前只关后端不清 aclock_valid_，
         // 暂停态切设备后 audioClockValid() 仍会假报 true（新设备尚未打开）。
         invalidateAudioClock();
@@ -322,8 +325,9 @@ bool AudioOutput::setDevice(const std::string& name) {
 
     // 原在播放 → 用新设备恢复；恢复失败则保持停止状态并如实报错
     if (was_playing) {
-        if (openDevice() && backend_) {
-            backend_->start();
+        auto nb = openDevice() ? backendSnapshot() : nullptr;
+        if (nb) {
+            nb->start();
             playing_ = true;
         } else {
             MNP_LOGE_ERR("Audio", "device.switch_failed action=stopped");
@@ -334,11 +338,11 @@ bool AudioOutput::setDevice(const std::string& name) {
 }
 
 void AudioOutput::resetDevice() {
-    if (backend_) {
-        backend_->stop();
-        backend_->close();
-        backend_.reset();
+    if (auto b = backendSnapshot()) {
+        b->stop();
+        b->close();
     }
+    setBackendPtr(nullptr);
     playing_ = false;
     // 后端销毁后旧时钟不再有效：否则 audioClockValid() 仍为真而
     // audioClockSeconds() 恒 0，getCurrentTime() 退化成 clock_offset_。
@@ -415,14 +419,15 @@ void AudioOutput::start() {
     }
 
     // 按需打开：首次播放时才打开音频设备（经后端）
-    if (openDevice() && backend_) {
+    auto start_b = openDevice() ? backendSnapshot() : nullptr;
+    if (start_b) {
         // 记录起播时刻：起播瞬态（首次交付前）设备位置常滞后，上层据此
         // 禁用"停走→墙钟外推"，避免音频钟凭空前移 0.2~0.3s 造成恒定失步。
         start_wall_ms_.store(
             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count(),
             std::memory_order_relaxed);
-        backend_->start();
+        start_b->start();
         playing_ = true;  // 供热切换后恢复
     }
     // 【常开自诊断】音频线程起停/水位/设备失效（断环定位：输出端有没有被拉起）
@@ -433,9 +438,9 @@ void AudioOutput::start() {
 }
 
 void AudioOutput::stop() {
-    if (backend_) {
-        backend_->stop();   // 暂停回调，不关闭设备
-        playing_ = false;   // 
+    if (auto b = backendSnapshot()) {
+        b->stop();   // 暂停回调，不关闭设备
+        playing_ = false;   //
     }
     jishi::pipeline::diag::record(jishi::pipeline::diag::kAudioStop,
                                    (int)isOpen(), (int)deviceLost(),
@@ -444,11 +449,12 @@ void AudioOutput::stop() {
 }
 
 void AudioOutput::flushDevice() {
-    if (!backend_) return;
+    auto b = backendSnapshot();
+    if (!b) return;
     // 先停回调/设备（WASAPI 的 Reset 要求流已停止），再丢弃设备侧样本。
     // 不在这里重启：seek 后由音频门控在首个视频帧呈现时 start。
-    backend_->stop();
-    backend_->flush();
+    b->stop();
+    b->flush();
     playing_ = false;
     jishi::pipeline::diag::record(jishi::pipeline::diag::kAudioFlush,
                                    (int)isOpen(), (int)deviceLost(),
@@ -846,8 +852,8 @@ void AudioOutput::applyScrubGain(uint8_t* stream, int filled_bytes) {
     if (!stream || filled_bytes <= 0) return;
     const float target = scrub_mute_target_.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
     if (scrub_gain_ >= 1.0f && target >= 1.0f) return;   // 常开快路径
-    const int ch = backend_ && backend_->actualChannels() > 0
-                       ? backend_->actualChannels() : 2;
+    auto b = backendSnapshot();
+    const int ch = (b && b->actualChannels() > 0) ? b->actualChannels() : 2;
     const int rate = sample_rate_ > 0 ? sample_rate_ : 48000;
     const int frame_bytes = 2 * ch;                      // S16 interleaved
     const int frames = filled_bytes / frame_bytes;

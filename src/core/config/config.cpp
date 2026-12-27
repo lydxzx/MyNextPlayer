@@ -92,9 +92,9 @@ ConfigManager& ConfigManager::getInstance() {
 }
 
 std::string ConfigManager::getDefaultConfigPath() {
-    // 家目录语义统一走 util/mnp_home.h：Windows 原生进程没有 HOME，
-    // 旧写法 HOME 优先会读到 Git Bash 的 POSIX 路径（同一用户两套配置）。
-    const std::string home = jishi::util::homeDir();
+    // 下方 load/save 全部使用 UTF-8 路径 API，家目录也必须取 UTF-8 版本
+    // （Windows getenv("USERPROFILE") 是 ANSI 字节，混用会解码成乱码目录）。
+    const std::string home = jishi::util::homeDirUtf8();
     if (home.empty()) {
         return "";
     }

@@ -62,9 +62,7 @@ public:
     std::vector<AudioDeviceInfo> enumerateOutputDevices() override;
     bool usedDefaultDevice() const override { return used_default_; }
     // 【复检·端点自愈】取走默认端点变化通知（IMMNotificationClient 回写）
-    bool takeDefaultDeviceChanged() override {
-        return default_changed_.exchange(false, std::memory_order_relaxed);
-    }
+    bool takeDefaultDeviceChanged() override;
 
     const char* name() const override { return "wasapi"; }
 
@@ -92,6 +90,10 @@ private:
     // AudioOutput::stop → AsyncPipeline::start）。
     // 用 recursive 是因为 stop() 会调 shutdownRenderThread()（同一把锁嵌套）。
     std::recursive_mutex thread_mu_;
+    // 保护 impl_->clock/clock2/render/client 接口指针的使用与释放：
+    // outputPositionSeconds 可在任意查询线程调用，close 在控制线程释放接口。
+    // 锁内只做指针读取/AddRef 或 Release，不持锁调外部阻塞 COM 方法。
+    mutable std::mutex com_mu_;
     std::thread render_thread_;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> running_{false};
@@ -99,14 +101,19 @@ private:
     // 上层只读；open() 成功时清零（重开设备可恢复）。
     std::atomic<bool> lost_{false};
     std::atomic<unsigned long> loss_hr_{0};
-    // 【复检·端点自愈】IMMNotificationClient 回写（COM RPC 线程写，
-    // 渲染线程 exchange 读）；open 时清零
+    // 测试钩子 fake_default 注入用标志（真实 IMMNotificationClient 回写已改为
+    // DefaultDeviceNotify 内部自持，由 takeDefaultDeviceChanged 统一汇总读取）。
     std::atomic<bool> default_changed_{false};
     int actual_rate_ = 0;
     int actual_channels_ = 0;
     int bytes_per_sample_ = 2;
     int samples_per_buffer_ = 0;
     std::atomic<double> pad_ema_{0.0};   // 平滑后的设备内未播出秒数
+    // 位置秒数换算分母：设备混音格式采样率（GetMixFormat 的 nSamplesPerSec）。
+    // IAudioClock2::GetDevicePosition 返回设备引擎采样帧位置，在 48k 混音设备上
+    // 无论流请求 48k/44.1k/32k 每秒都走 48000 帧；不能用请求流采样率（会快 8.8%/50%），
+    // 也不能盲目用 GetFrequency（部分驱动返回流字节率如 176400 而非采样帧率）。
+    std::atomic<unsigned long long> position_rate_{0};
     // MNP_FAKE_AUDIO_LOST 测试钩子计数（原为函数级 static：重开设备后
     // 计数不重置、多实例共享；改实例成员，每个设备会话独立，仅渲染线程读写）
     int fake_loss_count_ = 0;

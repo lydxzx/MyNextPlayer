@@ -52,9 +52,9 @@ public:
     static bool rewriteMpd(const std::string& body, const std::vector<DashRep>& reps,
                            int keep_idx, const std::string& base_url, std::string& out);
 
-    // 相对 URL 拼接（与 HLS parseMaster 同语义）：
-    //   http(s):// 直用；//host 协议相对补 http:；/path 以 scheme+host 为基；
-    //   其余以 base_url 所在目录拼接
+    // 相对 URL 拼接（与 HLS parseMaster 共用同一解析实现）：
+    //   http(s):// 直用；//host 协议相对继承 base 的 scheme；/path 以 scheme+host 为基；
+    //   纯 query 引用保留 base 路径文件名；其余以 base_url 所在目录拼接
     static std::string joinUrl(const std::string& base_url, const std::string& rel);
 };
 

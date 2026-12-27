@@ -40,7 +40,10 @@ public:
     bool openDevice();
 
     // 设备当前是否已打开（换源时保持输出率、不重开设备）
-    bool isOpen() const { return backend_ && backend_->isOpen(); }
+    bool isOpen() const {
+        auto b = backendSnapshot();
+        return b && b->isOpen();
+    }
 
     // 音频回调不做日志/IO：欠载状态由回调写原子快照，由渲染主循环线程
     // 调本函数汇总输出（首次/每 30s 摘要/恢复），避免 fflush 阻塞音频回调。
@@ -83,7 +86,10 @@ public:
     }
     // 实际在用的后端名（pulse/wasapi/sdl），未 open 过返回 ""。
     // 门禁要靠它证"选设备没有把后端静默降级"——deviceName() 只能证"名字对上了"。
-    const char* backendName() const { return backend_ ? backend_->name() : ""; }
+    const char* backendName() const {
+        auto b = backendSnapshot();
+        return b ? b->name() : "";
+    }
 
     // 倍速播放（0.25-4.0，音调不变的 WSOLA 重叠相加）；
     // 1.0=直通（零开销路径）
@@ -152,7 +158,19 @@ private:
     // 后续接 WASAPI / PulseAudio 时只换实现，AudioOutput 不动。
     // AudioOutput 不再直接持有 SDL 设备句柄与 spec——实际格式由后端回报
     //（actualSampleRate / actualChannels / bytesPerSample）。
-    std::unique_ptr<jishi::audio::IAudioSystem> backend_;
+    // 跨线程查询（插件 query_state / 外部 mnp_ctl_get_state 的 pos 等）与
+    // 切设备/重置（close + 清空 backend_）并发：用 shared_ptr 快照保证查询
+    // 持有的实例在整个调用期间存活，指针本身的读写由 backend_mu_ 串行化。
+    mutable std::mutex backend_mu_;
+    std::shared_ptr<jishi::audio::IAudioSystem> backend_;
+    std::shared_ptr<jishi::audio::IAudioSystem> backendSnapshot() const {
+        std::lock_guard<std::mutex> lk(backend_mu_);
+        return backend_;
+    }
+    void setBackendPtr(std::shared_ptr<jishi::audio::IAudioSystem> b) {
+        std::lock_guard<std::mutex> lk(backend_mu_);
+        backend_ = std::move(b);
+    }
     AudioFrameQueue* queue_ = nullptr;
     std::atomic<int> volume_{100};   // 音量 0-150（>100 为 boost）；setVolume 跨线程写、fillAudio 回调线程读
     std::string device_name_;  // 目标音频设备名（空 = 系统默认）
@@ -269,7 +287,8 @@ private:
         aclock_anchor_wall_ms_.store(steadyNowMs(), std::memory_order_relaxed);
         aclock_pos_mode_ = false;
         if (positionClockEnabled()) {
-            const double p = backend_->outputPositionSeconds();
+            auto b = backendSnapshot();
+            const double p = b ? b->outputPositionSeconds() : -1.0;
             if (p >= 0.0) {
                 aclock_anchor_pos_.store(p, std::memory_order_relaxed);
                 aclock_pos_mode_ = true;
@@ -291,7 +310,8 @@ public:
     // 锚定音频时钟：pts = 该锚点帧的媒体 PTS。设备尚未打开（首场）时记下来，
     // 由 openDevice() 在开成功、起播之前补应用。
     void anchorAudioClock(double pts) {
-        if (!backend_ || !backend_->isOpen() || backend_->deviceLost()) {
+        auto b = backendSnapshot();
+        if (!b || !b->isOpen() || b->deviceLost()) {
             pending_anchor_pts_.store(pts, std::memory_order_relaxed);
             pending_anchor_.store(true, std::memory_order_relaxed);
             return;
@@ -306,10 +326,11 @@ public:
     // 直接沿用旧锚点会把 mediaClock 推到暂停点之后，视频只能靠等待/丢帧消化。
     // 这里用"当前位置 − 冻结秒数"重建锚点，两平台的后端差异被完全吸收。
     void resumeAudioClockAfterPause(double frozen_seconds) {
-        if (!backend_ || !backend_->isOpen() || backend_->deviceLost()) return;
+        auto b = backendSnapshot();
+        if (!b || !b->isOpen() || b->deviceLost()) return;
         if (frozen_seconds < 0.0) frozen_seconds = 0.0;
-        const int bytes_per_sample = backend_->bytesPerSample();
-        const int ch = backend_->actualChannels() > 0 ? backend_->actualChannels() : 2;
+        const int bytes_per_sample = b->bytesPerSample();
+        const int ch = b->actualChannels() > 0 ? b->actualChannels() : 2;
         const int rate = sample_rate_ > 0 ? sample_rate_ : 48000;
         const double denom = (double)bytes_per_sample * (double)ch * (double)rate;
         if (denom > 0.0) {
@@ -321,7 +342,7 @@ public:
                                      std::memory_order_relaxed);
         aclock_pos_mode_ = false;
         if (positionClockEnabled()) {
-            const double p = backend_->outputPositionSeconds();
+            const double p = b->outputPositionSeconds();
             if (p >= 0.0) {
                 aclock_anchor_pos_.store(p - frozen_seconds, std::memory_order_relaxed);
                 aclock_pos_mode_ = true;
@@ -333,7 +354,8 @@ public:
     bool audioClockValid() const {
         // 端点失效后这条时钟不再可用：上层必须回退墙钟，
         // 否则会拿一个冻住的设备位置继续调度。
-        return aclock_valid_ && !(backend_ && backend_->deviceLost());
+        auto b = backendSnapshot();
+        return aclock_valid_ && !(b && b->deviceLost());
     }
     // 最近一轮供数是否欠载（设备拿到的是补零静音）。true 时音频时钟
     // 停在最后一段真实 PCM；上层不得用"停走外推"把视频单独推出去。
@@ -350,18 +372,26 @@ public:
         return now - t0;
     }
     // 端点失效与 HRESULT（供管线打日志/OSD）；重新选择设备后恢复。
-    bool deviceLost() const { return backend_ && backend_->deviceLost(); }
+    bool deviceLost() const {
+        auto b = backendSnapshot();
+        return b && b->deviceLost();
+    }
     unsigned long deviceLossHr() const {
-        return backend_ ? backend_->deviceLossHr() : 0;
+        auto b = backendSnapshot();
+        return b ? b->deviceLossHr() : 0;
     }
     // 【复检·端点自愈】取走"系统默认渲染端点已变化"通知（WASAPI
     // IMMNotificationClient；其他后端恒 false，无通知能力）。取走即清零。
     bool takeDefaultDeviceChanged() {
-        return backend_ && backend_->takeDefaultDeviceChanged();
+        auto b = backendSnapshot();
+        return b && b->takeDefaultDeviceChanged();
     }
     // 【复检·端点自愈】实际打开的是不是系统默认端点。只有"跟随默认"的流，
     // 默认端点变化才构成迁移理由；用户具名选中的端点不受默认变化影响。
-    bool usedDefaultDevice() const { return backend_ && backend_->usedDefaultDevice(); }
+    bool usedDefaultDevice() const {
+        auto b = backendSnapshot();
+        return b && b->usedDefaultDevice();
+    }
     double anchorPts() const { return aclock_pts_.load(); }
     // 【拖动静音】按住拖动期间把 PCM 交付增益淡出到 0，松手后淡入；只改交付
     // 增益（30ms 线性斜坡），不动全局音量/静音状态、不动音频钟计数。
@@ -371,11 +401,12 @@ public:
     }
     // 锚点以来设备已播秒数（按实际打开的设备格式换算）
     double audioClockSeconds() const {
-        if (!backend_ || !backend_->isOpen() || backend_->deviceLost()) return 0.0;
+        auto b = backendSnapshot();
+        if (!b || !b->isOpen() || b->deviceLost()) return 0.0;
         // 设备播放位置优先：IAudioClock2 的位置是"耳朵正在听"
         // 的口径，且 sample 级（48kHz 一帧 20.8µs），不再需要减 padding EMA。
         if (aclock_pos_mode_.load(std::memory_order_relaxed)) {
-            const double p = backend_->outputPositionSeconds();
+            const double p = b->outputPositionSeconds();
             if (p >= 0.0) {
                 double s = p - aclock_anchor_pos_.load(std::memory_order_relaxed);
                 if (s < 0.0) s = 0.0;
@@ -409,8 +440,8 @@ public:
             // 设备位置这一拍拿不到：本会话退回 delivered 口径，别让时钟冻住
             aclock_pos_mode_ = false;
         }
-        const int bytes_per_sample = backend_->bytesPerSample();
-        const int ch = backend_->actualChannels() > 0 ? backend_->actualChannels() : 2;
+        const int bytes_per_sample = b->bytesPerSample();
+        const int ch = b->actualChannels() > 0 ? b->actualChannels() : 2;
         const int denom = bytes_per_sample * ch * (sample_rate_ > 0 ? sample_rate_ : 48000);
         if (denom <= 0) return 0.0;
         const long long delta = delivered_bytes_.load(std::memory_order_relaxed)
@@ -419,7 +450,7 @@ public:
         // 可选口径：减掉"还在设备缓冲里、此刻还没播出"的那一段，让这条时钟说的是
         // **耳朵正在听第几秒**，而不是"交到设备第几秒"（后者天然超前一段，实测容量 22ms）。
         // 默认关 ⇒ 与改动前逐字节相同；开着时同步 diff 的目标随之换成"对上正在播的声音"。
-        if (paddingAwareClock()) s -= backend_->outputPaddingSeconds();
+        if (paddingAwareClock()) s -= b->outputPaddingSeconds();
         return s;
     }
 
@@ -429,7 +460,8 @@ public:
     static bool positionClockConfigured() { return positionClockEnabled(); }
     // 诊断用：设备里还没播出去的那一段（秒，后端已平滑）；无后端 0
     double outputPaddingSeconds() const {
-        return (backend_ && backend_->isOpen()) ? backend_->outputPaddingSeconds() : 0.0;
+        auto b = backendSnapshot();
+        return (b && b->isOpen()) ? b->outputPaddingSeconds() : 0.0;
     }
     bool audioClockIsAudible() const {
         return aclock_pos_mode_.load() || paddingAwareClock();
