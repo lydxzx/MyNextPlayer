@@ -20,6 +20,10 @@ public:
     
     // 初始化解码器
     bool init(int streamIndex, AVFormatContext* fmtCtx);
+
+    // 幂等释放解码/重采样上下文与解码参数；无音轨会话或析构时调用。
+    void close();
+    void reset() { close(); }
     
     // 设置帧队列
     void setQueue(AudioFrameQueue* queue) { queue_ = queue; }

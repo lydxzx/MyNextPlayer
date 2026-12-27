@@ -107,6 +107,8 @@ public:
         }
         dc_ = GetDC(hwnd_);  // CS_OWNDC：持久 DC（swap/makeCurrent 复用）
         owner_tid_ = GetCurrentThreadId();
+        fullscreen_.store(false, std::memory_order_relaxed);
+        fullscreen_target_.store(false, std::memory_order_relaxed);
         // 标题栏（ICON_BIG）与任务栏（ICON_SMALL）分别设一次：只设 BIG 时
         // 任务栏按钮仍会回落到窗口类的默认图标（系统通用图标）。
         applyWindowIcon();
@@ -229,6 +231,10 @@ public:
             }
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
+            // 销毁后对象可被同进程下一场会话复用；全屏状态与待应用目标
+            // 必须回到建窗初始态，避免新窗口一上来就带着上一窗全屏标记。
+            fullscreen_.store(false, std::memory_order_relaxed);
+            fullscreen_target_.store(false, std::memory_order_relaxed);
             // 窗口已释放图标引用，此刻回收自有小图标副本（big 为共享句柄，不回收）。
             if (small_icon_) {
                 DestroyIcon(small_icon_);
@@ -351,20 +357,18 @@ public:
     }
 
     void setFullscreen(bool fullscreen) override {
-        if (!hwnd_ || fullscreen == fullscreen_.load(std::memory_order_relaxed)) {
+        if (!hwnd_) return;
+        // 窗口样式变更归 owner 线程；异线程只记录最新目标态并投递消息。
+        // 用目标态做幂等：多条跨线程消息到达时按最新目标收口，wp 不携带状态，
+        // 避免旧 true 消息在 false 请求之后到达把窗口重新切回全屏。
+        if (GetCurrentThreadId() == owner_tid_) {
+            fullscreen_target_.store(fullscreen, std::memory_order_release);
+            applyFullscreen(fullscreen);
             return;
         }
-        // 【复检·线程契约】：窗口样式变更归 owner 线程——跨线程
-        // SetWindowLongPtr+SWP_FRAMECHANGED 会向 owner 同步发 WM_NCCALCSIZE，
-        // owner 若在模态拖拽循环中行为处于未定义边缘。异线程只投递请求；
-        // fullscreen_ 由 applyFullscreen **成功后**才置位（乐观置位会在
-        // GetMonitorInfoW 失败时卡在"标记全屏但窗口未动"，重按 F 被
-        // 幂等检查吞掉，无法重试）。
-        if (GetCurrentThreadId() != owner_tid_) {
-            PostMessageW(hwnd_, kMsgFullscreen, (WPARAM)fullscreen, 0);
-            return;
-        }
-        applyFullscreen(fullscreen);
+        const bool prev = fullscreen_target_.exchange(fullscreen, std::memory_order_acq_rel);
+        if (prev == fullscreen) return;
+        PostMessageW(hwnd_, kMsgFullscreen, 0, 0);
     }
 
     bool isFullscreen() const override {
@@ -468,6 +472,7 @@ private:
     // 下次 setFullscreen 可重试（isFullscreen 查到的是真值）。
     void applyFullscreen(bool fullscreen) {
         if (!hwnd_) return;
+        if (fullscreen == fullscreen_.load(std::memory_order_relaxed)) return;
         if (fullscreen) {
             // 记录窗口矩形 → WS_POPUP 覆盖所在显示器
             GetWindowRect(hwnd_, &saved_rect_);
@@ -480,6 +485,9 @@ private:
                 MNP_LOGE_ERR("Window",
                              "window.fullscreen.failed step=get_monitor_info gle=%lu",
                              (unsigned long)GetLastError());
+                // 失败保持实际态 false；同步目标态，避免后续 setFullscreen(false)
+                // 被 exchange 误判为“无变化”而吞掉消息。
+                fullscreen_target_.store(false, std::memory_order_release);
                 return;
             }
             SetWindowLongPtrW(hwnd_, GWL_STYLE, WS_POPUP | WS_VISIBLE);
@@ -958,8 +966,11 @@ private:
                 if (self) self->revealNow();
                 return 0;
             case kMsgFullscreen:
-                // 【复检】异线程 setFullscreen 的投递落点：owner 线程执行样式变更
-                if (self) self->applyFullscreen(wp != 0);
+                // 异线程投递落点：wp 不携带状态，统一读最新目标态再执行。
+                if (self) {
+                    self->applyFullscreen(
+                        self->fullscreen_target_.load(std::memory_order_acquire));
+                }
                 return 0;
             case kMsgCursorVisible:
                 // 【全屏光标自动隐藏】渲染线程投递的 ShowCursor 在 owner 线程执行
@@ -988,6 +999,8 @@ private:
     std::atomic<int> win_w_{0}, win_h_{0};
     std::atomic<int> client_w_{0}, client_h_{0};
     std::atomic<bool> fullscreen_{false};
+    // 异线程全屏请求的最新目标态（owner 线程 WndProc 只读它，忽略旧消息的 wp）。
+    std::atomic<bool> fullscreen_target_{false};
     // 【全屏光标自动隐藏】期望的光标可见态（true=显示）。owner 线程改
     // ShowCursor 计数只发生在状态变化时；销毁窗口前无条件恢复为 true。
     std::atomic<bool> cursor_visible_{true};

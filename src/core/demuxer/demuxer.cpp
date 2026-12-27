@@ -771,24 +771,6 @@ bool Demuxer::seek(double timestamp) {
     return ret >= 0;
 }
 
-double Demuxer::keyframeBefore(double timestamp) const {
-    SessionView sess = lockSession();
-    AVFormatContext* fc = sess.fmt;
-    const int vs = sess.video_index;
-    if (!fc || vs < 0) {
-        return timestamp;
-    }
-    AVStream* vst = fc->streams[vs];
-    int64_t wanted = av_rescale_q((int64_t)(timestamp * AV_TIME_BASE),
-                                  AV_TIME_BASE_Q, vst->time_base);
-    // FFmpeg 索引二分：命中说明存在 <= wanted 的关键帧（FFmpeg 7.x 起索引
-    // 内部化，无法直接读条目时间戳；精确落点由 seek() 的 BACKWARD 保证）
-    int idx = av_index_search_timestamp(vst, wanted, AVSEEK_FLAG_BACKWARD);
-    if (idx < 0) {
-        return timestamp;
-    }
-    return (double)wanted * av_q2d(vst->time_base);
-}
 
 bool Demuxer::hasKeyframeIndex() const {
     SessionView sess = lockSession();

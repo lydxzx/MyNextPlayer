@@ -15,6 +15,7 @@
 //     "只连不回"的输入不会卡住预览线程或拖住窗口关闭；
 //   - MNP_PREVIEW=0 整体关闭。
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,7 +27,7 @@ struct PreviewImage {
     std::vector<unsigned char> rgba;
     int width = 0;
     int height = 0;
-    double time = 0.0;   // 请求目标（秒）
+    double time = 0.0;   // 实际帧媒体时间（秒），回退帧也报告真实 PTS
 };
 
 class SeekPreview {
@@ -47,6 +48,12 @@ public:
     // 诊断/测试用：当前是否挂着待处理请求 / 代次是否被 clear() 收口（U1-S4）
     bool hasReqForTest() const;
     bool clearedForTest() const;
+    // 诊断/测试用：请求起点（持锁清 abort 并解锁后）的一次性回调，用于确定性
+    // 注入并发 setSource()/析构竞态，验证中止标记不会被新请求清掉。
+    void setAbortRaceHookForTest(std::function<void()> hook);
+    // 诊断/测试用：强制 chosen 帧引用失败，确定性覆盖 first_frame 回退分支
+    // （该分支汇报 first_frame 的真实 PTS，而不是冒充 target）。
+    void setChosenRefFailForTest(bool fail);
 
 private:
     struct Impl;

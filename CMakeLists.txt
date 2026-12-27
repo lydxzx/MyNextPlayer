@@ -101,7 +101,7 @@ find_package(OpenGL REQUIRED)
 #   - ON：libmnp-1.dll 静态链接 vcpkg x64-windows-static-md 的 FFmpeg，
 #         imports 只剩系统 DLL，第三方只需拷一个文件
 #   vcpkg 依赖安装：
-#     vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl]:x64-windows-static-md"
+#     vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,xml2]:x64-windows-static-md"
 # ===================================================================
 # Windows 默认 ON：产物是单文件 exe，运行时不需要 FFmpeg DLL；
 # OFF 则 exe 约 6.8MB，但必须随包分发 avcodec/avformat/avutil/swscale/swresample
@@ -153,8 +153,19 @@ if(MNP_STATIC_LIB)
                 "按耗时从短到长依次选一种：\n"
                 "  1) 已有 vcpkg 安装：确认 C:/vcpkg/installed/x64-windows-static-md/lib/avcodec.lib 存在\n"
                 "  2) 预编译包：bash scripts/fetch_static_deps_win.sh\n"
-                "  3) 现编（较慢）：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3]:x64-windows-static-md\"\n"
+                "  3) 现编（较慢）：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]:x64-windows-static-md\"\n"
                 "若只需要共享 FFmpeg 的 6.8MB exe（需随包 5 个 DLL），可显式 -DMNP_STATIC_LIB=OFF。")
+        endif()
+        # FFmpeg dashdec 硬依赖 libxml2；必须用 imported target 把 iconv/zlib 等
+        # 传递依赖一起带进链接行，不能只手抄 libxml2.lib 造成 LNK2019。
+        list(APPEND CMAKE_PREFIX_PATH "${MNP_STATIC_FFMPEG_ROOT}")
+        find_package(LibXml2 CONFIG REQUIRED)
+        list(APPEND MNP_STATIC_FFMPEG_LIBS LibXml2::LibXml2)
+        # 非 vcpkg wrapper 场景（预编译依赖包）补 libiconv 的 libcharset 传递库。
+        find_library(MNP_STATIC_charset_LIB charset
+            PATHS "${MNP_STATIC_FFMPEG_ROOT}/lib" NO_DEFAULT_PATH)
+        if(MNP_STATIC_charset_LIB)
+            list(APPEND MNP_STATIC_FFMPEG_LIBS ${MNP_STATIC_charset_LIB})
         endif()
         # FFmpeg 静态库的系统依赖（vcpkg Usage 所列 + Windows 网络/加密）
         set(MNP_STATIC_FFMPEG_SYS_LIBS
@@ -165,6 +176,22 @@ if(MNP_STATIC_LIB)
         # （实测 24MB + avcodec-63.dll）。统一切换后 exe/测试也变成自带 FFmpeg。
         set(FFMPEG_INCLUDE_DIRS "${MNP_STATIC_FFMPEG_INCLUDE_DIRS}")
         set(FFMPEG_LIBRARIES ${MNP_STATIC_FFMPEG_LIBS} ${MNP_STATIC_FFMPEG_SYS_LIBS})
+        # 构建期硬门禁：静态 avformat 必须真实含 ff_dash_demuxer（缺 xml2 时
+        # vcpkg 会编过一个没有 DASH 的残功能 FFmpeg，配置阶段必须直接拦截）。
+        include(CheckCSourceCompiles)
+        unset(MNP_STATIC_FFMPEG_HAS_DASH_DEMUXER CACHE)
+        set(CMAKE_REQUIRED_LIBRARIES ${FFMPEG_LIBRARIES})
+        check_c_source_compiles(
+            "extern int ff_dash_demuxer;\nint main(void){ return &ff_dash_demuxer ? 0 : 1; }\n"
+            MNP_STATIC_FFMPEG_HAS_DASH_DEMUXER)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        if(NOT MNP_STATIC_FFMPEG_HAS_DASH_DEMUXER)
+            message(FATAL_ERROR
+                "静态 FFmpeg 的 avformat 不含 ff_dash_demuxer（DASH 解复用器未编入）："
+                "vcpkg 安装 ffmpeg 时必须启用 xml2 feature（libxml2），"
+                "例如 ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]"
+                "；当前静态根：${MNP_STATIC_FFMPEG_ROOT}。")
+        endif()
         message(STATUS "MNP_STATIC_LIB: FFmpeg switched to static ${MNP_STATIC_FFMPEG_ROOT}")
     else()
         message(STATUS "MNP_STATIC_LIB ignored on non-Windows (system FFmpeg is used)")
@@ -706,6 +733,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_demuxer_open_cancel.cpp")
     mnp_add_test(test_demuxer_open_cancel engine tests/test_demuxer_open_cancel.cpp)
     mnp_test_env(test_demuxer_open_cancel "SDL_AUDIODRIVER=dummy")
 endif()
+# Windows 静态 FFmpeg 必须带 DASH 解复用器：真实 Demuxer::open 冒烟（缺 xml2 时 open 失败）
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dash_open_smoke.cpp")
+    mnp_add_test(test_dash_open_smoke engine tests/test_dash_open_smoke.cpp)
+    mnp_test_env(test_dash_open_smoke "SDL_AUDIODRIVER=dummy")
+endif()
 mnp_add_test(test_hls_abr   logic  tests/test_hls_abr.cpp
     src/pipeline/hls_abr.cpp)
 # 音画同步纯决策（sync_decision.h + FrameScheduler::classify 组合）
@@ -777,6 +809,11 @@ endif()
 # ThreadFactory 默认路径等价裸 std::thread；注入 system_error 不泄漏 / 不双 join
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_thread_factory.cpp")
     mnp_add_test(test_thread_factory logic tests/test_thread_factory.cpp)
+endif()
+
+# 引擎线程入口兜底：start() 抛异常时在本线程接住，不得触发 std::terminate/自 join
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_engine_thread_guard.cpp")
+    mnp_add_test(test_engine_thread_guard logic tests/test_engine_thread_guard.cpp)
 endif()
 
 # DetachedThread 计数在构造抛错路径不泄漏；日志级别解析与门控边界
@@ -1040,6 +1077,22 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_decoder_hwctx.cpp")
     target_link_libraries(test_decoder_hwctx ${MNP_SUBTITLE_DEPS})
     mnp_test_env(test_decoder_hwctx "SDL_AUDIODRIVER=dummy")
 endif()
+# 私有回归（gitignored tests/）：
+# - Win32 全屏跨线程目标态/幂等/销毁复位（device）
+# - reopen 流索引、音频失败降级、失败 teardown 与无音轨 rebuffer（engine headless）
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tests/test_window_win32_fullscreen.cpp")
+    mnp_add_test(test_window_win32_fullscreen device tests/test_window_win32_fullscreen.cpp)
+    mnp_test_env(test_window_win32_fullscreen "SDL_AUDIODRIVER=dummy")
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_reopen_stream_indices.cpp")
+    mnp_add_test(test_reopen_stream_indices engine tests/test_reopen_stream_indices.cpp
+        ARGS "${CMAKE_SOURCE_DIR}/out")
+    # engine 模式不带 osd_manager.cpp，但 player_core 内 player_controller 引用其符号
+    target_sources(test_reopen_stream_indices PRIVATE ${CMAKE_SOURCE_DIR}/src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_reopen_stream_indices ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_reopen_stream_indices "SDL_AUDIODRIVER=dummy")
+endif()
+
 # 顶栏"解码路径"标签的映射：Windows 默认后端是 D3D11（同 API 直采=mode 3），
 # 而这段映射原来只认 mode 2 为零拷贝 ⇒ 屏幕上常年写着 "HW·DtoH"。纯头文件函数，无依赖。
 mnp_add_test(test_path_tag logic tests/test_path_tag.cpp)
@@ -1381,7 +1434,7 @@ endif()
 if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_clients.py")
     add_test(NAME test_python_clients
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_clients.py)
-    set_tests_properties(test_python_clients PROPERTIES LABELS "logic" TIMEOUT 60)
+    set_tests_properties(test_python_clients PROPERTIES LABELS "device" TIMEOUT 60 RUN_SERIAL TRUE)
 endif()
 
 get_property(_mnp_test_names DIRECTORY PROPERTY TESTS)

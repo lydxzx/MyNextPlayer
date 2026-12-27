@@ -21,6 +21,7 @@
 
 #include "pipeline/async_pipeline.h"
 #include "control/mnp_control.h"
+#include "control/render_engine_guard.h"
 #include "core/decoder/cuda_gfx.h"   // CUDA↔GL 零拷贝
 
 #include <SDL2/SDL.h>
@@ -1228,7 +1229,12 @@ static int mnp_render_gl_start_url_impl(const char* url) {
     auto* pipeline_raw = im->pipeline.get();
     try {
         im->loop_thread = jishi::util::ThreadFactory::create([pipeline_raw]() {
-            pipeline_raw->start();
+            jishi::control::runEngineThreadGuarded(
+                [pipeline_raw]() { pipeline_raw->start(); },
+                [](const char* what) {
+                    MNP_LOGE_ERR("Renderer", "engine.start_exception error=%s",
+                                 what ? what : "unknown");
+                });
         });
     } catch (...) {
         // 线程创建失败（资源耗尽等）：im 尚未登记进 g_impl，属未登记临时对象，

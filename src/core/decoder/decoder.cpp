@@ -377,6 +377,18 @@ Decoder::~Decoder() {
 // init(): 尝试 HW → SW 降级链路
 // ─────────────────────────────────────────────────────
 bool Decoder::init(int streamIndex, AVFormatContext* fmtCtx) {
+    // 入参校验必须在释放旧解码器/清帧级状态之前：越界或非视频流直接拒绝，
+    // 不得先置空 codec_ctx_ 或解引用非法 streams 项。
+    if (!fmtCtx || !fmtCtx->streams || streamIndex < 0 ||
+        streamIndex >= static_cast<int>(fmtCtx->nb_streams) ||
+        !fmtCtx->streams[streamIndex] ||
+        !fmtCtx->streams[streamIndex]->codecpar ||
+        fmtCtx->streams[streamIndex]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) {
+        MNP_LOGW_ERR("Decoder", "init rejected stream=%d nb_streams=%d",
+                     streamIndex, fmtCtx ? static_cast<int>(fmtCtx->nb_streams) : -1);
+        return false;
+    }
+
     std::lock_guard<std::mutex> lock(codec_mutex_);
     mnp_startup_c_tick("dec_begin");   // 【定靶】decoder_init 内部拆解开始
     hw_path_engaged_ = false;          // 每场重新由帧判定
@@ -400,7 +412,14 @@ bool Decoder::init(int streamIndex, AVFormatContext* fmtCtx) {
         out_frames_.pop_front();
         if (f) av_frame_free(&f);
     }
-    if (!jishi::gfx::cuda_gfx_release_session()) return false;
+    if (!jishi::gfx::cuda_gfx_release_session()) {
+        // 本次 init 已开始拆旧状态：失败返回时不能把旧 codec/设备引用留在成员里。
+        if (codec_ctx_) avcodec_free_context(&codec_ctx_);
+        if (hw_frames_ctx_) av_buffer_unref(&hw_frames_ctx_);
+        if (hw_device_ctx_) av_buffer_unref(&hw_device_ctx_);
+        active_hw_backend_ = HwBackend::NONE;
+        return false;
+    }
     if (codec_ctx_) avcodec_free_context(&codec_ctx_);
     if (hw_frames_ctx_) av_buffer_unref(&hw_frames_ctx_);
     if (hw_device_ctx_) av_buffer_unref(&hw_device_ctx_);   // 复用引用在 hw_device_reuse_ 上

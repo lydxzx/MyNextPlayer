@@ -71,6 +71,8 @@ struct SeekPreview::Impl {
     bool have_result = false;
     unsigned long long delivered_gen = 0;
     PreviewImage result;
+    std::function<void()> abort_race_hook;
+    std::atomic<bool> skip_chosen_ref{false};   // 仅测试注入：强制走 first_frame 回退
 
     // 以下只在工作线程里用
     AVFormatContext* fmt = nullptr;
@@ -237,21 +239,25 @@ struct SeekPreview::Impl {
             return false;
         }
         bool have_chosen = false, have_first = false;
-        double best_err = 1e30, chosen_sec = target;
+        double best_err = 1e30, chosen_sec = target, first_sec = target;
 
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(kPreviewDecodeBudgetMs);
         auto consider = [&](AVFrame* f) {
-            if (!have_first) {
-                if (av_frame_ref(first_frame, f) == 0) have_first = true;
-            }
             const int64_t raw_ts =
                 (f->best_effort_timestamp != AV_NOPTS_VALUE) ? f->best_effort_timestamp : f->pts;
             if (raw_ts == AV_NOPTS_VALUE) return false;   // 无 PTS 帧：继续向后找带时间的帧
             const double fsec = (double)raw_ts * tb;
             if (!std::isfinite(fsec)) return false;
+            if (!have_first) {
+                if (av_frame_ref(first_frame, f) == 0) {
+                    have_first = true;
+                    first_sec = fsec;
+                }
+            }
             const double err = std::fabs(fsec - target);
-            if (!have_chosen || err < best_err) {
+            if (!skip_chosen_ref.load(std::memory_order_relaxed) &&
+                (!have_chosen || err < best_err)) {
                 if (av_frame_ref(chosen, f) == 0) {
                     have_chosen = true;
                     best_err = err;
@@ -303,6 +309,7 @@ struct SeekPreview::Impl {
             out_time = chosen_sec;
         } else if (have_first) {
             out_frame = first_frame;
+            out_time = first_sec;   // 回退帧也报告其真实 PTS，不冒充 target
         }
         const bool ok = out_frame ? convert(out_frame, out_time, out) : false;
         av_frame_free(&chosen);
@@ -316,6 +323,7 @@ struct SeekPreview::Impl {
             double target = 0.0;
             unsigned long long gen = 0;
             std::string src;
+            std::function<void()> wake_hook;
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] { return stop || has_req; });
@@ -324,11 +332,14 @@ struct SeekPreview::Impl {
                 gen = req_gen;
                 src = source;
                 has_req = false;
+                // 新请求开始：清掉上一次的中断标记，必须在持锁下进行，避免覆盖
+                // 并发 setSource()/析构刚置上的 true（否则在途 IO 无法被及时打断）。
+                abort_req.store(false, std::memory_order_relaxed);
+                wake_hook = abort_race_hook;
             }
+            if (wake_hook) wake_hook();
             if (src.empty()) continue;
 
-            // 新请求开始：清掉上一次的中断标记，再进入可能阻塞的打开/解码。
-            abort_req.store(false, std::memory_order_relaxed);
             inflight.fetch_add(1, std::memory_order_relaxed);
             PreviewImage img;
             const bool ok = decodeAt(src, target, &img);
@@ -389,6 +400,15 @@ bool SeekPreview::hasReqForTest() const {
 bool SeekPreview::clearedForTest() const {
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->cleared;
+}
+
+void SeekPreview::setAbortRaceHookForTest(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->abort_race_hook = std::move(hook);
+}
+
+void SeekPreview::setChosenRefFailForTest(bool fail) {
+    impl_->skip_chosen_ref.store(fail, std::memory_order_relaxed);
 }
 
 bool SeekPreview::enabled() const {

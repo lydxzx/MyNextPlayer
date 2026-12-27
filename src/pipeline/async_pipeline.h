@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <chrono>
+#include <condition_variable>
 #include <vector>
 #include <mutex>
 
@@ -82,6 +83,7 @@ class AsyncPipeline : public IPipeline,
                       public ILoopServices,        // 渲染循环公共服务
                       public IControlBarPump,      // 控制栏 tick
                       public IOverlayComposer {    // 覆盖层合成
+    friend struct AsyncPipelineTestAccess;   // 私有回归测试访问桥（不改可见性/ABI）
 public:
     using RenderCallback = std::function<void(int)>;
 
@@ -510,6 +512,9 @@ private:
     void audioDecodeLoop(); // 音频解码线程：从AudioPacketQueue取包解码
     // 音频解码线程的决策段（audio_gate.cpp，原样迁出）
     void applyAudioSwitchRequest();                  // 音轨切换/解码器重建
+    void applyAudioReinitRequest();                  // reopen 后音频解码器重建（音频线程）
+    bool reinitAudioDecoderOnAudioThread(int stream_index, int timeout_ms);
+    void teardownAudioDecoderForNoTrack();           // 无音轨会话：释放解码器/清空音频状态
     void applyAudioFlushRequest();                   // flush 请求 + 重锚请求消费
     // 音频链分段（audio_gate.cpp，原样迁出）
     bool resolveAudioTrackSwitch(int index, int* new_stream);
@@ -1178,6 +1183,7 @@ private:
     // ---- 流信息 ----
     int video_stream_index_ = -1;
     std::atomic<int> audio_stream_index_{-1};  // demux 线程分发依据，切轨跨线程改
+    std::atomic<bool> v_pending_clear_req_{false};  // reopen 失败后清旧档暂存包
     AVRational time_base_ = {0, 1};
 
     // ---- 暂停渲染 ----
@@ -1274,6 +1280,16 @@ private:
     // 音轨切换请求：解码器重建必须在 audioDecodeLoop 线程执行
     //（旧实现从渲染线程 init，与音频线程的 avcodec 收发并发 ⇒ 噪声/卡死）
     std::atomic<int> audio_switch_req_{-1};
+    // reopen/ABR/重连后音频解码器重建请求（demux 线程投递，音频线程执行并握手）。
+    // 超时/停止时由请求方取消 pending；done_seq 标识每次请求的完成结果。
+    static constexpr int kAudioReinitNoTrack = -2;  // 音频重建请求：新会话无音轨
+    std::mutex audio_reinit_mu_;
+    std::condition_variable audio_reinit_cv_;
+    int audio_reinit_stream_ = -1;
+    bool audio_reinit_pending_ = false;
+    bool audio_reinit_ok_ = false;
+    uint64_t audio_reinit_req_seq_ = 0;
+    uint64_t audio_reinit_done_seq_ = 0;
     int audio_out_rate_ = 0;          // 设备输出采样率（换轨用 swr 转换到它）
     bool fullscreen_ = false;
     // 【全屏光标自动隐藏】渲染线程私有（handleEvents 写、tickUiMain 读）

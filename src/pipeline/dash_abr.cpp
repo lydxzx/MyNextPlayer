@@ -72,21 +72,171 @@ std::string tagAttr(const std::string& tag, const char* name) {
     return e == std::string::npos ? tag.substr(p) : tag.substr(p, e - p);
 }
 
-// 从 <name ...> 的 '>' 之后提取元素文本（至 </name>）；elem_end 输出 </name> 结束位
-std::string elemText(const std::string& s, size_t open_end, const char* name,
-                     size_t* elem_end) {
-    std::string close = std::string("</") + name + ">";
-    size_t e = s.find(close, open_end);
-    if (e == std::string::npos) {
-        if (elem_end) *elem_end = open_end;
-        return "";
+// 从 [begin, end) 原文提取 XML 文本值：跳过注释、解包 CDATA、解码常用实体。
+// 与 maskNonMarkup 的屏蔽不同，这里面向值是合法文本的 BaseURL，保留文本内容。
+void appendUtf8CodePoint(std::string& out, unsigned long cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
-    if (elem_end) *elem_end = e + close.size();
-    return s.substr(open_end, e - open_end);
+}
+
+std::string decodeXmlEntities(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size();) {
+        if (in[i] != '&') {
+            out.push_back(in[i++]);
+            continue;
+        }
+        const size_t semi = in.find(';', i + 1);
+        if (semi == std::string::npos || semi - i > 12) {
+            out.push_back(in[i++]);
+            continue;
+        }
+        const std::string ent = in.substr(i + 1, semi - i - 1);
+        if (ent == "amp") {
+            out.push_back('&');
+        } else if (ent == "lt") {
+            out.push_back('<');
+        } else if (ent == "gt") {
+            out.push_back('>');
+        } else if (ent == "quot") {
+            out.push_back('"');
+        } else if (ent == "apos") {
+            out.push_back('\'');
+        } else if (!ent.empty() && ent[0] == '#') {
+            unsigned long cp = 0;
+            bool ok = ent.size() > 1;
+            if (ok && (ent[1] == 'x' || ent[1] == 'X')) {
+                ok = ent.size() > 2;
+                for (size_t k = 2; ok && k < ent.size(); ++k) {
+                    const char c = ent[k];
+                    if (c >= '0' && c <= '9') cp = cp * 16 + static_cast<unsigned long>(c - '0');
+                    else if (c >= 'a' && c <= 'f') cp = cp * 16 + static_cast<unsigned long>(c - 'a' + 10);
+                    else if (c >= 'A' && c <= 'F') cp = cp * 16 + static_cast<unsigned long>(c - 'A' + 10);
+                    else ok = false;
+                    if (cp > 0x10FFFF) ok = false;
+                }
+            } else if (ok) {
+                for (size_t k = 1; ok && k < ent.size(); ++k) {
+                    const char c = ent[k];
+                    if (c >= '0' && c <= '9') cp = cp * 10 + static_cast<unsigned long>(c - '0');
+                    else ok = false;
+                    if (cp > 0x10FFFF) ok = false;
+                }
+            }
+            if (ok && cp > 0 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                appendUtf8CodePoint(out, cp);
+            } else {
+                out.append(in, i, semi - i + 1);
+            }
+        } else {
+            out.append(in, i, semi - i + 1);
+        }
+        i = semi + 1;
+    }
+    return out;
+}
+
+std::string elementTextValue(const std::string& raw, size_t begin, size_t end) {
+    if (begin >= raw.size() || begin >= end) return "";
+    if (end > raw.size()) end = raw.size();
+    std::string out;
+    size_t i = begin;
+    while (i < end) {
+        if (i + 4 <= end && raw.compare(i, 4, "<!--") == 0) {
+            const size_t close = raw.find("-->", i + 4);
+            if (close == std::string::npos || close + 3 > end) {
+                // 未闭合注释：截断处理，其后内容不再属于文本值。
+                break;
+            }
+            i = close + 3;
+            continue;
+        }
+        if (i + 9 <= end && raw.compare(i, 9, "<![CDATA[") == 0) {
+            const size_t close = raw.find("]]>", i + 9);
+            if (close == std::string::npos || close > end) {
+                // 未闭合 CDATA：把剩余部分原样解包后使用（不再解实体）。
+                out.append(raw, i + 9, end - (i + 9));
+                break;
+            }
+            out.append(raw, i + 9, close - (i + 9));
+            i = close + 3;
+            continue;
+        }
+        const size_t next_c = raw.find("<!--", i);
+        const size_t next_d = raw.find("<![CDATA[", i);
+        size_t next = end;
+        if (next_c != std::string::npos && next_c + 4 <= end && next_c < next) {
+            next = next_c;
+        }
+        if (next_d != std::string::npos && next_d + 9 <= end && next_d < next) {
+            next = next_d;
+        }
+        out += decodeXmlEntities(raw.substr(i, next - i));
+        i = next;
+    }
+    const size_t l = out.find_first_not_of(" \t\r\n");
+    if (l == std::string::npos) return "";
+    const size_t r = out.find_last_not_of(" \t\r\n");
+    return out.substr(l, r - l + 1);
+}
+
+std::string escapeXmlText(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (char c : in) {
+        if (c == '&') out += "&amp;";
+        else if (c == '<') out += "&lt;";
+        else out.push_back(c);
+    }
+    return out;
 }
 
 bool isHttpUrl(const std::string& u) {
     return u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0;
+}
+
+// 是否带显式 URI scheme（RFC 3986：ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"）。
+// Windows 盘符 "D:/..." 也会命中；调用方只在“非 http(s) 显式 scheme”时进一步处理。
+bool hasExplicitScheme(const std::string& v) {
+    if (v.empty()) return false;
+    const unsigned char c0 = static_cast<unsigned char>(v[0]);
+    if (!std::isalpha(c0)) return false;
+    for (size_t i = 1; i < v.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(v[i]);
+        if (c == ':') return true;
+        if (!(std::isalnum(c) || c == '+' || c == '-' || c == '.')) return false;
+    }
+    return false;
+}
+
+// 远端 MPD 改写：非 http(s) 的显式 scheme（file:/concat:/data:/ftp: 等）不得原样
+// 保留进本地临时 .mpd——dashdec 会按 file: 读本地磁盘，绕过远端禁 file 的白名单。
+// 剥掉 scheme 前缀（含 Windows 盘符这种形似 scheme 的前缀）后按相对路径拼到源站
+// http(s) BaseURL 下，保证最终仍是远端地址且不残留可被协议识别的 scheme 文本。
+std::string stripNonHttpSchemePrefix(std::string v) {
+    while (hasExplicitScheme(v) && !isHttpUrl(v)) {
+        const size_t colon = v.find(':');
+        if (colon == std::string::npos) break;
+        v.erase(0, colon + 1);
+        size_t p = 0;
+        while (p < v.size() && v[p] == '/') ++p;
+        v.erase(0, p);
+    }
+    return v;
 }
 
 // rewriteMpd 用的轻量 XML 元素树：只为准确知道 BaseURL / SegmentTemplate
@@ -199,19 +349,6 @@ std::vector<MpdXmlNode> buildMpdTree(const std::string& src) {
     return nodes;
 }
 
-std::string nodeTextTrimmed(const std::string& s, const MpdXmlNode& n) {
-    if (!n.closed || n.self_closing || n.close_start == std::string::npos ||
-        n.close_start <= n.open_end + 1) {
-        return "";
-    }
-    const size_t begin = n.open_end + 1;
-    const size_t end_exclusive = n.close_start;
-    const size_t first = s.find_first_not_of(" \t\r\n", begin);
-    if (first == std::string::npos || first >= end_exclusive) return "";
-    const size_t last = s.find_last_not_of(" \t\r\n", end_exclusive - 1);
-    if (last == std::string::npos || last < first) return "";
-    return s.substr(first, last - first + 1);
-}
 
 }  // namespace
 
@@ -239,7 +376,8 @@ namespace {
 // 从 s 的 r_start（'<Representation' 起点）解析一个 Representation 块。
 // 非"可播视频档"（无 bandwidth / 音频组 / 无 mime 且无分辨率）→ bandwidth=0
 // 但 span 仍有效（调用方跳过时按 end 推进）。
-bool parseOneRepresentation(const std::string& s, size_t r_start, size_t scan_end,
+bool parseOneRepresentation(const std::string& s, const std::string& raw,
+                            size_t r_start, size_t scan_end,
                             const std::string& group_mime, const std::string& base_url,
                             DashRep* out) {
     out->begin = r_start;
@@ -286,9 +424,10 @@ bool parseOneRepresentation(const std::string& s, size_t r_start, size_t scan_en
         size_t base_tag = s.find("<BaseURL", r_start);
         if (base_tag != std::string::npos && base_tag < out->end) {
             size_t bt_open = s.find('>', base_tag);
-            if (bt_open != std::string::npos && bt_open < out->end) {
-                std::string b = elemText(s, bt_open + 1, "BaseURL", nullptr);
-                b.erase(b.find_last_not_of(" \t\r\n") + 1);  // trim
+            size_t base_close = s.find("</BaseURL>", bt_open + 1);
+            if (bt_open != std::string::npos && bt_open < out->end &&
+                base_close != std::string::npos && base_close < out->end) {
+                std::string b = elementTextValue(raw, bt_open + 1, base_close);
                 if (!b.empty()) {
                     out->v.uri = DashAbr::joinUrl(base_url, b);
                 }
@@ -329,7 +468,8 @@ int DashAbr::parseMpd(const std::string& body, const std::string& base_url,
                 size_t r = s.find("<Representation", p);
                 if (r == std::string::npos || r >= group_end) break;
                 DashRep rep;
-                if (!parseOneRepresentation(s, r, group_end, group_mime, base_url, &rep) ||
+                if (!parseOneRepresentation(s, body, r, group_end, group_mime,
+                                            base_url, &rep) ||
                     rep.end <= rep.begin) {
                     break;  // 解析异常，防死循环
                 }
@@ -344,7 +484,7 @@ int DashAbr::parseMpd(const std::string& body, const std::string& base_url,
             size_t r = s.find("<Representation", search_from);
             if (r == std::string::npos) break;
             DashRep rep;
-            if (!parseOneRepresentation(s, r, s.size(), "", base_url, &rep) ||
+            if (!parseOneRepresentation(s, body, r, s.size(), "", base_url, &rep) ||
                 rep.end <= rep.begin) {
                 break;
             }
@@ -414,16 +554,19 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
             for (int c : nodes[idx].children) {
                 const MpdXmlNode& cn = nodes[c];
                 if (cn.name != "BaseURL") continue;
-                const std::string text = nodeTextTrimmed(scan, cn);
+                if (!cn.closed || cn.self_closing) continue;
+                // 文本值必须从当前原文 s 提取：CDATA 解包、注释剥离、实体解码
+                const std::string text =
+                    elementTextValue(s, cn.open_end + 1, cn.close_start);
                 if (text.empty()) continue;
                 const std::string abs =
                     isHttpUrl(text)
                         ? text
                         : DashAbr::joinUrl(parent_base.empty() ? base_url : parent_base, text);
                 if (!isHttpUrl(abs)) continue;
-                if (abs != text && cn.closed && !cn.self_closing) {
+                if (abs != text) {
                     const size_t pos = cn.open_end + 1;
-                    edits.push_back({pos, cn.close_start - pos, abs});
+                    edits.push_back({pos, cn.close_start - pos, escapeXmlText(abs)});
                 }
                 if (own_base.empty()) own_base = abs;
             }
@@ -449,10 +592,33 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
             for (int c : nodes[idx].children) {
                 const MpdXmlNode& cn = nodes[c];
                 if (cn.name != "BaseURL") continue;
-                const std::string text = nodeTextTrimmed(scan, cn);
+                if (!cn.closed || cn.self_closing) continue;
+                const std::string text =
+                    elementTextValue(s, cn.open_end + 1, cn.close_start);
                 if (!text.empty() && isHttpUrl(text)) return true;
             }
             return false;
+        };
+        auto directAbsBaseUrl = [&](int idx) -> std::string {
+            for (int c : nodes[idx].children) {
+                const MpdXmlNode& cn = nodes[c];
+                if (cn.name != "BaseURL") continue;
+                if (!cn.closed || cn.self_closing) continue;
+                const std::string text =
+                    elementTextValue(s, cn.open_end + 1, cn.close_start);
+                if (isHttpUrl(text)) return text;
+            }
+            return std::string();
+        };
+        // 模板所在作用域最近一层已绝对化的 <BaseURL>：显式非法 scheme 的值
+        // 需要绝对化时按它转成同一 CDN 下的远端地址（而不是绕回 MPD 目录）。
+        auto effectiveBaseForTemplate = [&](int tpl_idx) -> std::string {
+            for (int p = nodes[tpl_idx].parent; p >= 0; p = nodes[p].parent) {
+                if (!isMpdScopeName(nodes[p].name)) continue;
+                std::string b = directAbsBaseUrl(p);
+                if (!b.empty()) return b;
+            }
+            return base_url;
         };
         auto templateHasAbsBase = [&](int tpl_idx) -> bool {
             std::vector<int> scopes;
@@ -503,6 +669,7 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
             const size_t oe = tn.open_end;
             if (oe <= st || oe >= s.size()) continue;
             const bool has_abs_base = templateHasAbsBase(idx);
+            const std::string join_base = effectiveBaseForTemplate(idx);
             const std::string tag_orig = s.substr(st, oe - st);
             std::string tag = tag_orig;
 
@@ -545,9 +712,13 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
             for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
                 const std::string val = tag.substr(it->vs, it->ve - it->vs);
                 if (val.empty() || isHttpUrl(val)) continue;
-                // 协议相对 // 必须绝对化；普通相对值在有绝对 <BaseURL> 承接时保持相对
-                if (val.rfind("//", 0) != 0 && has_abs_base) continue;
-                const std::string abs = DashAbr::joinUrl(base_url, val);
+                // 协议相对 // 必须绝对化；带显式 scheme（file:/concat:/data: 等）
+                // 的非 http(s) 值也必须绝对化到源站 http(s) 下，不得原样留在本地 .mpd。
+                // 普通相对路径与 / 根相对在有绝对 <BaseURL> 承接时保持相对。
+                const bool explicit_scheme = hasExplicitScheme(val);
+                if (val.rfind("//", 0) != 0 && !explicit_scheme && has_abs_base) continue;
+                const std::string rel = explicit_scheme ? stripNonHttpSchemePrefix(val) : val;
+                const std::string abs = DashAbr::joinUrl(join_base, rel);
                 tag.replace(it->vs, it->ve - it->vs, abs);
             }
             if (tag != tag_orig) {

@@ -3,8 +3,10 @@
 #
 # 产物：build-static-deps/mnp-static-deps-win64-ffmpeg-9.0.2-openssl-3.6.5.zip
 # 内容：lib/{avcodec,avformat,avutil,swscale,swresample,ssl,crypto}.lib
-#       include/libav* + include/openssl
-#       licenses/{ffmpeg,openssl}-copyright
+#       + DASH 所需 libxml2 及其传递依赖 {libxml2,iconv,charset,zs}.lib
+#       include/libav* + include/openssl + include/libxml2 + iconv/libcharset/zlib 头
+#       share/{libxml2,zlib} CMake 配置（静态根可直接 find_package(LibXml2)）
+#       licenses/{ffmpeg,openssl,libxml2,libiconv,zlib}-copyright
 #
 # 用法（WSL）：bash scripts/make_static_deps_bundle_win.sh
 # 然后把 zip 上传为 Release 资产（tag 默认 deps-win-static-v1），
@@ -24,7 +26,7 @@ STAGE="$OUT/stage"
 
 if [ ! -f "$SRC/lib/avcodec.lib" ]; then
     echo "找不到静态 FFmpeg：$SRC/lib/avcodec.lib" >&2
-    echo "先安装：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3]:x64-windows-static-md\"" >&2
+    echo "先安装：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]:x64-windows-static-md\"" >&2
     exit 1
 fi
 
@@ -40,12 +42,30 @@ done
 for pair in libssl:ssl libcrypto:crypto; do
     cp -f "$SRC/lib/${pair%%:*}.lib" "$STAGE/lib/${pair##*:}.lib"
 done
+# FFmpeg dashdec 硬依赖 libxml2；静态 libxml2 又依赖 iconv/charset/zlib。
+for lib in libxml2 iconv charset zs; do
+    if [ ! -f "$SRC/lib/$lib.lib" ]; then
+        echo "缺少 DASH 依赖：$SRC/lib/$lib.lib（先安装带 xml2 feature 的 ffmpeg+libxml2）" >&2
+        exit 1
+    fi
+    cp -f "$SRC/lib/$lib.lib" "$STAGE/lib/"
+done
 for inc in "$SRC"/include/libav*; do
     [ -d "$inc" ] && cp -a "$inc" "$STAGE/include/"
 done
 [ -d "$SRC/include/openssl" ] && cp -a "$SRC/include/openssl" "$STAGE/include/"
+[ -d "$SRC/include/libxml2" ] && cp -a "$SRC/include/libxml2" "$STAGE/include/"
+for hdr in iconv.h libcharset.h zlib.h zconf.h; do
+    [ -f "$SRC/include/$hdr" ] && cp -f "$SRC/include/$hdr" "$STAGE/include/"
+done
+for cfg in libxml2 zlib; do
+    if [ -d "$SRC/share/$cfg" ]; then
+        mkdir -p "$STAGE/share/$cfg"
+        cp -a "$SRC/share/$cfg/." "$STAGE/share/$cfg/"
+    fi
+done
 
-for lic in ffmpeg openssl; do
+for lic in ffmpeg openssl libxml2 libiconv zlib; do
     if [ -f "$SRC/share/$lic/copyright" ]; then
         cp -f "$SRC/share/$lic/copyright" "$STAGE/licenses/$lic-copyright.txt"
         # 与根 CMakeLists.txt 静态 Windows dist 分支对齐：许可证仍按 vcpkg 树的

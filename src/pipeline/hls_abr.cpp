@@ -302,6 +302,9 @@ bool fetchHlsUrl(const std::string& url, std::string& body, int timeout_ms) {
     AVIOInterruptCB cb = {abrInterruptCb, &deadline};
     AVDictionary* opts = nullptr;
     av_dict_set(&opts, "rw_timeout", "5000000", 0);  // 单次 IO 超时 5s（µs）
+    // 显式协议白名单（与 mnp_open_policy.h 的网络源策略对齐）：HTTP 自带的重定向
+    // 默认白名单已拦 file:/concat:，这里再禁 data: 等非网络协议。
+    av_dict_set(&opts, "protocol_whitelist", "http,https,tcp,tls,httpproxy", 0);
 
     AVIOContext* pb = nullptr;
     int ret = avio_open2(&pb, url.c_str(), AVIO_FLAG_READ, &cb, &opts);

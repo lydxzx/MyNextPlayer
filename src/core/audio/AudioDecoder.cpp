@@ -9,18 +9,10 @@ AudioDecoder::AudioDecoder() {
 }
 
 AudioDecoder::~AudioDecoder() {
-    if (swr_ctx_) {
-        swr_free(&swr_ctx_);
-    }
-    if (codec_ctx_) {
-        avcodec_free_context(&codec_ctx_);
-    }
+    close();
 }
 
-bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
-    pts_cursor_valid_ = false;
-    next_pts_sec_ = 0.0;
-    // 可重入：音轨切换时先释放旧解码/重采样上下文
+void AudioDecoder::close() {
     if (swr_ctx_) {
         swr_free(&swr_ctx_);
         swr_ctx_ = nullptr;
@@ -29,6 +21,30 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
         avcodec_free_context(&codec_ctx_);
         codec_ctx_ = nullptr;
     }
+    pts_cursor_valid_ = false;
+    next_pts_sec_ = 0.0;
+    sample_rate_ = 0;
+    channels_ = 0;
+    sample_format_ = AV_SAMPLE_FMT_NONE;
+    applied_tempo_ = 1.0;
+    stream_time_base_ = {0, 1};
+    trim_until_pts_.store(-1.0, std::memory_order_relaxed);
+}
+
+bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
+    // 入参校验必须在释放旧上下文之前：越界/非音频流直接拒绝，不先破坏旧状态。
+    if (!fmtCtx || !fmtCtx->streams || streamIndex < 0 ||
+        streamIndex >= static_cast<int>(fmtCtx->nb_streams) ||
+        !fmtCtx->streams[streamIndex] ||
+        !fmtCtx->streams[streamIndex]->codecpar ||
+        fmtCtx->streams[streamIndex]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+        MNP_LOGW_ERR("Audio", "decoder.init rejected stream=%d nb_streams=%d",
+                     streamIndex, fmtCtx ? static_cast<int>(fmtCtx->nb_streams) : -1);
+        return false;
+    }
+
+    // 可重入：入参校验通过后再释放旧解码/重采样上下文
+    close();
 
     AVCodecParameters* codecpar = fmtCtx->streams[streamIndex]->codecpar;
 
@@ -99,6 +115,7 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
                                    0, nullptr);
     av_channel_layout_uninit(&out_ch_layout);
     if (ret2 < 0 || !swr_ctx_) {
+        swr_free(&swr_ctx_);
         avcodec_free_context(&codec_ctx_);
         codec_ctx_ = nullptr;
         return false;

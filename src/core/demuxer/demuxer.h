@@ -52,9 +52,6 @@ namespace jishi { namespace core {
         // SEEK 功能
         bool seek(double timestamp);  // timestamp in seconds
 
-        // 关键帧索引缓存（容器索引的轻量封装，O(log n) 定位）
-        // 返回目标时间前最近的关键帧时间（流时间基秒）；无索引时返回 target 本身
-        double keyframeBefore(double timestamp) const;
         // 视频流是否存在关键帧索引（MKV Cues / MP4 stss 等容器索引）
         bool hasKeyframeIndex() const;
 

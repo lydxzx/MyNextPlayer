@@ -133,19 +133,115 @@ bool AsyncPipeline::parkIoWorkerForReopen() {
     return worker_was_active;
 }
 
+// reopen 后音频解码器重建握手：投递到音频解码线程，超时/停止可取消。
+bool AsyncPipeline::reinitAudioDecoderOnAudioThread(int stream_index, int timeout_ms) {
+    if (!running_.load(std::memory_order_relaxed) || !audio_decode_thread_.joinable()) {
+        return false;
+    }
+    uint64_t my_seq = 0;
+    {
+        std::lock_guard<std::mutex> lk(audio_reinit_mu_);
+        if (audio_reinit_pending_) {
+            MNP_LOGW_STREAM_ERR("Audio", "reopen decoder busy stream=" << stream_index);
+            return false;
+        }
+        my_seq = ++audio_reinit_req_seq_;
+        audio_reinit_stream_ = stream_index;
+        audio_reinit_pending_ = true;
+    }
+    audio_reinit_cv_.notify_all();
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lk(audio_reinit_mu_);
+    while (audio_reinit_done_seq_ < my_seq) {
+        if (!running_.load(std::memory_order_relaxed)) {
+            if (audio_reinit_pending_ && audio_reinit_req_seq_ == my_seq) {
+                audio_reinit_pending_ = false;
+            }
+            MNP_LOGW_STREAM_ERR("Audio", "reopen decoder init aborted stream="
+                                << stream_index);
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (audio_reinit_pending_ && audio_reinit_req_seq_ == my_seq) {
+                audio_reinit_pending_ = false;
+            }
+            MNP_LOGW_STREAM_ERR("Audio", "reopen decoder init timed out stream="
+                                << stream_index);
+            return false;
+        }
+        audio_reinit_cv_.wait_for(lk, std::chrono::milliseconds(20));
+    }
+    return audio_reinit_ok_;
+}
+
 // reopen 后重建音视频解码器（原样迁出）。
 bool AsyncPipeline::reopenAndInitDecoders(const std::string& url) {
-    bool ok = false;
-    if (demuxer_.open(url)) {
-        jishi::core::Demuxer::SessionView sess = demuxer_.lockSession();
-        AVFormatContext* fmt = sess.fmt;
-        if (fmt && video_decoder_.init(video_stream_index_, fmt)) {
-            if (audio_stream_index_ < 0 || audio_decoder_.init(audio_stream_index_, fmt)) {
-                ok = true;
-            }
-        }
+    if (!demuxer_.open(url)) return false;
+
+    // 新会话已发布：旧音轨切换请求与旧流索引立即作废，音频线程只认新索引。
+    audio_switch_req_.store(-1, std::memory_order_release);
+    audio_stream_index_.store(-1, std::memory_order_release);
+
+    jishi::core::Demuxer::SessionView sess = demuxer_.lockSession();
+    AVFormatContext* fmt = sess.fmt;
+    if (!fmt) return false;
+    const int new_video = sess.video_index;
+    if (new_video < 0 || new_video >= static_cast<int>(fmt->nb_streams) ||
+        !fmt->streams[new_video] || !fmt->streams[new_video]->codecpar ||
+        fmt->streams[new_video]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) {
+        MNP_LOGE_STREAM_ERR("Net", "reopen invalid video stream index=" << new_video);
+        return false;
     }
-    return ok;
+    video_stream_index_ = new_video;
+    if (!video_decoder_.init(video_stream_index_, fmt)) {
+        return false;
+    }
+
+    // 新会话音轨索引必须按新容器重新校验：不能沿用上一场的 audio_stream_index_。
+    int audio_idx = demuxer_.getAudioStreamIndex();
+    if (audio_idx < 0 || audio_idx >= static_cast<int>(fmt->nb_streams) ||
+        !fmt->streams[audio_idx] || !fmt->streams[audio_idx]->codecpar ||
+        fmt->streams[audio_idx]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+        audio_idx = -1;
+    }
+
+    if (audio_decode_thread_.joinable()) {
+        const int req_stream =
+            (audio_idx >= 0) ? audio_idx : kAudioReinitNoTrack;
+        const bool handshake_ok = reinitAudioDecoderOnAudioThread(req_stream, 2000);
+        if (audio_idx >= 0 && handshake_ok) {
+            audio_stream_index_.store(audio_idx, std::memory_order_release);
+            display_tempo_.store(audio_decoder_.appliedTempo(),
+                                 std::memory_order_relaxed);
+            return true;
+        }
+        // 音频重建失败/超时，或新会话确实无音轨：都降级为无音轨（静音保视频），
+        // 不得因音频失败让 reopen 返回 false。
+        if (!handshake_ok) {
+            MNP_LOGE_STREAM_ERR("Audio", "reopen audio decoder failed stream=" << audio_idx);
+        }
+        audio_stream_index_.store(-1, std::memory_order_release);
+        if (audio_idx >= 0) {
+            // 有音频线程但新轨重建失败：尽力投递无轨清理，不因此判 reopen 失败。
+            (void)reinitAudioDecoderOnAudioThread(kAudioReinitNoTrack, 500);
+        }
+        return true;
+    }
+
+    if (audio_idx < 0) {
+        // 起播就没有音频线程：本线程独占 audio_decoder_，直接安全释放旧状态。
+        audio_stream_index_.store(-1, std::memory_order_release);
+        teardownAudioDecoderForNoTrack();
+        return true;
+    }
+    // 没有音频线程但新会话有音轨：不能在 demux 线程直接 init（线程契约），
+    // 也无从消费新音轨；静音保视频，绝不因音频线程不存在让 reopen 返回 false。
+    MNP_LOGE_STREAM_ERR("Audio", "reopen audio worker missing stream=" << audio_idx);
+    audio_stream_index_.store(-1, std::memory_order_release);
+    teardownAudioDecoderForNoTrack();
+    return true;
 }
 
 // reopen 成功后的会话复位（原样迁出）。

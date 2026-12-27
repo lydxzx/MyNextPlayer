@@ -891,8 +891,29 @@ void AsyncPipeline::runSeekOnDemuxThread(double t, bool settle) {
         io_worker_->abandon();
         io_worker_active_ = false;
         io_worker_ = std::make_shared<jishi::pipeline::IoWorker>();
-        // 旧读线程自持旧连接；reopen 换新 Demuxer 会话（#236 复核）。
+        // 【竞态修复】被 abandon 的旧 worker 仍可能握着旧 Input 做阻塞读。
+        // 必须先解除旧会话发布：否则 reconnect 未真正换会话时，后面的
+        // executeSeek/resume 会与旧 worker 并发操作同一个 AVFormatContext。
+        const auto old_session = demuxer_.currentInput();
+        demuxer_.close();
         reconnectLiveStream();
+        const auto new_session = demuxer_.currentInput();
+        const bool new_session_ready =
+            demuxer_.hasInput() && new_session && new_session != old_session;
+        // 一旦走到 abandon 分支，旧 worker 已不可用；重连失败时旧会话已 close，
+        // 重连成功时 onReconnectSucceeded 可能已立即启动新 worker，但新会话尚未
+        // 经过本轮停车握手。两种情况都不能落入下方 executeSeek：旧会话可能被
+        // 残留读线程使用，新会话未经停车直接 seek 会与读并发。本拍按失败/延期
+        // 收口，回滚本次 seek 状态；重连成功的新会话保持正常播放，等待下一次
+        // 带完整停车握手的 seek。
+        (void)new_session_ready;
+        const bool was_paused = pause_.paused_.load(std::memory_order_relaxed);
+        is_seeking_ = false;
+        pause_.paused_ = was_paused;
+        seek_coord_.rollbackOnSeekFailure();
+        audio_decoder_.setTrimUntil(-1.0);
+        seek_coord_.clearInFlightIfNoPending();
+        return;
     }
     if (seek_prof_enabled_) {
         seek_prof_.park1_us.store(seekProfNowUs());

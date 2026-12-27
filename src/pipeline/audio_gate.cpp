@@ -252,6 +252,78 @@ void AsyncPipeline::applyAudioSwitchRequest() {
         }
 }
 
+// 无音轨会话：释放旧 AudioDecoder（幂等），清队列与门控/输出状态。
+// 有音频线程时由音频线程调用；起播本来就没有音频线程时由 demux 线程直接调用。
+void AsyncPipeline::teardownAudioDecoderForNoTrack() {
+    audio_decoder_.close();
+    if (!audio_queue_) audio_queue_ = std::make_unique<AudioFrameQueue>();
+    audio_queue_->clear();
+    audio_output_.stop();
+    audio_output_.invalidateAudioClock();
+    // 无音轨/音频重建失败后干净复位同步器，避免后续点播/无音轨媒体时间沿用旧锚点。
+    synchronizer_.resetAudioClock();
+    audio_decoder_.setTrimUntil(-1.0);
+    display_tempo_.store(1.0, std::memory_order_relaxed);
+    pause_.audio_start_gate_ = false;
+    first_audio_pts_.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
+    audio_gate_.first_pts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
+    audio_gate_.first_audio_ms.store(0, std::memory_order_relaxed);
+    audio_gate_.delay_since_ms.store(0, std::memory_order_relaxed);
+    audio_gate_.arm_ms.store(0, std::memory_order_relaxed);
+}
+
+// reopen/ABR 后音频解码器重建：必须在音频解码线程执行并回报握手结果。
+void AsyncPipeline::applyAudioReinitRequest() {
+    int stream = -1;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lk(audio_reinit_mu_);
+        if (!audio_reinit_pending_) return;
+        audio_reinit_pending_ = false;
+        stream = audio_reinit_stream_;
+        seq = audio_reinit_req_seq_;
+    }
+    bool ok = false;
+    if (running_.load(std::memory_order_relaxed)) {
+        if (stream == kAudioReinitNoTrack) {
+            teardownAudioDecoderForNoTrack();
+            ok = true;
+        } else if (stream >= 0) {
+            jishi::core::Demuxer::SessionView sess = demuxer_.lockSession();
+            AVFormatContext* fmt = sess.fmt;
+            // 保留设备输出采样率：换源不重开设备，新轨由 swr 重采样到该率
+            audio_decoder_.setOutputRate(audio_out_rate_);
+            if (fmt && audio_decoder_.init(stream, fmt)) {
+                ok = true;
+                display_tempo_.store(audio_decoder_.appliedTempo(),
+                                     std::memory_order_relaxed);
+                if (audio_queue_) {
+                    audio_queue_->clear();
+                }
+                audio_decoder_.setTrimUntil(-1.0);
+                pause_.audio_start_gate_ = (audio_queue_ != nullptr);
+                first_audio_pts_.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
+                audio_gate_.first_pts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
+                audio_gate_.first_audio_ms.store(0, std::memory_order_relaxed);
+                audio_gate_.delay_since_ms.store(0, std::memory_order_relaxed);
+                audio_gate_.arm_ms.store(0, std::memory_order_relaxed);
+                MNP_LOGD_STREAM_OUT("Audio", "reopen decoder applied stream=" << stream
+                                    << " out_rate=" << audio_out_rate_);
+            } else {
+                MNP_LOGE_STREAM_ERR("Audio", "reopen decoder init failed: stream=" << stream);
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(audio_reinit_mu_);
+        if (seq >= audio_reinit_done_seq_) {
+            audio_reinit_done_seq_ = seq;
+            audio_reinit_ok_ = ok;
+        }
+    }
+    audio_reinit_cv_.notify_all();
+}
+
 // 首个音频帧：门控记录锚点，或非门控路径对齐并起播。
 // true = 陈旧帧已请求 flush，调用方 unref + continue。
 bool AsyncPipeline::handleFirstAudioFrame(double audio_pts) {

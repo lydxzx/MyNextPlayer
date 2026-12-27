@@ -1289,6 +1289,11 @@ bool AsyncPipeline::reopenAndRebuild(const std::string& url) {
 
     if (ok) {
         resetAfterReopen(worker_was_active);
+    } else {
+        // 失败路径不得留下“已关闭/空”的会话被后续直接读或 UI 使用；
+        // 同时请求 demux 主循环清掉旧档暂存的 v_pending 包。
+        demuxer_.close();
+        v_pending_clear_req_.store(true, std::memory_order_release);
     }
     is_seeking_ = false;
     return ok;
@@ -1716,6 +1721,15 @@ void AsyncPipeline::demuxLoop() {
             demux_last_video_dts_ = AV_NOPTS_VALUE;
             continue;
         }
+        if (v_pending_clear_req_.exchange(false, std::memory_order_acq_rel)) {
+            // reopen 失败/会话关闭后，旧档暂存包属于已失效会话，必须整批丢弃。
+            for (AVPacket* p : v_pending) {
+                if (p) av_packet_free(&p);
+            }
+            v_pending.clear();
+            demux_last_video_dts_ = AV_NOPTS_VALUE;
+            continue;
+        }
 
         bool have_pkt = false;
         if (!fetchDemuxPacket(pkt, v_pending, &have_pkt)) {
@@ -1754,6 +1768,8 @@ void AsyncPipeline::audioDecodeLoop() {
 
         // 音轨切换请求（解码器重建必须在本线程）。
         applyAudioSwitchRequest();
+        // reopen/ABR 后的解码器重建同样收敛到本线程，再由请求方握手取结果。
+        applyAudioReinitRequest();
 
         if (audioLoopShouldWait()) {
             continue;
@@ -3004,13 +3020,17 @@ constexpr size_t kRebufferResumeFrames = 6;
 }  // namespace
 
 void AsyncPipeline::maybeHoldForRebuffer() {
+    if (audio_stream_index_ < 0) {
+        rebuffer_hold_ = false;
+        return;
+    }
     if (!is_live_stream_ || !running_.load()) return;
     // 暂停/seek/EOF 各自有音频启停路径：这里只清掉标记，不抢着 start()。
     if (pause_.paused_.load() || is_seeking_.load() || eof_reached_.load()) {
         rebuffer_hold_ = false;
         return;
     }
-    if (audio_stream_index_ < 0 || !audio_queue_ || !video_queue_) return;
+    if (!audio_queue_ || !video_queue_) return;
 
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -3047,6 +3067,11 @@ void AsyncPipeline::maybeHoldForRebuffer() {
 }
 
 void AsyncPipeline::leaveRebufferHold() {
+    if (audio_stream_index_ < 0) {
+        // 无音轨/音频重建失败后不得再调 audio_output_.start()，清标记直接收口。
+        rebuffer_hold_ = false;
+        return;
+    }
     if (!rebuffer_hold_) return;
     rebuffer_hold_ = false;
     const size_t queued = video_queue_ ? video_queue_->size() : 0;
@@ -4008,6 +4033,10 @@ bool AsyncPipeline::initAudioDecoder(AVFormatContext* fmt_ctx) {
         dev_open && audio_out_rate_ > 0 ? audio_out_rate_ : 0);
 
     if (!audio_decoder_.init(audio_stream_index_, fmt_ctx)) {
+        // 首帧音频初始化失败：降级为无音轨并收掉索引，避免 startSessionThreads
+        // 只按 audio_stream_index_>=0 创建无意义的音频线程；静音保视频继续。
+        audio_stream_index_.store(-1, std::memory_order_release);
+        teardownAudioDecoderForNoTrack();
         return true;
     }
     display_tempo_ = audio_decoder_.appliedTempo();
