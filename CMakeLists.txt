@@ -872,6 +872,11 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasapi_clock_and_uaf
     mnp_add_test(test_wasapi_clock_and_uaf device tests/test_wasapi_clock_and_uaf.cpp)
     mnp_test_env(test_wasapi_clock_and_uaf "SDL_AUDIODRIVER=dummy")
 endif()
+# 中文 USERPROFILE 下临时 DASH MPD 写入与析构清理 UTF-8 编码一致性（无窗口/不起播）
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dash_temp_cleanup_utf8.cpp")
+    mnp_add_test(test_dash_temp_cleanup_utf8 device tests/test_dash_temp_cleanup_utf8.cpp)
+    mnp_test_env(test_dash_temp_cleanup_utf8 "SDL_AUDIODRIVER=dummy")
+endif()
 mnp_add_test(test_frame_scheduler logic tests/test_frame_scheduler.cpp
     src/pipeline/frame_scheduler.cpp)
 # E1 BatchDrop 判停：基线 NOPTS（跨线程清基线窄窗）不得用 INT64_MIN 减法包装出

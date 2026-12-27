@@ -5,7 +5,7 @@
 // 字符串扫描零依赖且对未知属性/命名空间天然宽容。畸形输入一律宽松
 // 容错（解析不到就返回空，走直通 lavf 路径，行为退化安全）。
 //
-// 偏移一致性约定：stripComments 用等长空格替换注释，parseMpd 记录的
+// 偏移一致性约定：maskNonMarkup 用等长空格替换注释与 CDATA，parseMpd 记录的
 // Representation 区间在【原文 body】上同样有效——rewriteMpd 直接按
 // 区间删原文，无需重扫。
 #include "dash_abr.h"
@@ -25,17 +25,26 @@ std::string toLower(std::string s) {
     return s;
 }
 
-// 跳过 <!-- --> 注释（等长空格替换，保偏移稳定）
-void stripComments(std::string& s) {
+// 把注释与 CDATA 整段（含定界符）替换为等长空格，保偏移稳定。
+// 注释/CDATA 正文里的 <Representation>/<BaseURL>/<SegmentTemplate> 只是
+// 文本，解析与建树前统一屏蔽，避免被误当成真实标签。
+void maskNonMarkup(std::string& s) {
     size_t pos = 0;
-    while ((pos = s.find("<!--", pos)) != std::string::npos) {
-        size_t e = s.find("-->", pos + 4);
-        if (e == std::string::npos) {
-            for (size_t i = pos; i < s.size(); i++) s[i] = ' ';
-            return;
+    while (pos < s.size()) {
+        const size_t c = s.find("<!--", pos);
+        const size_t d = s.find("<![CDATA[", pos);
+        if (c == std::string::npos && d == std::string::npos) break;
+        const bool is_cdata = (c == std::string::npos || (d != std::string::npos && d < c));
+        const size_t start = is_cdata ? d : c;
+        const size_t close =
+            s.find(is_cdata ? "]]>" : "-->", start + (is_cdata ? 9 : 4));
+        if (close == std::string::npos) {
+            for (size_t i = start; i < s.size(); ++i) s[i] = ' ';
+            break;
         }
-        for (size_t i = pos; i < e + 3; i++) s[i] = ' ';
-        pos = e + 3;
+        const size_t stop = close + 3;
+        for (size_t i = start; i < stop; ++i) s[i] = ' ';
+        pos = stop;
     }
 }
 
@@ -116,7 +125,7 @@ size_t findXmlTagEnd(const std::string& s, size_t lt) {
 
 std::vector<MpdXmlNode> buildMpdTree(const std::string& src) {
     std::string scan = src;
-    stripComments(scan);   // 等长空格替换，偏移与原文一致
+    maskNonMarkup(scan);   // 等长空格替换注释与 CDATA，偏移与原文一致
     std::vector<MpdXmlNode> nodes;
     std::vector<int> stack;
     size_t pos = 0;
@@ -124,7 +133,7 @@ std::vector<MpdXmlNode> buildMpdTree(const std::string& src) {
         const size_t lt = scan.find('<', pos);
         if (lt == std::string::npos || lt + 1 >= scan.size()) break;
         const char c = scan[lt + 1];
-        if (c == '?' || c == '!') {   // XML 声明 / DOCTYPE / CDATA 等
+        if (c == '?' || c == '!') {   // XML 声明 / DOCTYPE 等
             const size_t gt = findXmlTagEnd(scan, lt);
             if (gt == std::string::npos) break;
             pos = gt + 1;
@@ -218,9 +227,11 @@ bool DashAbr::isMpdBody(const std::string& body) {
 }
 
 bool DashAbr::isDynamicMpd(const std::string& body) {
-    return body.find("type=\"dynamic\"") != std::string::npos ||
-           body.find("type='dynamic'") != std::string::npos ||
-           body.find("minimumUpdatePeriod") != std::string::npos;
+    std::string s = body;
+    maskNonMarkup(s);  // CDATA/注释正文里的伪属性不算真实 MPD 属性
+    return s.find("type=\"dynamic\"") != std::string::npos ||
+           s.find("type='dynamic'") != std::string::npos ||
+           s.find("minimumUpdatePeriod") != std::string::npos;
 }
 
 namespace {
@@ -293,7 +304,7 @@ int DashAbr::parseMpd(const std::string& body, const std::string& base_url,
                       std::vector<DashRep>& out) {
     out.clear();
     std::string s = body;
-    stripComments(s);
+    maskNonMarkup(s);
 
     bool have_as = s.find("<AdaptationSet") != std::string::npos;
 
@@ -362,6 +373,11 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
         }
     }
 
+    // 改写扫描用副本：注释与 CDATA 同解析阶段一样屏蔽为空格，偏移与当前 s 一致，
+    // 避免非标记文本被当标签/URL 处理。
+    std::string scan = s;
+    maskNonMarkup(scan);
+
     // 2) 残留文本相对 URL 绝对化（按 XML 真实父子层级解析作用域，不再用
     //    文本 rfind 猜祖先；文档里仍有被保留的音频 Representation）。
     struct TextEdit {
@@ -382,7 +398,7 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
     // 2)a <BaseURL>：按层级解析（子级相对 BaseURL 相对父作用域地址拼接；
     //     协议相对 // 继承父级/MPD 的 scheme；畸形/空/未闭合元素跳过）。
     {
-        const std::vector<MpdXmlNode> nodes = buildMpdTree(s);
+        const std::vector<MpdXmlNode> nodes = buildMpdTree(scan);
         std::vector<std::string> resolved_base(nodes.size());
         std::vector<TextEdit> edits;
         for (int idx = 0; idx < static_cast<int>(nodes.size()); ++idx) {
@@ -398,7 +414,7 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
             for (int c : nodes[idx].children) {
                 const MpdXmlNode& cn = nodes[c];
                 if (cn.name != "BaseURL") continue;
-                const std::string text = nodeTextTrimmed(s, cn);
+                const std::string text = nodeTextTrimmed(scan, cn);
                 if (text.empty()) continue;
                 const std::string abs =
                     isHttpUrl(text)
@@ -414,6 +430,9 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
             resolved_base[idx] = own_base.empty() ? parent_base : own_base;
         }
         applyEditsDesc(s, edits);
+        // 2)b 需要看到 2)a 改写后的绝对 BaseURL，刷新扫描副本。
+        scan = s;
+        maskNonMarkup(scan);
     }
     // 2)b SegmentTemplate 的 initialization/media 属性（保留 $...$ 模板）。
     //       - 属性值本身是 //（协议相对，优先级高于 BaseURL）：必须绝对化为
@@ -425,12 +444,12 @@ bool DashAbr::rewriteMpd(const std::string& body, const std::vector<DashRep>& re
     //       Representation（模板可被 Representation 自己的 BaseURL 承接），
     //       且不能把文档前面其它 AdaptationSet 的 BaseURL 误当自己的。
     {
-        const std::vector<MpdXmlNode> nodes = buildMpdTree(s);
+        const std::vector<MpdXmlNode> nodes = buildMpdTree(scan);
         auto hasDirectAbsBase = [&](int idx) -> bool {
             for (int c : nodes[idx].children) {
                 const MpdXmlNode& cn = nodes[c];
                 if (cn.name != "BaseURL") continue;
-                const std::string text = nodeTextTrimmed(s, cn);
+                const std::string text = nodeTextTrimmed(scan, cn);
                 if (!text.empty() && isHttpUrl(text)) return true;
             }
             return false;

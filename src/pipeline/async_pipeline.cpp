@@ -56,6 +56,7 @@ extern "C" {
 #include "pipeline/render_loop_driver.h" // 渲染主循环驱动
 #include "pipeline/diag_ring.h"          // 【常开自诊断】环形链路记录/停摆落盘
 #include "util/mnp_home.h"               // 家目录唯一入口（遥测默认路径）
+#include "util/utf8_file.h"              // removeFileUtf8：与 UTF-8 临时文件写入配对
 #include "pipeline/sync_diag.h"          // 同步诊断共享量（mnpUiNowMs/g_dbg_*）
 
 #include "../core/decoder/cuda_gfx.h"
@@ -309,7 +310,9 @@ AsyncPipeline::~AsyncPipeline() {
         }
         joint_held_frame_ = nullptr;
     }
-    if (!dash_mpd_path_.empty()) std::remove(dash_mpd_path_.c_str());
+    // dash_mpd_path_ 由 writeDashMpd 以 UTF-8 路径经宽字符 API 写入；析构删除
+    // 也必须走 UTF-8 删除（std::remove 按 ANSI 解码，中文家目录下删不掉会残留）。
+    if (!dash_mpd_path_.empty()) jishi::util::removeFileUtf8(dash_mpd_path_);
     plugins_ = nullptr;   // 析构完成后不再向宿主 PluginManager 投递任何事件
 }
 
