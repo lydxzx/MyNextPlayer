@@ -879,6 +879,7 @@ void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
 // 激活指定索引的外挂字幕（重建 ASS 轨道）
 bool SubtitleRenderer::activateSubtitleFile(size_t index) {
     std::string filepath;
+    uint64_t gen = 0;
     {
         std::lock_guard<std::recursive_mutex> lk(sub_mu_);
         if (index >= subtitle_files_.size()) {
@@ -888,10 +889,11 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
             return false;
         }
         filepath = subtitle_files_[index];
+        gen = ++subtitle_request_gen_;
     }
 
-    // 读取字幕文件内容（外挂字幕来自用户路径：限制 32MB 上限，
-    // 超大/畸形文件不再整体读进内存把解析拖死）
+    // 读盘、编码归一化与 SRT→ASS 文本转换都在锁外完成：它们可能耗时较长，
+    // 不能占着 sub_mu_ 拖住每帧都要进 render() 的渲染线程。
     constexpr std::streamoff kMaxSubtitleBytes = 32LL * 1024 * 1024;
     std::ifstream file = jishi::util::openIfstreamUtf8(filepath, std::ios::binary);
     if (!file.is_open()) {
@@ -916,41 +918,48 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
         return false;
     }
 
-    // 先解析到临时轨道：任何失败都保留旧轨与当前激活状态，全部成功后再替换。
-    ASS_Track* new_track = ass_read_memory(ass_library_,
-                                  const_cast<char*>(content.c_str()),
-                                  content.size(),
-                                  "UTF-8");
-    if (!new_track) {
-        // SRT 回退：捆绑 libass 缺 SubRip 解析器（既有 bug），
-        // 自行转成最小 ASS 后重试
-        std::string converted = srtToAssText(content);
-        if (!converted.empty()) {
-            MNP_LOGD_STREAM_OUT("Subtitle", "SRT detected, converted to ASS ("
-                      << converted.size() << " bytes)");
-            new_track = ass_read_memory(ass_library_,
-                                        const_cast<char*>(converted.c_str()),
-                                        converted.size(),
-                                        "UTF-8");
-        }
+    // 纯文本 SRT 转换先在锁外做；ASS/SSA 原样交给 libass。
+    const bool looks_ass = content.find("[Script Info]") != std::string::npos ||
+                           content.find("[Events]") != std::string::npos ||
+                           content.find("Dialogue:") != std::string::npos;
+    std::string converted;
+    if (!looks_ass) {
+        converted = srtToAssText(content);
+    }
+    const std::string& ass_input = converted.empty() ? content : converted;
+    if (!converted.empty()) {
+        MNP_LOGD_STREAM_OUT("Subtitle", "SRT detected, converted to ASS ("
+                  << converted.size() << " bytes)");
     }
 
-    if (!new_track) {
-        MNP_LOGE_ERR("Subtitle", "subtitle.parse_failed");
-        return false;
-    }
-
-    // 样式覆盖（config/env）：SRT 转换轨道与原生 ASS/SSA 轨道统一走此路径
-    applyStyleOverrides(new_track);
-
+    // 重新上锁检查请求代号：clearSubtitles/disableSubtitle/cleanup 或更新的
+    // 激活请求（含并发快速切轨）一旦覆盖本次请求，丢弃解析结果，保留当前状态。
+    ASS_Track* new_track = nullptr;
     size_t kept_events = 0;
     {
         std::lock_guard<std::recursive_mutex> lk(sub_mu_);
-        if (index >= subtitle_files_.size()) {
-            // 读盘/解析期间另一线程执行了 clearSubtitles：丢弃本次结果不安装。
-            ass_free_track(new_track);
+        if (gen != subtitle_request_gen_) {
+            MNP_LOGD_OUT("Subtitle", "subtitle.load_superseded index=%zu path=%s",
+                         index, filepath.c_str());
             return false;
         }
+        if (index >= subtitle_files_.size() || subtitle_files_[index] != filepath) {
+            return false;
+        }
+
+        // libass 轨道解析与替换受 sub_mu_ 保护（ASS_Library/ASS_Renderer 非线程安全）。
+        new_track = ass_read_memory(ass_library_,
+                                    const_cast<char*>(ass_input.c_str()),
+                                    ass_input.size(),
+                                    "UTF-8");
+        if (!new_track) {
+            MNP_LOGE_ERR("Subtitle", "subtitle.parse_failed");
+            return false;
+        }
+
+        // 样式覆盖（config/env）：SRT 转换轨道与原生 ASS/SSA 轨道统一走此路径
+        applyStyleOverrides(new_track);
+
         if (subtitle_track_) {
             ass_free_track(subtitle_track_);
         }
@@ -984,55 +993,67 @@ bool SubtitleRenderer::addSubtitleFile(const std::string& filepath) {
 }
 
 bool SubtitleRenderer::loadSubtitleFile(const std::string& filepath) {
-    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     addSubtitleFile(filepath);
     // 激活指定路径对应的那条：addSubtitleFile 对已注册路径去重不追加，
     // 此时表尾是别的字幕——必须按路径回查真实索引（旧实现恒取 size()-1，
     // 重载已注册路径会错激活表尾的另一条字幕）。
-    size_t index = subtitle_files_.size();
-    for (size_t i = 0; i < subtitle_files_.size(); ++i) {
-        if (subtitle_files_[i] == filepath) {
-            index = i;
-            break;
+    size_t index = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        index = subtitle_files_.size();
+        for (size_t i = 0; i < subtitle_files_.size(); ++i) {
+            if (subtitle_files_[i] == filepath) {
+                index = i;
+                break;
+            }
+        }
+        if (index >= subtitle_files_.size()) {
+            return false;
         }
     }
-    if (index >= subtitle_files_.size()) {
-        return false;
-    }
+    // 不持外层锁调用：读盘/转码在 activateSubtitleFile 内锁外完成，
+    // 只有最终构造并替换轨道时才短暂持有 sub_mu_。
     return activateSubtitleFile(index);
 }
 
 bool SubtitleRenderer::activateSubtitleIndex(int index) {
-    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
     if (index < 0) {
         disableSubtitle();
         return true;
     }
-    if (static_cast<size_t>(index) >= subtitle_files_.size()) {
-        return false;
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        if (static_cast<size_t>(index) >= subtitle_files_.size()) {
+            return false;
+        }
     }
     return activateSubtitleFile(static_cast<size_t>(index));
 }
 
 // 循环切换外挂字幕（T 键）
 void SubtitleRenderer::nextSubtitleTrack() {
-    std::lock_guard<std::recursive_mutex> lk(sub_mu_);
-    if (subtitle_files_.empty()) {
-        MNP_LOGI_OUT("Subtitle", "no external subtitle to switch");
-        return;
+    size_t next = 0;
+    size_t total = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        if (subtitle_files_.empty()) {
+            MNP_LOGI_OUT("Subtitle", "no external subtitle to switch");
+            return;
+        }
+        if (subtitle_files_.size() == 1) {
+            MNP_LOGI_OUT("Subtitle", "only one subtitle, nothing to switch");
+            return;
+        }
+        // 未激活（菜单选过"关闭"）时从第一条开始；否则循环
+        next = subtitle_active_valid_
+                   ? (subtitle_active_ + 1) % subtitle_files_.size()
+                   : 0;
+        total = subtitle_files_.size();
     }
-    if (subtitle_files_.size() == 1) {
-        MNP_LOGI_OUT("Subtitle", "only one subtitle, nothing to switch");
-        return;
-    }
-    // 未激活（菜单选过"关闭"）时从第一条开始；否则循环
-    size_t next = subtitle_active_valid_
-                      ? (subtitle_active_ + 1) % subtitle_files_.size()
-                      : 0;
     if (activateSubtitleFile(next)) {
+        const std::string name = currentSubtitleName();
         MNP_LOGI_OUT("Subtitle", "switched to subtitle %zu/%zu: %s",
-                     next + 1, subtitle_files_.size(),
-                     subtitle_active_name_.c_str());
+                     next + 1, total, name.c_str());
     }
 }
 
@@ -1048,6 +1069,7 @@ std::string SubtitleRenderer::subtitleFileName(size_t index) const {
 // 换源：清空外部字幕注册表与当前轨（同管线二次 load）
 void SubtitleRenderer::clearSubtitles() {
     std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+    ++subtitle_request_gen_;   // 作废所有仍在锁外读盘/转码中的激活请求
     if (subtitle_track_) {
         ass_free_track(subtitle_track_);
         subtitle_track_ = nullptr;
@@ -1066,6 +1088,7 @@ void SubtitleRenderer::clearSubtitles() {
 // 控制条：关闭字幕（保留注册表，随时可在菜单里重新选）
 void SubtitleRenderer::disableSubtitle() {
     std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+    ++subtitle_request_gen_;   // 关闭字幕优先于仍在途的加载请求
     if (subtitle_track_) {
         ass_free_track(subtitle_track_);
         subtitle_track_ = nullptr;

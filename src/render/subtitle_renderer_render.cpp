@@ -345,6 +345,7 @@ void SubtitleRenderer::renderTo(SDL_Renderer* renderer, int video_width, int vid
 
 void SubtitleRenderer::cleanup() {
     std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+    ++subtitle_request_gen_;   // 清理后禁止在途激活再碰 ass_library_
     // 位图双缓冲池 / 频谱池是 malloc 裸块，与 libass 是否初始化无关：先释放，
     // 避免"未走 libass 初始化但池已扩容"这条析构路径漏 free 裸块。
     if (osd_bitmap_data_) {

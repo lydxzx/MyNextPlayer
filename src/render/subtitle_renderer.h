@@ -12,6 +12,7 @@ extern "C" {
 #include <vector>
 #include <future>
 #include <mutex>
+#include <cstdint>
 
 namespace jishi { namespace render {
 
@@ -287,6 +288,9 @@ private:
 
     // 外挂多字幕文件列表与当前激活项
     std::vector<std::string> subtitle_files_;
+    // 激活请求代号（受 sub_mu_ 保护）：读盘/转码在锁外完成后，只有仍是最新请求
+    // 才允许把新轨道装上去；clear/disable/cleanup 也会递增以作废在途加载。
+    uint64_t subtitle_request_gen_ = 0;
     size_t subtitle_active_ = 0;
     bool subtitle_active_valid_ = false;   // -1 语义：有文件但未激活
     bool subtitles_visible_ = true;        // 菜单"关闭字幕"

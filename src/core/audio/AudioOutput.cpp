@@ -517,6 +517,7 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
     const int L_corr = 128;
 
     int produced = 0;
+    bool any_starved = false;
     while (produced < out_frames) {
         const int emit = std::min(Hs - ola_pos_, out_frames - produced);
         if (emit > 0) {
@@ -556,51 +557,54 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
                         got_frames * (size_t)frame_bytes);
             avail_end += (int64_t)got_frames;
         }
-        ola_starved_ = starved;
+        if (starved) any_starved = true;
 
-        // 模板 = 上一窗在累加器重叠区对应的源片段（起点 ola_prev_start_+Hs）：
-        // 它与新窗头部落在相同的合成输出位置，相关峰对应的偏移才能使波形连续。
-        int best_d = 0;
-        if (ola_has_template_) {
-            const int64_t tpl = ola_prev_start_ + Hs;
-            if (tpl >= ola_src_base_ && tpl + L_corr <= avail_end) {
-                const int16_t* tdata =
-                    ola_src_.data() + (size_t)(tpl - ola_src_base_) * (size_t)ch;
-                int64_t best_corr = std::numeric_limits<int64_t>::min();
-                for (int d = -D; d <= D; ++d) {
-                    const int64_t s0 = p + d;
-                    if (s0 < ola_src_base_ || s0 + L_corr > avail_end) continue;
-                    const int16_t* sdata =
-                        ola_src_.data() + (size_t)(s0 - ola_src_base_) * (size_t)ch;
-                    int64_t corr = 0;
-                    for (int i = 0; i < L_corr; ++i) {
-                        corr += (int64_t)tdata[(size_t)i * ch] *
-                                sdata[(size_t)i * ch];
-                    }
-                    if (corr > best_corr) {
-                        best_corr = corr;
-                        best_d = d;
-                    }
-                }
-            }
-        }
-        const int64_t frame_start = p + best_d;
-
-        for (int i = 0; i < Na; ++i) {
-            const int64_t gframe = frame_start + i;
-            if (gframe >= ola_src_base_ && gframe < avail_end) {
-                const size_t idx =
-                    (size_t)(gframe - ola_src_base_) * (size_t)ch;
-                const float g = hann[(size_t)i] * cola_scale;
-                for (int c = 0; c < ch; ++c) {
-                    ola_acc_[(size_t)i * ch + c] = wsolaClampAdd(
-                        ola_acc_[(size_t)i * ch + c],
-                        ola_src_[idx + (size_t)c] * g);
-                }
-            }
-        }
-
+        // 欠载时不能把同一段残缺源窗反复叠加到移位后的累加器：
+        // 游标停住是为了等后续数据，但窗口不加、游标不推进，本 hop 只输出
+        // 上一窗的自然余量（随后归零静音）；等数据补齐再从同一游标重试。
         if (!starved) {
+            // 模板 = 上一窗在累加器重叠区对应的源片段（起点 ola_prev_start_+Hs）：
+            // 它与新窗头部落在相同的合成输出位置，相关峰对应的偏移才能使波形连续。
+            int best_d = 0;
+            if (ola_has_template_) {
+                const int64_t tpl = ola_prev_start_ + Hs;
+                if (tpl >= ola_src_base_ && tpl + L_corr <= avail_end) {
+                    const int16_t* tdata =
+                        ola_src_.data() + (size_t)(tpl - ola_src_base_) * (size_t)ch;
+                    int64_t best_corr = std::numeric_limits<int64_t>::min();
+                    for (int d = -D; d <= D; ++d) {
+                        const int64_t s0 = p + d;
+                        if (s0 < ola_src_base_ || s0 + L_corr > avail_end) continue;
+                        const int16_t* sdata =
+                            ola_src_.data() + (size_t)(s0 - ola_src_base_) * (size_t)ch;
+                        int64_t corr = 0;
+                        for (int i = 0; i < L_corr; ++i) {
+                            corr += (int64_t)tdata[(size_t)i * ch] *
+                                    sdata[(size_t)i * ch];
+                        }
+                        if (corr > best_corr) {
+                            best_corr = corr;
+                            best_d = d;
+                        }
+                    }
+                }
+            }
+            const int64_t frame_start = p + best_d;
+
+            for (int i = 0; i < Na; ++i) {
+                const int64_t gframe = frame_start + i;
+                if (gframe >= ola_src_base_ && gframe < avail_end) {
+                    const size_t idx =
+                        (size_t)(gframe - ola_src_base_) * (size_t)ch;
+                    const float g = hann[(size_t)i] * cola_scale;
+                    for (int c = 0; c < ch; ++c) {
+                        ola_acc_[(size_t)i * ch + c] = wsolaClampAdd(
+                            ola_acc_[(size_t)i * ch + c],
+                            ola_src_[idx + (size_t)c] * g);
+                    }
+                }
+            }
+
             const double adv = (double)Hs * s + ola_ana_rem_;
             const int64_t adv_frames = (int64_t)std::floor(adv);
             ola_ana_rem_ = adv - (double)adv_frames;
@@ -623,6 +627,8 @@ int AudioOutput::popSpeedAdjusted(uint8_t* out, int len) {
         }
     }
 
+    // 一个回调里任一 hop 断供都算本轮欠载（不能被后续 hop 的成功覆盖）。
+    ola_starved_ = any_starved;
     return out_frames * frame_bytes;
 }
 
