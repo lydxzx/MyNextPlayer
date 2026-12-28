@@ -617,7 +617,7 @@ bool Renderer::render(AVFrame* frame) {
             conv->height = frame->height;
             int conv_buf_rc = av_frame_get_buffer(conv, 32);
             // 测试钩子：伪造转换帧缓冲分配失败（默认关），走既有回收分支。
-            if (mnp_env("MNP_FAKE_CONVBUF_ALLOC_FAIL")) conv_buf_rc = -1;
+            if (const char* fk = mnp_env("MNP_FAKE_CONVBUF_ALLOC_FAIL"); fk && fk[0] && fk[0] != '0') conv_buf_rc = -1;
             if (conv_buf_rc != 0) {
                 static FrameErrGate g_buf;
                 int sup = -1;

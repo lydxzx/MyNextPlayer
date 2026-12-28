@@ -852,7 +852,7 @@ bool SubtitleRenderer::ensureOsdBitmapCapacity(size_t bytes) {
     unsigned char* a = (unsigned char*)malloc(want);
     unsigned char* b = (unsigned char*)malloc(want);
     // 测试钩子：伪造第一块分配失败（默认关）；b 作为本轮新块，交失败分支兜底回收。
-    if (mnp_env("MNP_FAKE_OSD_ALLOC_FAIL")) {
+    if (const char* fk = mnp_env("MNP_FAKE_OSD_ALLOC_FAIL"); fk && fk[0] && fk[0] != '0') {
         a = nullptr;
     }
     if (a) ++pool_live_blocks_;

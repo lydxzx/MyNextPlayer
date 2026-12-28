@@ -1049,7 +1049,7 @@ if(NOT WIN32)
     target_link_options(test_decoder_fallback_delay PRIVATE
         "LINKER:--wrap=avcodec_send_packet"
         "LINKER:--wrap=avcodec_receive_frame"
-        "LINKER:--wrap=_ZN5jishi3gfx24cuda_gfx_release_sessionEv")
+        "LINKER:--wrap=_ZN5jishi3gfx28cuda_gfx_try_release_sessionEv")
 endif()
 
 # B8-06：解码器 alloc/open2 失败回收回归（headless，合成 codecpar；HW 设备段见挂账）

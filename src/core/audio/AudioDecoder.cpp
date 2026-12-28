@@ -60,7 +60,7 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
     // 分配编解码器上下文
     codec_ctx_ = avcodec_alloc_context3(codec);
     // 测试钩子：伪造音频解码上下文分配失败（默认关）。
-    if (mnp_env("MNP_FAKE_ADEC_ALLOC_FAIL")) {
+    if (const char* fk = mnp_env("MNP_FAKE_ADEC_ALLOC_FAIL"); fk && fk[0] && fk[0] != '0') {
         avcodec_free_context(&codec_ctx_);
         codec_ctx_ = nullptr;
     }
@@ -79,7 +79,7 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
     // 打开解码器
     ret = avcodec_open2(codec_ctx_, codec, nullptr);
     // 测试钩子：伪造音频解码打开失败（默认关）；失败必须释放已分配的 context。
-    if (mnp_env("MNP_FAKE_ADEC_OPEN_FAIL")) ret = AVERROR(ENOMEM);
+    if (const char* fk = mnp_env("MNP_FAKE_ADEC_OPEN_FAIL"); fk && fk[0] && fk[0] != '0') ret = AVERROR(ENOMEM);
     if (ret < 0) {
         avcodec_free_context(&codec_ctx_);
         codec_ctx_ = nullptr;

@@ -918,6 +918,15 @@ void AsyncPipeline::runSeekOnDemuxThread(double t, bool settle) {
     if (seek_prof_enabled_) {
         seek_prof_.park1_us.store(seekProfNowUs());
     }
+    // pauseForSeek() 为打断在途 av_read_frame 把 input_->abort 置了 true，
+    // 而 resumeAfterSeek() 只在 executeSeek 返回后才清它。若不先解除该标志，
+    // seek 内部的 interrupt_callback 会恒返回 1：对 DASH 这类 read_seek 需重开
+    // 网络分段的格式，dash_seek/reopen_demux_for_component 的每次 IO 都立即被
+    // 打断，在内部重试循环里死循环（HTTP 无新请求、纯 CPU 自旋），demux 线程
+    // 永不返回，quit 时主线程 join 永久卡住。worker 此时仍 parked（不会并发
+    // 读），解除 abort 只影响 seek 自身的 IO。若退出/close 在 seek 期间到来，
+    // close() 会置 open_abort 打断，仍能中止阻塞 IO。
+    demuxer_.requestAbort(false);
     executeSeek(t, settle);
     if (io_worker_active_) {
         io_worker_->resumeAfterSeek();
