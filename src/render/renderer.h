@@ -191,6 +191,7 @@ namespace jishi { namespace render {
         };
         // 测试探针：验证各 interop 路径失败计数与破裂状态相互独立。
         friend struct InteropHealthTest;
+        friend struct RendererTestAccess;   // 私有回归测试访问桥（注入窗口系统）
         // 按路径（cuda.interop / vaapi.egl / d3d11.interop / d3d11.direct）分别
         // 维护连续失败计数与破裂标志：互不连带、成功只清本路径计数。
         InteropHealth& healthForEvent(const char* event);

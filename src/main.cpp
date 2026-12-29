@@ -13,6 +13,8 @@
 #include "media/mnp_media.h"          // 【媒体层】历史/续播在内核外
 #include "util/log.h"                  // 日志分级/环形缓冲/出错落盘
 #include "util/mnp_home.h"             // 家目录唯一入口
+#include "util/utf8_file.h"            // UTF-8 路径打开（字幕自动探测）
+#include "util/subtitle_autodetect.h"  // 同名外挂字幕候选探测
 
 #include <string>
 #include <vector>
@@ -1405,20 +1407,10 @@ int main(int argc, char* argv[]) {
         // 第一个加载并激活，其余注册待切换（T 键循环）。
         std::vector<std::string> subtitle_files = forced_subtitles;
         if (subtitle_files.empty()) {
-            size_t last_dot = item_path.find_last_of('.');
-            if (last_dot != std::string::npos) {
-                std::string base_path = item_path.substr(0, last_dot);
-                const char* subtitle_exts[] = {".srt", ".ass", ".ssa", ".sub"};
-                for (const char* ext : subtitle_exts) {
-                    std::string candidate = base_path + ext;
-                    FILE* f = fopen(candidate.c_str(), "r");
-                    if (f) {
-                        fclose(f);
-                        subtitle_files.push_back(candidate);
-                        MNP_LOGD_ERR("Diag", "Auto-detected subtitle: %s",
-                                     candidate.c_str());
-                    }
-                }
+            subtitle_files = jishi::util::findAutoSubtitleCandidates(item_path);
+            for (const auto& candidate : subtitle_files) {
+                MNP_LOGD_ERR("Diag", "Auto-detected subtitle: %s",
+                             candidate.c_str());
             }
         }
         for (size_t si = 0; si < subtitle_files.size(); ++si) {

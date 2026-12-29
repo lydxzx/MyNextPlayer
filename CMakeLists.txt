@@ -966,6 +966,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_osd_null_ctx.cpp")
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_gl_osd_null_ctx ${MNP_SUBTITLE_DEPS})
 endif()
+# 同名外挂字幕自动探测：UTF-8 中文路径走 openCFileUtf8
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_subtitle_autodetect.cpp")
+    mnp_add_test(test_subtitle_autodetect logic tests/test_subtitle_autodetect.cpp)
+endif()
+# 光标自动隐藏看实际窗口全屏态（WM 拒绝全屏不得误隐藏），500ms 节流缓存
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cursor_visibility_fullscreen.cpp")
+    mnp_add_test(test_cursor_visibility_fullscreen engine tests/test_cursor_visibility_fullscreen.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_cursor_visibility_fullscreen ${MNP_SUBTITLE_DEPS})
+endif()
+# Linux PulseAudioBackend 并发压测（Windows 不编译 Pulse 后端）
+if(NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pulse_backend_concurrency.cpp")
+    mnp_add_test(test_pulse_backend_concurrency logic tests/test_pulse_backend_concurrency.cpp
+        src/core/audio/PulseAudioBackend.cpp)
+endif()
 # 字幕颜色解析纯函数（纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_subtitle_color.cpp")
     mnp_add_test(test_subtitle_color logic tests/test_subtitle_color.cpp)

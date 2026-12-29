@@ -111,6 +111,10 @@ static constexpr int kJointPresentBudgetMs = 700;
 // hold（ControlBar::show 默认续 3s）同窗：光标与控制栏一起淡出，不会出现
 // "控制栏还在、光标已消失"的割裂感。非全屏恒显示。
 static constexpr long long kCursorIdleHideMs = 3000;
+// 全屏实际态轮询节流：fullscreen_ 为 true 时最多每 500ms 查询一次
+// renderer_.isWindowFullscreen()（X11 下是 XGetWindowProperty 往返），缓存结果
+// 供光标可见性判定；WM 拒绝全屏时不能继续按期望态隐藏光标。
+static constexpr long long kFullscreenProbeIntervalMs = 500;
 
 
 
@@ -988,6 +992,8 @@ void AsyncPipeline::toggleFullscreen() {
     // 失败（GetMonitorInfoW 失败 / WM 拒绝），若按管线期望值 toggle 会卡死
     // 在错误状态。以 isWindowFullscreen() 为准，重按 F 即重试。
     fullscreen_ = !renderer_.isWindowFullscreen();
+    window_fullscreen_actual_ = false;
+    window_fullscreen_poll_ms_ = 0;   // 请求生效后下一拍重新查询实际窗口态
     // 全屏切换走窗口系统（X11 EWMH / Win32 WS_POPUP / SDL 兜底）
     renderer_.setWindowFullscreen(fullscreen_);
     showOsd(fullscreen_ ? "全屏" : "窗口", 1000, 1);
@@ -1000,8 +1006,23 @@ void AsyncPipeline::toggleFullscreen() {
 void AsyncPipeline::updateCursorVisibility() {
     if (headless_) return;
     const long long now = mnpUiNowMs();
+    bool actual_fullscreen = false;
+    if (fullscreen_) {
+        const bool need_poll =
+            window_fullscreen_poll_ms_ == 0 || now < window_fullscreen_poll_ms_ ||
+            (now - window_fullscreen_poll_ms_) >= kFullscreenProbeIntervalMs;
+        if (need_poll) {
+            window_fullscreen_actual_ = renderer_.isWindowFullscreen();
+            window_fullscreen_poll_ms_ = now;
+        }
+        actual_fullscreen = window_fullscreen_actual_;
+    } else {
+        // 期望态为窗口化时直接短路，不额外查询窗口系统。
+        window_fullscreen_actual_ = false;
+        window_fullscreen_poll_ms_ = 0;
+    }
     const bool want_visible =
-        !fullscreen_ || control_host_.visible() ||
+        !actual_fullscreen || control_host_.visible() ||
         (now - ui_last_input_ms_) < kCursorIdleHideMs;
     if (want_visible == cursor_visible_applied_) return;
     cursor_visible_applied_ = want_visible;

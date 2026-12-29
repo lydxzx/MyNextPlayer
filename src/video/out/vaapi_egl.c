@@ -234,10 +234,22 @@ VaapiEgl* mnp_vaapi_egl_create(void) {
         goto fail;
     }
     EGLint egl_major = 0, egl_minor = 0;
-    if (!v->initialize(v->dpy, &egl_major, &egl_minor)) {
-        MNP_LOGE_ERR("GL", "vaapi.egl probe=fail reason=eglInitialize_failed");
-        if (v->own_display) v->dpy = EGL_NO_DISPLAY;
-        goto fail;
+    if (v->own_display) {
+        if (!v->initialize(v->dpy, &egl_major, &egl_minor)) {
+            MNP_LOGE_ERR("GL", "vaapi.egl probe=fail reason=eglInitialize_failed");
+            v->dpy = EGL_NO_DISPLAY;
+            goto fail;
+        }
+    } else {
+        /* 复用宿主 EGLDisplay：宿主已持有初始化引用，不能再次调用
+           eglInitialize（每次成功都会递增显示引用计数）；这里只从
+           EGL_VERSION 解析版号用于诊断，不改变引用计数。 */
+        const char* egl_ver = v->query_string ? v->query_string(v->dpy, EGL_VERSION) : NULL;
+        int major = 0, minor = 0;
+        if (egl_ver && sscanf(egl_ver, "%d.%d", &major, &minor) == 2) {
+            egl_major = major;
+            egl_minor = minor;
+        }
     }
 
     const char* egl_exts = v->query_string(v->dpy, EGL_EXTENSIONS);

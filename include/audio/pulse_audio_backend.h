@@ -27,6 +27,7 @@
 #include "audio/i_audio_system.h"
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -45,16 +46,16 @@ public:
     bool open(int sample_rate, int channels, int samples_per_buffer,
               const std::string& device = std::string()) override;
     void close() override;
-    bool isOpen() const override { return stream_ != nullptr && !lost_.load(std::memory_order_relaxed); }
+    bool isOpen() const override;
     void start() override;
     void stop() override;
     void flush() override;
     void setFillCallback(FillFn fn) override { fill_ = std::move(fn); }
 
-    int actualSampleRate() const override { return rate_; }
-    int actualChannels() const override { return channels_; }
+    int actualSampleRate() const override;
+    int actualChannels() const override;
     int bytesPerSample() const override { return 2; }   // PA_SAMPLE_S16LE
-    int latencyMs() const override { return latency_ms_; }
+    int latencyMs() const override;
     // 【复审修复】Pulse 原先没有 position/padding ⇒ Linux 音频时钟恒按 delivered
     // 计，比耳朵听到的位置早一个设备缓冲。用 pa_stream_get_latency 给 padding。
     // 实现内部 EMA 平滑（锯齿不进时钟），见 .cpp。
@@ -67,7 +68,7 @@ public:
     // 那个 sink；只有空串（默认）才算默认设备。
     // 具名请求先过 resolveEndpointIndex() 在**本机 sink 列表**里解析：
     // 解析不到就连默认 sink 并如实报默认，**不再**让连接失败把整个后端降级成 SDL。
-    bool usedDefaultDevice() const override { return !device_requested_named_; }
+    bool usedDefaultDevice() const override;
 
     // 列举 Pulse 的 sink（id=机器名 alsa_output...；name=服务器给的描述）。
     // 列表与选择必须在同一命名空间：以前 Linux 列表取自 SDL 命名空间而 open 走
@@ -91,6 +92,10 @@ private:
     void onStreamWrite(pa_stream* s, size_t nbytes);
     void markDeviceLost(unsigned long hr, const char* what);
     bool createStream(int sample_rate, int channels, const std::string& device);
+    // 调用方必须已持 api_mu_（open/createStream 错误回收内部调用，避免自锁）。
+    void closeLocked();
+    // 调用方必须已持 api_mu_（createStream 内部解析具名 sink 时复用）。
+    std::vector<AudioDeviceInfo> enumerateOutputDevicesLocked();
     // 【Pulse 空闲挂起修复】sink 空闲 5s 会被 module-suspend-on-idle
     // 挂起，此后再 cork(0)+trigger 永远不回调（实测：cork 2s/6s 正常，cork 10s
     // 后 6s 内 0 次；重建 context/流在挂起的服务器上还要卡数秒）。这里常驻
@@ -99,6 +104,10 @@ private:
     static void keepaliveWriteCb(pa_stream* s, size_t nbytes, void* userdata);
     bool createKeepaliveStream(const char* sink);
 
+    // 外部接口/析构与 close() 的互斥保护：锁序固定 api_mu_ →
+    // pa_threaded_mainloop_lock；libpulse 回调线程只持 mainloop 锁并只使用
+    // 回调参数，绝不在回调里获取 api_mu_（否则死锁）。
+    mutable std::mutex api_mu_;
     pa_threaded_mainloop* mainloop_ = nullptr;
     // pa_threaded_mainloop_start() 是否成功：未启动的 loop 只能 free、不能 stop
     // （libpulse 对未 start 调 stop 的行为随版本而异，不能把清理路径压在它上面）。

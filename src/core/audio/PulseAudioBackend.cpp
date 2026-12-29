@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,11 @@ std::vector<AudioDeviceInfo> walkSinks(pa_threaded_mainloop* ml, pa_context* ctx
 }  // namespace
 
 std::vector<AudioDeviceInfo> PulseAudioBackend::enumerateOutputDevices() {
+    std::lock_guard<std::mutex> lk(api_mu_);
+    return enumerateOutputDevicesLocked();
+}
+
+std::vector<AudioDeviceInfo> PulseAudioBackend::enumerateOutputDevicesLocked() {
     if (ctx_ && pa_context_get_state(ctx_) == PA_CONTEXT_READY) {
         return walkSinks(mainloop_, ctx_);
     }
@@ -150,8 +156,9 @@ void PulseAudioBackend::streamWriteCb(pa_stream* s, size_t nbytes, void* userdat
 // ---- open：mainloop -> context -> stream，逐级等待就绪 ----
 bool PulseAudioBackend::open(int sample_rate, int channels, int samples_per_buffer,
                              const std::string& device) {
+    std::lock_guard<std::mutex> lk(api_mu_);
     if (stream_ && !lost_.load(std::memory_order_relaxed)) return true;
-    if (stream_) close();   // 失效的旧流：释放后重建
+    if (stream_) closeLocked();   // 失效的旧流：释放后重建
     lost_.store(false, std::memory_order_relaxed);
     loss_hr_.store(0, std::memory_order_relaxed);
 
@@ -167,7 +174,7 @@ bool PulseAudioBackend::open(int sample_rate, int channels, int samples_per_buff
     ctx_ = pa_context_new(pa_threaded_mainloop_get_api(mainloop_), "MyNextPlayer");
     if (!ctx_) {
         MNP_LOGE_ERR("Audio", "pulse.open.failed step=context_new");
-        close();
+        closeLocked();
         return false;
     }
     pa_context_set_state_callback(ctx_, contextStateCb, this);
@@ -175,12 +182,12 @@ bool PulseAudioBackend::open(int sample_rate, int channels, int samples_per_buff
     if (pa_context_connect(ctx_, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
         MNP_LOGE_ERR("Audio", "pulse.open.failed step=context_connect err=%s",
                      pa_strerror(pa_context_errno(ctx_)));
-        close();
+        closeLocked();
         return false;
     }
     if (pa_threaded_mainloop_start(mainloop_) < 0) {
         MNP_LOGE_ERR("Audio", "pulse.open.failed step=mainloop_start");
-        close();   // mainloop_started_ 仍为 false：close 只 free、不 stop
+        closeLocked();   // mainloop_started_ 仍为 false：close 只 free、不 stop
         return false;
     }
     mainloop_started_ = true;
@@ -197,7 +204,7 @@ bool PulseAudioBackend::open(int sample_rate, int channels, int samples_per_buff
     if (cs != PA_CONTEXT_READY) {
         MNP_LOGE_ERR("Audio", "pulse.open.failed step=context_ready state=%d err=%s",
                      (int)cs, pa_strerror(pa_context_errno(ctx_)));
-        close();
+        closeLocked();
         return false;
     }
 
@@ -218,7 +225,7 @@ bool PulseAudioBackend::createStream(int sample_rate, int channels,
     stream_ = pa_stream_new(ctx_, "playback", &spec, nullptr);
     if (!stream_) {
         MNP_LOGE_ERR("Audio", "pulse.open.failed step=stream_new");
-        close();
+        closeLocked();
         return false;
     }
     pa_stream_set_state_callback(stream_, streamStateCb, this);
@@ -247,7 +254,7 @@ bool PulseAudioBackend::createStream(int sample_rate, int channels,
     std::string sink_name;
     const char* dev = nullptr;
     if (!device.empty()) {
-        std::vector<AudioDeviceInfo> sinks = enumerateOutputDevices();
+        std::vector<AudioDeviceInfo> sinks = enumerateOutputDevicesLocked();
         const int idx = resolveEndpointIndex(sinks, device);
         if (idx >= 0) {
             sink_name = sinks[idx].id;
@@ -270,7 +277,7 @@ bool PulseAudioBackend::createStream(int sample_rate, int channels,
                                    nullptr, nullptr) < 0) {
         MNP_LOGE_ERR("Audio", "pulse.open.failed step=stream_connect err=%s",
                      pa_strerror(pa_context_errno(ctx_)));
-        close();
+        closeLocked();
         return false;
     }
 
@@ -285,7 +292,7 @@ bool PulseAudioBackend::createStream(int sample_rate, int channels,
     }
     if (ss != PA_STREAM_READY) {
         MNP_LOGE_ERR("Audio", "pulse.open.failed step=stream_ready state=%d", (int)ss);
-        close();
+        closeLocked();
         return false;
     }
 
@@ -404,7 +411,11 @@ void PulseAudioBackend::onContextState(pa_context* c) {
 void PulseAudioBackend::onStreamState(pa_stream* s) {
     const pa_stream_state_t st = pa_stream_get_state(s);
     if (st == PA_STREAM_FAILED) {
-        markDeviceLost((unsigned long)pa_context_errno(ctx_), "stream");
+        // 回调运行在 mainloop 线程且持有 mainloop 锁；禁止获取 api_mu_（锁序
+        // 固定 api_mu_ → mainloop）。只用回调参数 s 取所属 context，避免读
+        // 可能被 close() 并发清空的 ctx_。
+        pa_context* c = pa_stream_get_context(s);
+        markDeviceLost((unsigned long)(c ? pa_context_errno(c) : 0), "stream");
     } else if (st == PA_STREAM_TERMINATED) {
         MNP_LOGD_ERR("Audio", "pulse.stream.terminated");
     }
@@ -469,7 +480,8 @@ void PulseAudioBackend::onStreamWrite(pa_stream* s, size_t nbytes) {
     // 交还这段数据；offset=-1 = 顺序追加
     if (pa_stream_write(s, buf, static_cast<size_t>(len), nullptr,
                         static_cast<int64_t>(0), PA_SEEK_RELATIVE) < 0) {
-        markDeviceLost((unsigned long)pa_context_errno(ctx_), "write");
+        pa_context* c = pa_stream_get_context(s);
+        markDeviceLost((unsigned long)(c ? pa_context_errno(c) : 0), "write");
     }
     // 请求 timing 更新：pa_stream_get_latency 需要 timing info，而
     // libpulse 不主动周期推送（实测恒返回 -PA_ERR_NODATA，padding 校正
@@ -480,6 +492,7 @@ void PulseAudioBackend::onStreamWrite(pa_stream* s, size_t nbytes) {
 
 // ---- start/stop：cork（暂停设备取数，不断流不重建）----
 void PulseAudioBackend::start() {
+    std::lock_guard<std::mutex> lk(api_mu_);
     if (!stream_ || running_ || lost_.load(std::memory_order_relaxed)) return;
     pa_threaded_mainloop_lock(mainloop_);
     pa_stream_cork(stream_, 0, nullptr, nullptr);
@@ -496,6 +509,7 @@ void PulseAudioBackend::start() {
 }
 
 void PulseAudioBackend::stop() {
+    std::lock_guard<std::mutex> lk(api_mu_);
     if (!stream_ || !running_) return;
     running_ = false;
     pa_threaded_mainloop_lock(mainloop_);
@@ -508,6 +522,7 @@ void PulseAudioBackend::stop() {
 }
 
 void PulseAudioBackend::flush() {
+    std::lock_guard<std::mutex> lk(api_mu_);
     if (!stream_ || !mainloop_) return;
     // stop() 在已停（running_=false）时会早退而不 flush；seek 需要无条件
     // 丢弃流里排队未播的数据，所以单独再 flush 一次（重复调用无副作用）。
@@ -517,6 +532,11 @@ void PulseAudioBackend::flush() {
 }
 
 void PulseAudioBackend::close() {
+    std::lock_guard<std::mutex> lk(api_mu_);
+    closeLocked();
+}
+
+void PulseAudioBackend::closeLocked() {
     if (mainloop_) {
         if (mainloop_started_) {
             pa_threaded_mainloop_lock(mainloop_);
@@ -565,6 +585,7 @@ void PulseAudioBackend::close() {
 // 收敛时间 ~4 个采样点。这也是 paddingAware 时钟能在 Linux 默认开启的
 // 前提（AudioOutput 的 MNP_AUDIO_CLOCK_PADDING）。
 double PulseAudioBackend::outputPaddingSeconds() const {
+    std::lock_guard<std::mutex> lk(api_mu_);
     if (!stream_ || !mainloop_ || lost_.load(std::memory_order_relaxed)) {
         return 0.0;
     }
@@ -594,6 +615,31 @@ double PulseAudioBackend::outputPaddingSeconds() const {
     } while (!pad_ema_.compare_exchange_weak(prev, next,
                                              std::memory_order_relaxed));
     return next;
+}
+
+bool PulseAudioBackend::isOpen() const {
+    std::lock_guard<std::mutex> lk(api_mu_);
+    return stream_ != nullptr && !lost_.load(std::memory_order_relaxed);
+}
+
+int PulseAudioBackend::actualSampleRate() const {
+    std::lock_guard<std::mutex> lk(api_mu_);
+    return rate_;
+}
+
+int PulseAudioBackend::actualChannels() const {
+    std::lock_guard<std::mutex> lk(api_mu_);
+    return channels_;
+}
+
+int PulseAudioBackend::latencyMs() const {
+    std::lock_guard<std::mutex> lk(api_mu_);
+    return latency_ms_;
+}
+
+bool PulseAudioBackend::usedDefaultDevice() const {
+    std::lock_guard<std::mutex> lk(api_mu_);
+    return !device_requested_named_;
 }
 
 }  // namespace audio

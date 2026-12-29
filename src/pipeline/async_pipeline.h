@@ -1295,6 +1295,10 @@ private:
     // 【全屏光标自动隐藏】渲染线程私有（handleEvents 写、tickUiMain 读）
     long long ui_last_input_ms_ = 0;      // 最近一次键鼠输入（空闲计时基准）
     bool cursor_visible_applied_ = true;  // 已下发到窗口的光标可见性（幂等去重）
+    // fullscreen_ 是 toggle 请求的期望态（WM 可能拒绝）；光标自动隐藏看实际态，
+    // fullscreen_=true 时按 kFullscreenProbeIntervalMs 节流刷新缓存。
+    bool window_fullscreen_actual_ = false;
+    long long window_fullscreen_poll_ms_ = 0;
     std::atomic<bool> screenshot_pending_{false};   // 截图请求（swap 前消费）
     bool ab_active_ = false;            // A-B 已设 A 点
     bool ab_has_b_ = false;             // A-B 已设 B 点（循环中）
