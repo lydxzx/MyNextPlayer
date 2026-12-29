@@ -1,5 +1,7 @@
 // 进程内日志分级：默认只打用户需要的信息，诊断行进环形缓冲；
-// 首次 ERROR 自动把最近一段诊断落盘。不是公共 ABI，不供插件/宿主链接。
+// 首次 ERROR 自动把最近一段诊断落盘。文件落盘批量刷新（Warn/Error 立即刷），
+// 默认日志文件只写当前级别放行的行；显式 MNP_LOG_FILE 仍收全级别。
+// 不是公共 ABI，不供插件/宿主链接。
 #pragma once
 
 #include <atomic>
@@ -54,9 +56,14 @@ struct Entry {
 inline constexpr size_t kRingCap = 8192;
 // 单个日志文件上限 8MB：长时间播放时滚动一份 <name>.1，避免无限增长。
 inline constexpr long long kLogMaxBytes = 8LL * 1024 * 1024;
+// 日志文件批量刷盘：热路径不再每行 flush（Windows 重定向/落盘同步写会偶发
+// 阻塞 100~200ms，曾把渲染线程卡住导致音画同步连丢数帧）。Error/Warn 立即刷。
+inline constexpr long long kFileFlushIntervalMs = 200;
+inline constexpr long long kFileFlushBytes = 64LL * 1024;
 
 inline std::atomic<int>& levelRef() { static std::atomic<int> v{static_cast<int>(Level::Info)}; return v; }
 inline std::atomic<bool>& ringEnabledRef() { static std::atomic<bool> v{true}; return v; }
+inline std::atomic<bool>& fileAllLevelsRef() { static std::atomic<bool> v{false}; return v; }
 inline std::atomic<bool>& dumpStartedRef() { static std::atomic<bool> v{false}; return v; }
 inline std::mutex& mutexRef() { static std::mutex m; return m; }
 inline std::deque<Entry>& ringRef() { static std::deque<Entry> r; return r; }
@@ -64,6 +71,11 @@ inline std::ofstream& fileRef() { static std::ofstream f; return f; }
 inline std::string& filePathRef() { static std::string p; return p; }
 inline std::string& fileHeaderRef() { static std::string h; return h; }
 inline long long& fileBytesRef() { static long long n = 0; return n; }
+inline long long& filePendingRef() { static long long n = 0; return n; }
+inline std::chrono::steady_clock::time_point& fileLastFlushRef() {
+    static std::chrono::steady_clock::time_point t{};
+    return t;
+}
 inline bool& fileOpenedRef() { static bool b = false; return b; }
 inline bool& headerWrittenRef() { static bool b = false; return b; }
 inline std::chrono::steady_clock::time_point& startRef() {
@@ -81,6 +93,20 @@ inline bool enabled(Level lv) {
     return static_cast<int>(lv) <= levelRef().load(std::memory_order_relaxed);
 }
 inline bool debugEnabled() { return enabled(Level::Debug); }
+// 文件落盘策略：显式 MNP_LOG_FILE 保留“所有级别（含 debug）”取证契约；
+// 播放器默认 jishi_player.log 只写当前级别放行的行（debug 仍进环形缓冲供
+// ERROR/stall dump），避免默认 info 播放时把逐帧调试日志同步写盘。
+inline bool fileAcceptsLevel(bool allLevels, Level msg, Level cur) {
+    return allLevels || static_cast<int>(msg) <= static_cast<int>(cur);
+}
+// 消息是否至少有一个去处：控制台放行、环形缓冲在录、或显式全级别日志文件。
+// 默认 info 下 ring 默认开启，所以 debug 仍会格式化进环形缓冲（保留诊断），
+// 但不再进入默认日志文件；关掉 ring（MNP_LOG_RING=0）且控制台/文件都不要时
+// 可以在格式化前直接返回。
+inline bool needMessage(Level lv) {
+    return enabled(lv) || ringEnabledRef().load(std::memory_order_relaxed) ||
+           fileAllLevelsRef().load(std::memory_order_relaxed);
+}
 
 inline Level parseLevel(const char* s) {
     if (!s || !*s) return Level::Info;
@@ -136,19 +162,30 @@ inline bool consoleAvailable() {
 }
 
 // 以下三个函数在持有 mutexRef() 时调用。
+inline void flushFileLocked(std::chrono::steady_clock::time_point now) {
+    if (!fileRef().is_open()) return;
+    fileRef().flush();
+    filePendingRef() = 0;
+    fileLastFlushRef() = now;
+}
+
 inline void writeHeaderLocked() {
     if (!fileRef().is_open()) return;
     if (fileHeaderRef().empty() || headerWrittenRef()) return;
     fileRef() << fileHeaderRef() << '\n';
     fileBytesRef() += static_cast<long long>(fileHeaderRef().size()) + 1;
+    filePendingRef() += static_cast<long long>(fileHeaderRef().size()) + 1;
     headerWrittenRef() = true;
     fileRef().flush();
+    filePendingRef() = 0;
+    fileLastFlushRef() = std::chrono::steady_clock::now();
 }
 
 inline void rotateLocked() {
     const std::string path = filePathRef();
     if (path.empty()) return;
     fileRef().close();
+    filePendingRef() = 0;
     std::error_code ec;
     const std::string rolled = path + ".1";
     std::filesystem::remove(rolled, ec);
@@ -169,8 +206,9 @@ inline void openLogFileLocked(const char* buildLine) {
     fileOpenedRef() = true;
 
     const char* fp = std::getenv("MNP_LOG_FILE");
+    const bool explicitFile = (fp && *fp);
     std::string path;
-    if (fp && *fp) {
+    if (explicitFile) {
         path = fp;
     } else if (buildLine) {
         // 播放器默认落盘；测试/工具未显式指定时维持"不落盘"的旧行为。
@@ -186,10 +224,13 @@ inline void openLogFileLocked(const char* buildLine) {
     }
     fileRef().open(p, std::ios::out | std::ios::app | std::ios::binary);
     if (!fileRef().is_open()) return;
+    fileAllLevelsRef().store(explicitFile, std::memory_order_relaxed);
     filePathRef() = p.string();
     fileBytesRef() = 0;
     const auto sz = std::filesystem::file_size(p, ec);
     if (!ec) fileBytesRef() = static_cast<long long>(sz);
+    filePendingRef() = 0;
+    fileLastFlushRef() = std::chrono::steady_clock::now();
     writeHeaderLocked();
 }
 
@@ -248,19 +289,40 @@ inline void storeLine(Level lv, Sink sink, std::string&& line) {
         while (ringRef().size() > kRingCap) ringRef().pop_front();
     }
     if (fileRef().is_open()) {
+        const bool writeThis = fileAcceptsLevel(
+            fileAllLevelsRef().load(std::memory_order_relaxed), lv,
+            static_cast<Level>(levelRef().load(std::memory_order_relaxed)));
+        if (!writeThis) return;
         const double sec = std::chrono::duration<double>(now - startRef()).count();
         char stamp[48];
         std::snprintf(stamp, sizeof(stamp), "[+%9.3fs] ", sec);
         fileRef() << stamp << line << '\n';
-        fileBytesRef() += static_cast<long long>(std::strlen(stamp)) +
-                          static_cast<long long>(line.size()) + 1;
-        fileRef().flush();
+        const long long added = static_cast<long long>(std::strlen(stamp)) +
+                                static_cast<long long>(line.size()) + 1;
+        fileBytesRef() += added;
+        filePendingRef() += added;
+        const bool urgent = static_cast<int>(lv) <= static_cast<int>(Level::Warn);
+        const auto sinceFlushMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - fileLastFlushRef()).count();
+        if (urgent || filePendingRef() >= kFileFlushBytes ||
+            sinceFlushMs >= kFileFlushIntervalMs) {
+            fileRef().flush();
+            filePendingRef() = 0;
+            fileLastFlushRef() = now;
+        }
         if (fileBytesRef() >= kLogMaxBytes) rotateLocked();
     }
 }
 
+inline void flushFile() noexcept {
+    init();
+    std::lock_guard<std::mutex> lock(mutexRef());
+    flushFileLocked(std::chrono::steady_clock::now());
+}
+
 inline void emitText(Level lv, Sink sink, const char* tag, std::string text) noexcept {
     init();
+    if (!needMessage(lv)) return;
     std::string line;
     line.reserve(std::strlen(tag) + text.size() + 4);
     line += '[';
@@ -289,6 +351,7 @@ MNP_LOG_PRINTF_ATTR(4, 0)
 inline void emitV(Level lv, Sink sink, const char* tag, const char* fmt,
                   va_list ap) noexcept {
     init();
+    if (!needMessage(lv)) return;
     char stackbuf[512];
     va_list ap2;
     va_copy(ap2, ap);
@@ -314,6 +377,8 @@ inline void emit(Level lv, Sink sink, const char* tag, const char* fmt, ...) noe
 }
 
 inline void line(Level lv, Sink sink, const char* tag, const std::string& text) noexcept {
+    init();
+    if (!needMessage(lv)) return;
     emitText(lv, sink, tag, text);
 }
 
@@ -326,6 +391,7 @@ inline void dumpRing(const char* reason) noexcept {
     {
         std::lock_guard<std::mutex> lock(mutexRef());
         copy = ringRef();
+        flushFileLocked(std::chrono::steady_clock::now());
     }
     if (copy.empty()) return;
 
@@ -383,9 +449,12 @@ inline void dumpRing(const char* reason) noexcept {
 
 #define MNP_LOG_STREAM(lv, sink, tag, ...)                          \
     do {                                                           \
-        std::ostringstream mnp_log_oss;                            \
-        mnp_log_oss << __VA_ARGS__;                                \
-        ::jishi::log::line(lv, sink, tag, mnp_log_oss.str());      \
+        ::jishi::log::init();                                      \
+        if (::jishi::log::needMessage(lv)) {                       \
+            std::ostringstream mnp_log_oss;                        \
+            mnp_log_oss << __VA_ARGS__;                            \
+            ::jishi::log::line(lv, sink, tag, mnp_log_oss.str());  \
+        }                                                          \
     } while (0)
 #define MNP_LOGD_STREAM_OUT(tag, ...) \
     MNP_LOG_STREAM(::jishi::log::Level::Debug, ::jishi::log::Sink::Out, tag, __VA_ARGS__)

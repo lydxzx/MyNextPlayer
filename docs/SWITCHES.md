@@ -23,9 +23,9 @@
 | `MNP_IPC_SOCK` | Unix socket 路径；默认未设置=不启用 | Linux 专用；与 `MNP_IPC_PORT` 同时给时 socket 优先。Windows 不要设置 |
 | `MNP_MEDIA_PORT` | 端口号；独立 service 未设=`0` 临时端口，Python 客户端未设=`9190` | 独立媒体层列表服务的 TCP 行协议监听端口（只绑 `127.0.0.1`）。播放器不会因该变量启动媒体服务；REST 需另跑 `python/mnp_media_rest.py` |
 | `MNP_LOG_LEVEL` | `debug` / `info` / `warn` / `error` / `quiet`；默认 `info` | 全局控制台日志级别；`quiet` 只保留 ERROR |
-| `MNP_SYNCDBG` | `0` / `1`；默认 `0` | `1` 等价 `MNP_LOG_LEVEL=debug`，兼容旧门禁 |
+| `MNP_SYNCDBG` | `0` / `1`；默认 `0` | 未设 `MNP_LOG_LEVEL` 时等价 debug 档；与 `MNP_LOG_LEVEL` 同设时仍开启 syncdbg 诊断采集，但控制台按 `MNP_LOG_LEVEL` 输出 |
 | `MNP_LOG_RING` | `0`=关 / `1`=开；默认开 | 保留最近 8192 条诊断行；`0` 只用于性能实验 |
-| `MNP_LOG_FILE` | 文件路径；默认未设置=不写文件 | 把**所有级别（含 debug）**追加写入该文件，CMD 仍按级别安静 |
+| `MNP_LOG_FILE` | 文件路径；默认未设置=播放器写默认 `jishi_player.log`（只写当前级别放行的行），测试/工具不写 | 显式设置时把**所有级别（含 debug）**追加写入该文件，CMD 仍按级别安静；文件批量刷盘（约 200ms/64KB，Warn/Error 立即刷），不再逐行同步 flush |
 | `MNP_FFMPEG_LOG` | `error` / `warning` / `info` / `debug`；默认 `error` | 覆盖 FFmpeg 库日志级别；debug 模式默认 `info` |
 | `MNP_OSD` | `0` / `1`；默认 `1`（正常 OSD） | **诊断用**：`0` 关闭 OSD 合成，只用于纯视频比色；不是用户功能开关 |
 | `MNP_STATS` | `0` / `1`；默认 `0`（隐藏） | 顶栏 FPS/码率统计：默认不显示；`1` 启动即显示。运行期按 `i` 键显示/隐藏（同 mpv 按需查看，统计打开时换台保持） |

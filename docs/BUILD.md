@@ -422,7 +422,10 @@ build/jishi_player /tmp/smoke.mp4
 | Windows | `%LOCALAPPDATA%\MyNextPlayer\logs\jishi_player.log` |
 | Linux | `$XDG_STATE_HOME/MyNextPlayer/logs/jishi_player.log`，未设时回落 `~/.local/state/MyNextPlayer/logs/jishi_player.log` |
 
-可用环境变量 `MNP_LOG_FILE` 覆盖路径；日志格式与子系统标签见 `docs/LOGGING.md`。
+可用环境变量 `MNP_LOG_FILE` 覆盖路径（显式设置时记录所有级别，供事后取证）；默认
+`jishi_player.log` 只写当前 `MNP_LOG_LEVEL` 放行的行，debug 诊断留在环形缓冲供
+ERROR/stall dump，文件按约 200ms/64KB 批量刷盘，避免热路径逐行同步写盘。
+日志格式与子系统标签见 `docs/LOGGING.md`。
 
 ## 6. 备注
 
