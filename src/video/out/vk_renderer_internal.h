@@ -128,7 +128,7 @@ typedef struct {
     int video_ready;                    // 上传命令已提交，图像布局为 SHADER_READ_ONLY
     int video_last_use_frame;           // 含 -1；重建资源前等待最后一次采样
     int video_w, video_h, video_fmt;   // 当前已创建资源的视频口径
-    int video_planes;                  // 2=双平面(NV12/P010) 3=YUV420P
+    int video_planes;                  // 源输入平面数：2=双平面(NV12/P010) 3=YUV420P；GPU 纹理恒 3 张
     int video_ten_bit;                 // 1=R16_UNORM（P010/YUV420P10）
     int video_stride[3];               // 源平面行字节数（上传时按紧凑 staging 逐行拷）
     size_t staging_bytes[3];           // staging 实际容量（越界检查用）

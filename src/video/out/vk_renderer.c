@@ -218,6 +218,7 @@ static int vk_create_video_resources(VkRendererPriv* priv, int w, int h, int for
         src_stride[2] = (strides && strides[2] > 0) ? strides[2] : (int)pw[2] * bps;
     }
 
+    // 上界恒 3：shader 恒三采样，双平面 V 平面由 CPU 去交错填充
     for (int i = 0; i < 3; i++) {
         VkFormat vfmt = ten_bit ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
 
@@ -304,6 +305,7 @@ static int vk_create_video_resources(VkRendererPriv* priv, int w, int h, int for
     priv->video_w = w;
     priv->video_h = h;
     priv->video_fmt = format;
+    // 记录源输入平面数（日志/状态口径）；GPU 纹理恒为 3 张（shader 恒三采样）
     priv->video_planes = plane_count;
     priv->video_ten_bit = ten_bit;
     priv->video_inited = 1;
