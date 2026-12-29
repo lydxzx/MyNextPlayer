@@ -176,8 +176,9 @@ public:
     int getVideoWidth() const { return video_src_w_; }
     int getVideoHeight() const { return video_src_h_; }
     // 【门禁】同步纪元的两个可观测面（供常驻回归判据，见 OPTIMIZATION_RECORD）：
-    //   lastSyncDiff()   = 渲染循环最近一次用的 video_time - audio_time
-    //   renderedFrames() = 真正交给渲染器呈现过的帧数（不是"弹出来的帧数"）
+    //   lastSyncDiff()   = 渲染循环最近一次有效同步判定的 video_time - audio_time
+    //   renderedFrames() = 实际送显成功帧数的实例生命周期累计（不是 SYNCDBG 入口计数；
+    //                      load/换台/stop 不复位，单场数据取窗口差值）
     // seek 后 diff 若恒等于 −落点，说明两条时钟不同纪元（画面会进入丢帧风暴、不再呈现）。
     double lastSyncDiff() const override { return last_sync_diff_.load(std::memory_order_relaxed); }
     long long renderedFrames() const override { return rendered_frames_.load(std::memory_order_relaxed); }
@@ -923,8 +924,12 @@ private:
     // 渲染线程于是又按冻结时钟去 Wait/Delay，实测把 2x 供数钉在 40fps（见 ②）。
     double last_sync_audio_clock_ = -1.0;
     std::atomic<long long> rendered_frames_{0};
+    // 本场 start() 时的 rendered_frames_ 基线，只供 0 帧呈现判据按场求差。
+    std::atomic<long long> rendered_frames_baseline_{0};
     // 【只读诊断指标】同步策略 DropOne/BatchDrop 丢帧总数（与 SYNCDBG drops 同口径，
-    // 不随 SYNCDBG 的窗口计数复位）；供 IPC state drops / 诊断面板读取。
+    // 不随 SYNCDBG 的窗口计数复位；不含 seek 清队/重锚/直播 PTS 阶跃/联合起播窗/
+    // interop 失败/解码 NONREF 跳帧等；实例生命周期累计，load/换台/stop 不复位）；
+    // 供 IPC state drops / 诊断面板读取。
     std::atomic<long long> dropped_frames_{0};
     // 暂停路径重绘时 last_video_frame_ 为空的次数（门禁可观测面）
     std::atomic<long long> paused_base_missing_{0};

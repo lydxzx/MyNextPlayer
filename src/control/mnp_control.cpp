@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "core/plugin/command_bus.h"
+#include "pipeline/metrics_state.h"   // 诊断键单一清单（与 queryState/快照共用）
 
 namespace {
 
@@ -117,12 +118,10 @@ bool clearStateProviderIf(MnpControl* ctl, void* user) {
 
 bool isReservedStateKey(const char* key) {
     if (!key) return false;
+    if (jishi::pipeline::isDiagnosticStateKey(key)) return true;
     static const char* const kReserved[] = {
         "pos", "dur", "volume", "speed", "paused",
-        "eof", "width", "height", "audio_device", "error",
-        "renders", "drops", "sync_diff_ms", "queue",
-        "fps", "decode_ms", "render_ms", "gpu_pass_ms",
-        "decode_backend", "render_backend", "metrics_json"};
+        "eof", "width", "height", "audio_device", "error"};
     for (const char* r : kReserved) {
         if (std::strcmp(key, r) == 0) return true;
     }

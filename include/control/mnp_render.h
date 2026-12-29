@@ -74,8 +74,10 @@ void mnp_render_gl_report_swap(void);
 /* 引擎是否在运行（1/0） */
 int  mnp_render_gl_running(void);
 // 【嵌入式前端·状态查询】同进程直读管线快照。
-// 支持键：pos / dur / paused / eof / frame_ready / volume / speed / width / height
-// （pos 任意片长下均 >= 0，dur>0 时不越片长；与 mnp_render_query_state 键集一一对应）。
+// 支持键：pos / dur / paused / eof / frame_ready / volume / speed / width / height，
+// 以及结构化诊断键 renders / drops / sync_diff_ms / queue / fps / decode_ms /
+// render_ms / gpu_pass_ms / decode_backend / render_backend / metrics_json
+// （与 PlayerController::queryState / IPC state 同一实现；metrics_json 建议 cap>=512）。
 // 返回：写入字节数（不含结尾 NUL）；0=参数无效/引擎未启动/未知键/缓冲不足——
 // 凡 cap>0 且 buf 非空，返回 0 时 buf[0] 保证为 '\0'（不残留旧数据，不输出截断值）。
 int  mnp_render_query_state(const char* key, char* buf, int cap);

@@ -17,6 +17,12 @@ inline bool countsAsPresented(bool render_ok) {
     return render_ok;
 }
 
+// 本场会话的呈现帧数：rendered_frames_ 是实例生命周期累计值（跨曲不复位），
+// 0 帧判据必须减去本场 start() 时记录的基线，避免上一曲有帧时漏报下一曲 0 帧。
+inline long long sessionPresentedFrames(long long total_frames, long long session_baseline) {
+    return total_frames > session_baseline ? total_frames - session_baseline : 0;
+}
+
 // 会话结束的"0 帧呈现"判据：有视频流、非无头，且一帧都没真正呈现。
 inline bool zeroPresentationVerdict(bool headless, int video_stream_index,
                                     long long presented_frames) {

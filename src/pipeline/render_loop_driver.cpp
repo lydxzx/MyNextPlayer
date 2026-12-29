@@ -6,6 +6,7 @@
 #include "pipeline/async_pipeline.h"
 #include "pipeline/firstframe_shape.h"   // 首帧停摆的形状判据（纯函数）
 #include "pipeline/seek_coordinator.h"
+#include "pipeline/metrics_state.h"       // 诊断键单一清单（与 queryState 共用）
 #include "core/config/mnp_env.h"
 #include "control/mnp_control.h"
 #include "control/player_controller.h"
@@ -221,15 +222,14 @@ LoopOutcome RenderLoopDriver::run() {
                     static const char* kStateKeys[] = {"pos", "dur", "volume",
                                                        "speed", "paused", "eof",
                                                        "audio_device",
-                                                       "width", "height",
-                                                       "renders", "drops",
-                                                       "sync_diff_ms", "queue",
-                                                       "fps", "decode_ms",
-                                                       "render_ms", "gpu_pass_ms",
-                                                       "decode_backend",
-                                                       "render_backend",
-                                                       "metrics_json"};
+                                                       "width", "height"};
                     for (const char* k : kStateKeys) {
+                        std::string v = o_.controller_->queryState(k);
+                        if (!v.empty()) {
+                            mnp_ctl_set_state(mnp_ctl_default(), k, v.c_str());
+                        }
+                    }
+                    for (const char* k : jishi::pipeline::kDiagnosticStateKeys) {
                         std::string v = o_.controller_->queryState(k);
                         if (!v.empty()) {
                             mnp_ctl_set_state(mnp_ctl_default(), k, v.c_str());

@@ -3,6 +3,7 @@
 #include "plugin_manager.h"
 #include "core/config/mnp_env.h"
 #include "control/player_controller.h"
+#include "pipeline/metrics_state.h"   // 诊断键单一清单（与 queryState/快照共用）
 #include "util/log.h"
 #include "util/mnp_home.h"
 #include "util/utf8_file.h"
@@ -475,13 +476,11 @@ const char* PluginManager::apiQueryTrampoline(void* ud, const char* key,
     // 只有未知键才返回 NULL（与 mnp_plugin.h “未知 key 返回 NULL”一致）。
     static const char* const kKnownQueryKeys[] = {
         "pos", "dur", "volume", "speed", "paused", "eof",
-        "audio_device", "width", "height",
-        "renders", "drops", "sync_diff_ms", "queue",
-        "fps", "decode_ms", "render_ms", "gpu_pass_ms",
-        "decode_backend", "render_backend", "metrics_json"
+        "audio_device", "width", "height"
     };
-    bool known = false;
+    bool known = jishi::pipeline::isDiagnosticStateKey(key);
     for (const char* k : kKnownQueryKeys) {
+        if (known) break;
         if (strcmp(key, k) == 0) { known = true; break; }
     }
     if (!known) return nullptr;

@@ -51,10 +51,15 @@ public:
     // 【内核 API v1】片尾状态（默认 false；AsyncPipeline 覆盖）
     virtual bool eofReached() const { return false; }
     // ---- 只读诊断指标（默认 0，兼容其他 IPipeline 实现） ----
-    // 口径与 SYNCDBG/对打门禁一致：renderedFrames=真正呈现帧数，
-    // droppedFrames=同步策略 DropOne/BatchDrop 丢帧总数，
-    // lastSyncDiff=最近一次 video_time - audio_time（秒），
-    // videoQueueDepth=当前视频帧队列深度。
+    // 口径与 IPC state / metrics_json / 嵌入式 mnp_render_query_state 一致：
+    //   renderedFrames = 实际送显成功帧数（只有渲染器回报成功后 +1；不等同
+    //                    SYNCDBG 入口计数，headless/渲染失败不计数）
+    //   droppedFrames  = 同步策略 DropOne/BatchDrop 丢帧总数（不含 seek 清队、
+    //                    重锚、直播 PTS 阶跃、NONREF 跳帧等非同步策略丢帧）
+    //   lastSyncDiff   = 最近一次有效同步判定 video_time - audio_time（秒）；
+    //                    首帧前/纯音频/无有效 PTS 时保持 0，不代表已经对齐
+    //   videoQueueDepth= 当前视频帧队列深度
+    // 累计字段均为管线实例生命周期累计：load/换台/stop 不清零。
     virtual long long renderedFrames() const { return 0; }
     virtual long long droppedFrames() const { return 0; }
     virtual double lastSyncDiff() const { return 0.0; }

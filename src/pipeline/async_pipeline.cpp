@@ -2379,7 +2379,7 @@ void AsyncPipeline::notePresentedFrame() {
                                           video_decoder_.hwPathEngaged(),
                                       video_decoder_.getTransferMode());
     // 顶栏统计行（i 键）：除原有 FPS/DEC/码率/路径标签外，追加渲染后端、
-    // 会话累计丢帧、同步调度余量（ms）、GPU 视频 pass 耗时（ms）。
+    // 实例生命周期累计丢帧（仅 DropOne/BatchDrop）、同步调度余量（ms）、GPU 视频 pass 耗时（ms）。
     StatsLineInput sl;
     sl.fps = fps;
     sl.dec_ms = dec;

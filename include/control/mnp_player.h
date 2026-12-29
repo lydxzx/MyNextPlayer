@@ -83,7 +83,9 @@ int mnp_player_next_audio_device(MnpPlayer* p);
 int mnp_player_quit(MnpPlayer* p);
 
 /* 即时状态快照。成功返回 0；out 为空返回 MNP_PLAYER_ERR_INVALID。
- * 状态由内核提供者直接读管线（非 500ms 缓存）；未知键按结构体默认值处理。 */
+ * 状态优先由内核提供者直接读管线；提供者未注册（未开播/已 stop）时回退到
+ * 渲染循环每 500ms 写入的状态快照表（最长约 500ms 滞后）。
+ * 未知键按结构体默认值处理。 */
 int mnp_player_get_state(MnpPlayer* p, MnpPlayerState* out);
 
 /* 事件读取（FIFO，非阻塞）。

@@ -1003,6 +1003,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_burn_fb_guard.cpp")
     mnp_add_test(test_gl_burn_fb_guard logic tests/test_gl_burn_fb_guard.cpp)
 endif()
+# 诊断指标/呈现记账静态守卫：送显准入、DropOne/BatchDrop 计数、跨曲基线、键表单一来源
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_metrics_invariants_guard.cpp")
+    mnp_add_test(test_metrics_invariants_guard logic tests/test_metrics_invariants_guard.cpp)
+endif()
 # AudioFrameQueue::dropBefore 必须把 NaN PTS 块随前缀丢弃，不得写入 first_kept_pts
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_drop_nan.cpp")
     mnp_add_test(test_audio_drop_nan logic tests/test_audio_drop_nan.cpp

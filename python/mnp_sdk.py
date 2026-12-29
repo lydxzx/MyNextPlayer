@@ -203,7 +203,8 @@ class MnpSDK:
 
     # ---- 状态 / 控制 ----
     def state(self, key):
-        buf = ctypes.create_string_buffer(256)
+        # 1024 字节：除基础状态外需容纳 metrics_json 单行 JSON（留足余量）
+        buf = ctypes.create_string_buffer(1024)
         # 返回写入长度（>0 成功；0=未知键/无引擎/缓冲不足）
         n = self.lib.mnp_render_query_state(key.encode(), buf, len(buf))
         if n <= 0:

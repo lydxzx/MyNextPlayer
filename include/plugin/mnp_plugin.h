@@ -30,7 +30,11 @@
  *   osd <text>        在 OSD 显示文本
  *
  * 状态查询 key（query_state）：
- *   pos / dur / volume / speed / paused / path / title / audio_device
+ *   pos / dur / volume / speed / paused / eof / audio_device / width / height
+ *   path / title
+ *   以及结构化诊断键 renders / drops / sync_diff_ms / queue / fps / decode_ms /
+ *   render_ms / gpu_pass_ms / decode_backend / render_backend / metrics_json
+ *   （与 PlayerController::queryState 同口径；未知 key 返回 NULL）
  */
 #ifndef MNP_PLUGIN_H
 #define MNP_PLUGIN_H

@@ -70,6 +70,11 @@ mnp_render_gl_forget_context()
 `mnp_render_gl_start(media[], count)` 已在 #145 删除：它把列表语义带回
 内核。旧调用方改用 `start_url`。
 
+`mnp_render_query_state(key, buf, cap)` 除基础键 `pos/dur/paused/eof/frame_ready/volume/speed/width/height`
+外，还支持结构化诊断键 `renders/drops/sync_diff_ms/queue/fps/decode_ms/render_ms/gpu_pass_ms/decode_backend/render_backend/metrics_json`
+（与 `PlayerController::queryState` / IPC `state` 同一实现与口径，缓冲不足返回 0 且输出空串；
+`metrics_json` 建议 `cap >= 512`）。
+
 ### 2.3 next/prev 的边界
 
 键盘 PGUP/PGDN、命令总线 `next/prev`、IPC 文本 `next/prev` 仍存在，但

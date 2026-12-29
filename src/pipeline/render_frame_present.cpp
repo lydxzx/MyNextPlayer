@@ -638,8 +638,12 @@ void AsyncPipeline::reportZeroPresentationOnEof() {
     // 把它记成成功——这与那条"读不到当成 0 行⇒正常"是同一个形状。
     // 为什么排除 headless：无头模式在 consumeHeadlessFrame 里就 return 了，
     // rendered_frames_ 本来恒 0，把它当失败等于每次无头跑都谎报一次事故。
-    if (zeroPresentationVerdict(headless_, video_stream_index_,
-                                rendered_frames_.load(std::memory_order_relaxed))) {
+    // 本场帧数 = 实例累计 - 本场 start() 基线：播放列表换台后上一曲帧数不能替
+    // 本曲兜底，否则"上一曲有上屏、本曲 0 帧播完"会漏报。
+    const long long session_frames = sessionPresentedFrames(
+        rendered_frames_.load(std::memory_order_relaxed),
+        rendered_frames_baseline_.load(std::memory_order_relaxed));
+    if (zeroPresentationVerdict(headless_, video_stream_index_, session_frames)) {
         zero_presentation_.store(true, std::memory_order_relaxed);
         MNP_LOGE_OUT("Pipeline", "eof.zero_present video=1 headless=0 verdict=failed");
     }

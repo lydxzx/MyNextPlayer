@@ -219,9 +219,9 @@ state <key>
 | `audio_device` | 字符串 | 实际音频设备名；空 = 默认 |
 | `width` | 像素 | 视频源宽；0 = 未知 |
 | `height` | 像素 | 视频源高；0 = 未知 |
-| `renders` | 整数 | 会话累计实际送显成功帧数（不随统计窗口复位；headless 无送显恒为 0） |
-| `drops` | 整数 | 会话累计同步丢帧数（DropOne/BatchDrop，不随 SYNCDBG 窗口复位） |
-| `sync_diff_ms` | 毫秒 | 最近一次同步调度余量 `video_time - audio_time`（三位小数） |
+| `renders` | 整数 | 实例生命周期累计实际送显成功帧数（只有渲染器回报成功后 +1；load/换台/stop 不复位；headless 无送显恒为 0；不等同 SYNCDBG 入口计数） |
+| `drops` | 整数 | 实例生命周期累计同步策略丢帧数（仅 DropOne/BatchDrop，不随 SYNCDBG 窗口复位；不含 seek 清队、重锚、直播 PTS 阶跃、联合起播窗、interop 失败、解码 NONREF 跳帧等） |
+| `sync_diff_ms` | 毫秒 | 最近一次有效同步判定余量 `video_time - audio_time`（三位小数）；首帧前/纯音频/无有效 PTS 时恒为 `0.000`，不代表已对齐；NaN/Inf 回落 `0.000`，负零归正 |
 | `queue` | 整数 | 当前视频帧队列深度 |
 | `fps` | 小数 | 最近统计窗口实际上屏帧率（两位小数） |
 | `decode_ms` | 毫秒 | 解码平均耗时（三位小数） |
@@ -229,11 +229,11 @@ state <key>
 | `gpu_pass_ms` | 毫秒 | GPU 视频 pass 实测耗时（三位小数；`<0` 无 GPU timer 能力，`0` 样本未回，`>0` 实测） |
 | `decode_backend` | 字符串 | 实际解码后端（`SOFTWARE`/`D3D11VA`/`CUDA`/`VAAPI`/`VULKAN` 等） |
 | `render_backend` | 字符串 | 规范渲染后端名（`gl`/`d3d11`/`vk`/`sw`） |
-| `metrics_json` | JSON | 上述结构化指标的单键 JSON 快照（含 `renders/drops/fps/queue/sync_diff_ms/decode_ms/render_ms/gpu_pass_ms/decode_backend/render_backend/width/height/paused/eof`） |
+| `metrics_json` | JSON | 上述结构化指标的单键 JSON 快照（含 `renders/drops/fps/queue/sync_diff_ms/decode_ms/render_ms/gpu_pass_ms/decode_backend/render_backend/width/height/paused/eof`；数值均有限，字符串已转义） |
 
-后 11 项是只读诊断指标，直接从管线状态/原子计数读取（`queue` 读取队列深度时加锁），不写日志文件，可用于播放监控、自动化基准或嵌入宿主诊断面板；`renders`/`drops` 会随管线会话继续累加，基准脚本应取窗口前后差值而不是绝对零值。需要一次取全量结构化指标时直接查询 `metrics_json`，无需解析日志文本。
+后 11 项是只读诊断指标，直接从管线状态/原子计数读取（`queue` 读取队列深度时加锁），不写日志文件，可用于播放监控、自动化基准或嵌入宿主诊断面板；`renders`/`drops` 是**管线实例生命周期累计值**，load/换台/stop 不复位，基准脚本应取窗口前后差值而不是绝对零值；同一实例播放列表切歌时“单曲 0 帧呈现”判据内部用本场基线求差，不影响外部累计语义。需要一次取全量结构化指标时直接查询 `metrics_json`，无需解析日志文本。
 
-读取的是即时快照（宿主把状态查询直连管线），不是 500ms 轮询缓存；但高频轮询仍建议 100–200ms 一次。
+读取的是即时快照（播放中宿主把状态查询直连管线），不是渲染循环每 500ms 写入的状态缓存；但 provider 仅在播放会话内注册，`stop()` 后或宿主未接管时 `state` 会回退到 500ms 节流快照表，最长约 500ms 滞后。高频轮询仍建议 100–200ms 一次。
 
 ### 2.3 事件
 
@@ -310,8 +310,8 @@ diag
 | `build` | 字符串 | 进程构建 head（`git rev-parse --short HEAD`，未注入时为 `unknown`） |
 | `platform` | 字符串 | `windows` / `linux` / `other` |
 | `rss_mb` | 小数(1位) | 本进程常驻工作集大小（MB；Windows 为 WorkingSetSize，与日志 MEM 同口径）；取不到为 `-1.0` |
-| `renders` | 整数 | 同 `state renders`；不可用 `-1` |
-| `drops` | 整数 | 同 `state drops`（会话累计同步丢帧）；不可用 `-1` |
+| `renders` | 整数 | 同 `state renders`（实例生命周期累计送显成功帧）；不可用 `-1` |
+| `drops` | 整数 | 同 `state drops`（实例生命周期累计同步策略丢帧）；不可用 `-1` |
 | `fps` | 小数(2位) | 同 `state fps`；不可用 `-1.00` |
 | `queue` | 整数 | 同 `state queue`；不可用 `-1` |
 | `sync_diff_ms` | 小数(3位) | 同 `state sync_diff_ms`；不可用 `-1.000` |
@@ -592,7 +592,7 @@ mnp_render_gl_stop();
 
 - `render_frame` 必须在**创建/持有 GL 上下文的那条线程**调用。返回 `-3` 表示当时没有 current 上下文（不再"假装画成功"，否则宿主回读到黑屏却拿到 `1`）；GLX/EGL 宿主都适用。
 - `rc=2` 表示同一帧不重绘，宿主可跳过 swap。
-- 状态优先用 `mnp_render_query_state("pos"/"dur"/"paused"/"eof"/"frame_ready"/"volume"/"speed"/"width"/"height")` 直读管线；`mnp_player_get_state` 也可用，但它是通用门面。
+- 状态优先用 `mnp_render_query_state("pos"/"dur"/"paused"/"eof"/"frame_ready"/"volume"/"speed"/"width"/"height")` 直读管线；还支持 11 个结构化诊断键 `"renders"/"drops"/"sync_diff_ms"/"queue"/"fps"/"decode_ms"/"render_ms"/"gpu_pass_ms"/"decode_backend"/"render_backend"/"metrics_json"`（与 IPC `state` 同一实现；`metrics_json` 建议缓冲 `>= 512`，Python SDK `state()` 用 1024）。`mnp_player_get_state` 也可用，但它是通用门面。
   其中 **`frame_ready` 是起播就绪判据**（1=已有可画的第一帧，或纯音频流无视频可画；0=还不该 swap），不能用 `pos` 代替：headless 有音频时媒体钟会冻到宿主第一次真正呈现。
 - 上下文丢失/重建后调用 `mnp_render_gl_forget_context()`。
 - 解码/渲染路径看引擎的 `[DECODE]` 结论行：嵌入式引擎本身不画，`渲染=` 会写 `宿主GL(...)`；零拷贝 sink 在宿主上下文就绪后挂接，届时会补一行 `[DECODE] 路径更新`（如 `传输=零拷贝 GL interop`）。`mnp_render_gl_query_sink_caps` 在 EGL 宿主上同样可用。

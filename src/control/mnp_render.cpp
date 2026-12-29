@@ -20,6 +20,7 @@
 #include "util/thread_factory.h"
 
 #include "pipeline/async_pipeline.h"
+#include "pipeline/metrics_state.h"   // 诊断指标单一实现（与查询接口共用）
 #include "control/mnp_control.h"
 #include "control/render_engine_guard.h"
 #include "core/decoder/cuda_gfx.h"   // CUDA↔GL 零拷贝
@@ -1419,7 +1420,10 @@ void mnp_render_gl_report_swap(void) {
 // （headless 也会写，但首帧/暂停/刚启动的窗口内可能尚未刷新）。本函数绕过
 // 状态表，直接问管线（只读、加锁），给宿主一个无延迟的基础状态快照。
 // 支持键：pos / dur / paused / eof / frame_ready / volume / speed / width / height
-//（与 PlayerController::queryState 对应项语义一致）。
+// 以及结构化诊断键：renders / drops / sync_diff_ms / queue / fps / decode_ms /
+// render_ms / gpu_pass_ms / decode_backend / render_backend / metrics_json
+//（与 PlayerController::queryState 对应项语义一致；metrics_json 建议 cap >= 512，
+//   Python SDK state() 使用 1024 缓冲）。
 int mnp_render_query_state(const char* key, char* buf, int cap) {
     if (!key || !buf || cap <= 0) {
         return 0;
@@ -1430,7 +1434,7 @@ int mnp_render_query_state(const char* key, char* buf, int cap) {
         if (!g_impl || !g_impl->pipeline) {
             return 0;
         }
-        const jishi::pipeline::AsyncPipeline& p = *g_impl->pipeline;
+        jishi::pipeline::AsyncPipeline& p = *g_impl->pipeline;
         std::string v;
         char num[32];
         if (strcmp(key, "pos") == 0) {
@@ -1459,7 +1463,8 @@ int mnp_render_query_state(const char* key, char* buf, int cap) {
             v = std::to_string(p.getVideoWidth());
         } else if (strcmp(key, "height") == 0) {
             v = std::to_string(p.getVideoHeight());
-        } else {
+        } else if (!jishi::pipeline::queryDiagnosticState(
+                       p, key, p.isPaused() ? 1 : 0, p.eofReached() ? 1 : 0, &v)) {
             return 0;  // 未知键（buf 已是空串）
         }
         const int n = (int)v.size();

@@ -63,7 +63,9 @@ int mnp_ctl_poll(MnpControl* ctl, int* event, double* arg,
 /* 状态键值（宿主写入、客户端读取；近似读快照）
  * 说明：mnp_ctl_set_state 是宿主本地快照写入接口；跨进程 IPC 的 "set <k> <v>"
  * 命令仅允许自定义键，写 pos/dur/volume/speed/paused/eof/width/height/audio_device/error
- * 等保留状态键会被拒绝（返回 ERR reserved_state），防止外部客户端伪造播放状态。
+ * 及只读诊断键 renders/drops/sync_diff_ms/queue/fps/decode_ms/render_ms/gpu_pass_ms/
+ * decode_backend/render_backend/metrics_json 等保留状态键会被拒绝（返回 ERR reserved_state），
+ * 防止外部客户端伪造播放状态。
  * set：0=成功，-1=参数无效；get：返回写入字节数，0=未知 key */
 int mnp_ctl_set_state(MnpControl* ctl, const char* key, const char* value);
 int mnp_ctl_get_state(MnpControl* ctl, const char* key, char* buf, size_t cap);

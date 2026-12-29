@@ -9,7 +9,7 @@
 //   Mbps   ← 容器码率（>0.01 才显示，缺省不占位）
 //   [tag]  ← 解码路径短标签（path_tag.h）
 //   渲染后端 ← render_backend.h 规范名（gl/d3d11/vk/sw）
-//   DROP   ← 会话累计同步丢帧（droppedFrames，不随窗口复位）
+//   DROP   ← 实例生命周期累计同步丢帧（droppedFrames，不随窗口/换台复位）
 //   SYNC   ← 最近一次同步调度余量 video_time - audio_time（毫秒，带符号）
 //   GPU    ← GPU 视频 pass 实测耗时；<0（无 timer / 非有限）显示 n/a
 

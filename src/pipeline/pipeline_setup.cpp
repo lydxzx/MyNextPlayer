@@ -834,6 +834,9 @@ void AsyncPipeline::resetRenderSessionFlags() {
     first_frame_rendered_ = false;
     ffwd_stalled_.store(false, std::memory_order_relaxed);   // 每次会话重新判：上一次停摆不替这一次作决定
     zero_presentation_.store(false, std::memory_order_relaxed);  // 上一场"0 帧播完"不污染这一场的判定
+    // 0 帧呈现判据按场求差：rendered_frames_ 是实例生命周期累计值，跨曲不复位。
+    rendered_frames_baseline_.store(rendered_frames_.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
     render_fault_reason_.clear();   // 上一场的设备故障不继承到这一场
     // 音频端点丢失/恢复调度按会话复位已随字段迁入
     // RenderLoopDriver::run() 头部。
