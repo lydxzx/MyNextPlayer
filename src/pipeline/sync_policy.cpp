@@ -392,6 +392,7 @@ bool AsyncPipeline::applySyncPolicy(AVFrame*& queued_frame, uint64_t pop_epoch,
         } else if (cls == jishi::pipeline::FrameScheduler::Action::DropOne) {
             // 落后即丢（渲染瓶颈时丢帧率自动适配，钳制 D 在容差内）
             g_dbg_drops++;
+            dropped_frames_.fetch_add(1, std::memory_order_relaxed);
             jishi::pipeline::diag::record(jishi::pipeline::diag::kVideoDropped,
                                           1, 0, -diff, audio_time, 0.0);
             video_queue_->releaseFrame(queued_frame);
@@ -611,6 +612,7 @@ bool AsyncPipeline::dropBatchBehindFrame(AVFrame*& queued_frame, double diff,
     // 批量追帧也是丢帧：诊断计数器必须覆盖这条路径，否则
     // 对打门禁只看到 DropOne，BatchDrop 的几十帧会被当成"没丢"。
     g_dbg_drops += dropped + 1;   // +1 = 触发本次追帧的当前帧
+    dropped_frames_.fetch_add(dropped + 1, std::memory_order_relaxed);
     return true;
 }
 

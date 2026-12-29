@@ -179,8 +179,14 @@ public:
     //   lastSyncDiff()   = 渲染循环最近一次用的 video_time - audio_time
     //   renderedFrames() = 真正交给渲染器呈现过的帧数（不是"弹出来的帧数"）
     // seek 后 diff 若恒等于 −落点，说明两条时钟不同纪元（画面会进入丢帧风暴、不再呈现）。
-    double lastSyncDiff() const { return last_sync_diff_.load(std::memory_order_relaxed); }
-    long long renderedFrames() const { return rendered_frames_.load(std::memory_order_relaxed); }
+    double lastSyncDiff() const override { return last_sync_diff_.load(std::memory_order_relaxed); }
+    long long renderedFrames() const override { return rendered_frames_.load(std::memory_order_relaxed); }
+    long long droppedFrames() const override { return dropped_frames_.load(std::memory_order_relaxed); }
+    int videoQueueDepth() const override;
+    double statsFps() const override;
+    double gpuVideoPassMs() const override;
+    std::string decodeBackendName() const override;
+    std::string renderBackendName() const override;
     // 音频端点丢失/默认端点变化的原位重开结果（供渲染驱动调度退避与日志）。
     struct AudioReopenOutcome {
         bool ok = false;            // 本次动作已落地（播放态设备已开或延后态已就绪）
@@ -917,6 +923,9 @@ private:
     // 渲染线程于是又按冻结时钟去 Wait/Delay，实测把 2x 供数钉在 40fps（见 ②）。
     double last_sync_audio_clock_ = -1.0;
     std::atomic<long long> rendered_frames_{0};
+    // 【只读诊断指标】同步策略 DropOne/BatchDrop 丢帧总数（与 SYNCDBG drops 同口径，
+    // 不随 SYNCDBG 的窗口计数复位）；供 IPC state drops / 诊断面板读取。
+    std::atomic<long long> dropped_frames_{0};
     // 暂停路径重绘时 last_video_frame_ 为空的次数（门禁可观测面）
     std::atomic<long long> paused_base_missing_{0};
 

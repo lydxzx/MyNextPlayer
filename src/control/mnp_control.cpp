@@ -119,7 +119,10 @@ bool isReservedStateKey(const char* key) {
     if (!key) return false;
     static const char* const kReserved[] = {
         "pos", "dur", "volume", "speed", "paused",
-        "eof", "width", "height", "audio_device", "error"};
+        "eof", "width", "height", "audio_device", "error",
+        "renders", "drops", "sync_diff_ms", "queue",
+        "fps", "decode_ms", "render_ms", "gpu_pass_ms",
+        "decode_backend", "render_backend", "metrics_json"};
     for (const char* r : kReserved) {
         if (std::strcmp(key, r) == 0) return true;
     }

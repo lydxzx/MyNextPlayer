@@ -50,6 +50,23 @@ public:
     virtual double getDuration() const = 0;
     // 【内核 API v1】片尾状态（默认 false；AsyncPipeline 覆盖）
     virtual bool eofReached() const { return false; }
+    // ---- 只读诊断指标（默认 0，兼容其他 IPipeline 实现） ----
+    // 口径与 SYNCDBG/对打门禁一致：renderedFrames=真正呈现帧数，
+    // droppedFrames=同步策略 DropOne/BatchDrop 丢帧总数，
+    // lastSyncDiff=最近一次 video_time - audio_time（秒），
+    // videoQueueDepth=当前视频帧队列深度。
+    virtual long long renderedFrames() const { return 0; }
+    virtual long long droppedFrames() const { return 0; }
+    virtual double lastSyncDiff() const { return 0.0; }
+    virtual int videoQueueDepth() const { return 0; }
+    // 结构化运行指标补充：fps / 解码耗时 / 渲染耗时 / GPU pass 耗时 / 后端名。
+    // gpuVideoPassMs 沿用三态口径：<0 无能力，0 样本未回，>0 实测毫秒。
+    virtual double statsFps() const { return 0.0; }
+    virtual double avgDecodeMs() { return 0.0; }
+    virtual double avgRenderMs() { return 0.0; }
+    virtual double gpuVideoPassMs() const { return -1.0; }
+    virtual std::string decodeBackendName() const { return std::string(); }
+    virtual std::string renderBackendName() const { return std::string(); }
 
     // ---- 字幕 ----
     virtual void toggleSubtitle(bool show) = 0;

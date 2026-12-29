@@ -221,7 +221,14 @@ LoopOutcome RenderLoopDriver::run() {
                     static const char* kStateKeys[] = {"pos", "dur", "volume",
                                                        "speed", "paused", "eof",
                                                        "audio_device",
-                                                       "width", "height"};
+                                                       "width", "height",
+                                                       "renders", "drops",
+                                                       "sync_diff_ms", "queue",
+                                                       "fps", "decode_ms",
+                                                       "render_ms", "gpu_pass_ms",
+                                                       "decode_backend",
+                                                       "render_backend",
+                                                       "metrics_json"};
                     for (const char* k : kStateKeys) {
                         std::string v = o_.controller_->queryState(k);
                         if (!v.empty()) {

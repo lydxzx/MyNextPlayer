@@ -387,7 +387,7 @@ private:
     
     // 【动静分离架构】预渲染辅助函数
     void preRenderOsdTextures();
-    SDL_Texture* renderTextToTexture(const std::string& text, int position, int temp_event_id = -1, std::vector<uint8_t>* out_pixels = nullptr, int* out_width = nullptr, int* out_height = nullptr);
+    SDL_Texture* renderTextToTexture(const std::string& text, int position, int temp_event_id = -1, std::vector<uint8_t>* out_pixels = nullptr, int* out_width = nullptr, int* out_height = nullptr, int font_px_override = 0);
     // 【OSD 图标化】音量/静音图标：字体（DejaVu Serif）没有扬声器字形
     //（U+1F507/1F50A 均缺），这里按像素直接光栅化：喇叭本体 + 音量弧线，
     // 0% 时改画 ×。双平台走同一份代码，不依赖系统 emoji 字体。

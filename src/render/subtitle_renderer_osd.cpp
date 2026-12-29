@@ -462,7 +462,7 @@ void SubtitleRenderer::preRenderOsdTextures() {
 }
 
 // 【动静分离架构】渲染文本到纹理（辅助函数）
-SDL_Texture* SubtitleRenderer::renderTextToTexture(const std::string& text, int position, int temp_event_id, std::vector<uint8_t>* out_pixels, int* out_width, int* out_height) {
+SDL_Texture* SubtitleRenderer::renderTextToTexture(const std::string& text, int position, int temp_event_id, std::vector<uint8_t>* out_pixels, int* out_width, int* out_height, int font_px_override) {
     if (!osd_track_ || !ass_renderer_) {
         return nullptr;
     }
@@ -502,7 +502,9 @@ SDL_Texture* SubtitleRenderer::renderTextToTexture(const std::string& text, int 
     const auto saved_outline_color = osd_style->OutlineColour;
     const auto saved_back_color = osd_style->BackColour;
     {
-        const int font_size = osdFontSize();
+        // font_px_override：统计行信息更长，用略小字号（仍按窗口比例）保证单行不超宽度；
+        // 其它调用点不传则沿用 osdFontSize()。
+        const int font_size = font_px_override > 0 ? font_px_override : osdFontSize();
         if (osd_style->FontSize != (double)font_size) {
             osd_style->FontSize = font_size;
         }
@@ -1182,8 +1184,12 @@ void SubtitleRenderer::renderOsdToTexture(SDL_Renderer* renderer, int video_widt
                 stats_texture_ = nullptr;
             }
             int w = 0, h = 0;
+            // 统计行含渲染后端/丢帧/同步差/GPU 耗时等更多字段：字号取 OSD 的 2/3
+            // （下限 18px），保证单行不超出顶栏宽度。
+            const int stats_font_px = std::max(18, osdFontSize() * 2 / 3);
             stats_texture_ = renderTextToTexture(stats_text_, 1, -1,
-                                                 &stats_texture_pixels_, &w, &h);
+                                                 &stats_texture_pixels_, &w, &h,
+                                                 stats_font_px);
             if (!stats_texture_pixels_.empty()) {
                 stats_width_ = w;
                 stats_height_ = h;

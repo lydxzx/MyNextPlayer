@@ -166,6 +166,11 @@ void set_build_head(const char* head) {
     snprintf(g_build_head, sizeof(g_build_head), "%s", head);
 }
 
+const char* build_head() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_build_head;
+}
+
 void record(int code, int i1, int i2, double d1, double d2, double d3) {
     ensure_started();
     Entry e{now_ms(), code, i1, i2, d1, d2, d3};

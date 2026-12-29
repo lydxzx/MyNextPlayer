@@ -52,6 +52,7 @@ extern "C" {
 #include "pipeline/firstframe_shape.h"  // 首帧停摆的形状判据（抽成纯函数，可单元测试）据
 #include "pipeline/present_count.h"     // 呈现记账的唯一口径（失败帧不许计数）
 #include "pipeline/path_tag.h"          // 顶栏解码路径标签的映射（纯函数，可单元测试）
+#include "pipeline/stats_line.h"        // 顶栏统计行文本组装（纯函数，可单元测试）
 #include "pipeline/vsync_pacer.h"       // 确定性 vsync 节拍的整数式（纯函数）
 #include "pipeline/render_loop_driver.h" // 渲染主循环驱动
 #include "pipeline/diag_ring.h"          // 【常开自诊断】环形链路记录/停摆落盘
@@ -1893,6 +1894,21 @@ double AsyncPipeline::videoFpsIntervalMs() {
 double AsyncPipeline::avgRenderMs() {
     return decode_predictor_ ? decode_predictor_->getAvgRenderTime() : 0.0;
 }
+int AsyncPipeline::videoQueueDepth() const {
+    return video_queue_ ? static_cast<int>(video_queue_->size()) : 0;
+}
+double AsyncPipeline::statsFps() const {
+    return stats_fps_.load(std::memory_order_relaxed);
+}
+double AsyncPipeline::gpuVideoPassMs() const {
+    return render_tuner_.gpuVideoPassMs();
+}
+std::string AsyncPipeline::decodeBackendName() const {
+    return std::string(jishi::core::hwBackendName(video_decoder_.getActiveHwBackend()));
+}
+std::string AsyncPipeline::renderBackendName() const {
+    return std::string(jishi::render::renderBackendCanonical(jishi::render::renderBackendEnv()));
+}
 double AsyncPipeline::avgDecodeMs() {
     return decode_predictor_ ? decode_predictor_->getAvgDecodeTime() : 0.0;
 }
@@ -2356,26 +2372,30 @@ void AsyncPipeline::notePresentedFrame() {
 
     const double dec = decode_predictor_ ? decode_predictor_->getAvgDecodeTime() : 0.0;
     const double br = demuxer_.getBitRateMbps();
-    char buf[96];
     // 「解码在 GPU」与「帧在内存」是两件事：HW·DtoH 表示硬解但每帧回拷，
     // 不是软解（真软解只有 MNP_NO_HW=1 才是 SW）。路径标签由帧自己说话，
     // 否则 h264 High 4:4:4 会一直显示 HW·… 而实际全程 CPU 在解。
     const char* path_tag = mnpPathTag(video_decoder_.isHardwareDecoding() &&
                                           video_decoder_.hwPathEngaged(),
                                       video_decoder_.getTransferMode());
-    if (br > 0.01) {
-        snprintf(buf, sizeof(buf), "FPS %4.1f DEC %4.1fms %5.1fMbps [%s]",
-                 fps, dec, br, path_tag);
-    } else {
-        snprintf(buf, sizeof(buf), "FPS %4.1f DEC %4.1fms [%s]",
-                 fps, dec, path_tag);
-    }
+    // 顶栏统计行（i 键）：除原有 FPS/DEC/码率/路径标签外，追加渲染后端、
+    // 会话累计丢帧、同步调度余量（ms）、GPU 视频 pass 耗时（ms）。
+    StatsLineInput sl;
+    sl.fps = fps;
+    sl.dec_ms = dec;
+    sl.bitrate_mbps = br;
+    sl.path_tag = path_tag;
+    sl.render_backend = jishi::render::renderBackendCanonical(jishi::render::renderBackendEnv());
+    sl.drops = dropped_frames_.load(std::memory_order_relaxed);
+    sl.sync_diff_ms = last_sync_diff_.load(std::memory_order_relaxed) * 1000.0;
+    sl.gpu_pass_ms = render_tuner_.gpuVideoPassMs();
+    const std::string stats_line = formatStatsLine(sl);
     {
         std::lock_guard<std::mutex> lk(stats_text_mu_);
-        last_stats_text_ = buf;
+        last_stats_text_ = stats_line;
     }
     if (stats_enabled_.load(std::memory_order_relaxed)) {
-        subtitle_renderer_.setStatsText(buf);
+        subtitle_renderer_.setStatsText(stats_line);
     }
     // 把 OSD 上的 FPS/DEC 同步进日志（debug 级）：一眼区分「跌到十几帧」
     // 是解码慢、还是队列空/同步等待吃掉了节拍。

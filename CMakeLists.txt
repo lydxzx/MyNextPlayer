@@ -455,6 +455,10 @@ foreach(_t ${MNP_PLAYER_TARGETS})
     target_compile_definitions(${_t} PRIVATE
         MNP_BUILD_HEAD="${_mnp_build_head}")
 endforeach()
+# player_core（含 IPC diag 报告）与独立的 mnp_control 共享库也注入构建标识；
+# 不把 diag_ring.cpp 拖进 mnp_control，保持控制库无播放器内核依赖。
+target_compile_definitions(player_core PRIVATE MNP_BUILD_HEAD="${_mnp_build_head}")
+target_compile_definitions(mnp_control PRIVATE MNP_BUILD_HEAD="${_mnp_build_head}")
 # SDK 库也带构建标识：宿主 strings 查 "head=<hash>" 就能确认加载的是哪份
 # libmnp（SDK 交付物跨机分发，光看 player 的启动行不够）。
 target_compile_definitions(libmnp PRIVATE
@@ -885,6 +889,32 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_controller_null_pipeline.cpp")
     mnp_add_test(test_controller_null_pipeline engine tests/test_controller_null_pipeline.cpp
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_controller_null_pipeline ${MNP_SUBTITLE_DEPS})
+endif()
+
+# 只读诊断指标状态键（renders/drops/sync_diff_ms/queue/fps/后端/耗时/JSON；engine 链 player_core）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_metrics_state.cpp")
+    mnp_add_test(test_metrics_state engine tests/test_metrics_state.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_metrics_state ${MNP_SUBTITLE_DEPS})
+endif()
+# 诊断状态键保留集（IPC 外部 set 拒绝伪造；logic 链 mnp_control）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_metrics_protocol.cpp")
+    mnp_add_test(test_metrics_protocol logic tests/test_metrics_protocol.cpp
+        src/control/mnp_control.cpp src/core/plugin/command_bus.cpp)
+endif()
+# 播放诊断仪·顶栏统计行文本格式（纯头 pipeline/stats_line.h；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stats_line.cpp")
+    mnp_add_test(test_stats_line logic tests/test_stats_line.cpp)
+endif()
+# 播放诊断仪·脱敏诊断报告（diag JSON + 脱敏/解析边界 + IPC `diag` 往返；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diag_report.cpp")
+    mnp_add_test(test_diag_report logic tests/test_diag_report.cpp
+        src/control/mnp_ipc.cpp src/control/mnp_player.cpp
+        src/control/mnp_control.cpp src/core/plugin/command_bus.cpp
+        src/pipeline/diag_ring.cpp)
+    if(WIN32)
+        target_link_libraries(test_diag_report ws2_32)
+    endif()
 endif()
 
 # PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）

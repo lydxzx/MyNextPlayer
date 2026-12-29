@@ -25,6 +25,8 @@ enum DiagCode {
 };
 
 void set_build_head(const char* head);
+// 读取当前进程构建 head（未注入时为 "unknown"）；指针指向静态缓冲、无需释放。
+const char* build_head();
 void record(int code, int i1, int i2, double d1, double d2, double d3);
 
 // 状态快照（供看门狗与落盘判词）

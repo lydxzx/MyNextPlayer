@@ -28,7 +28,7 @@
 | `MNP_LOG_FILE` | 文件路径；默认未设置=播放器写默认 `jishi_player.log`（只写当前级别放行的行），测试/工具不写 | 显式设置时把**所有级别（含 debug）**追加写入该文件，CMD 仍按级别安静；文件批量刷盘（约 200ms/64KB，Warn/Error 立即刷），不再逐行同步 flush |
 | `MNP_FFMPEG_LOG` | `error` / `warning` / `info` / `debug`；默认 `error` | 覆盖 FFmpeg 库日志级别；debug 模式默认 `info` |
 | `MNP_OSD` | `0` / `1`；默认 `1`（正常 OSD） | **诊断用**：`0` 关闭 OSD 合成，只用于纯视频比色；不是用户功能开关 |
-| `MNP_STATS` | `0` / `1`；默认 `0`（隐藏） | 顶栏 FPS/码率统计：默认不显示；`1` 启动即显示。运行期按 `i` 键显示/隐藏（同 mpv 按需查看，统计打开时换台保持） |
+| `MNP_STATS` | `0` / `1`；默认 `0`（隐藏） | 顶栏播放诊断统计行：默认不显示；`1` 启动即显示。运行期按 `i` 键显示/隐藏（同 mpv 按需查看，统计打开时换台保持）。单行内容依次为 `FPS / DEC 解码耗时 / 码率 Mbps（>0.01 才显示） / [解码路径标签] / 渲染后端名(d3d11·gl·vk·sw) / DROP 会话累计丢帧 / SYNC 最近同步调度余量(带符号 ms) / GPU 视频 pass 耗时(ms，无 timer 显示 n/a)`；因字段变长，统计行字号取 OSD 字号的 2/3（下限 18px）以保证单行不超顶栏宽度。逐字段口径与 IPC `diag` 诊断报告一致（见 [API_GUIDE §2.6](API_GUIDE.md)） |
 | `MNP_CONTROLBAR` | `0` / `1`；默认 `1` | `0` 关闭原生控制条（底部叠加层：播放/进度/音量/全屏）；嵌入宿主自绘 UI 时用。关闭后控制条位图与鼠标/键盘命中全部停用，画面不再有任何进度条（原 P3.4 底部细进度条已删除，见下方自绘 UI 说明） |
 | `MNP_PREVIEW` | `0` / `1`；默认 `1` | `0` 关闭拖动进度条时的预览缩略图（独立解码线程；网络源自动禁用） |
 | `MNP_VIEW_MODE` | `0`=适应 / `1`=填充 / `2`=拉伸；默认配置值/0 | 覆盖配置文件里的画面模式（门禁/宿主可钉档） |
@@ -134,7 +134,7 @@
 
 关闭内置控制栏后，宿主自己查询状态并绘制。可用查询：
 
-- `mnp_ctl_get_state()`（进程内 / IPC `state <key>`）：`pos` / `dur` / `volume` / `speed` / `paused` / `eof` / `audio_device` / `width` / `height`；`dur=0` 表示直播/未知，不要画比例（见 [API_GUIDE §7.2](API_GUIDE.md)）。
+- `mnp_ctl_get_state()`（进程内 / IPC `state <key>`）：`pos` / `dur` / `volume` / `speed` / `paused` / `eof` / `audio_device` / `width` / `height`，以及只读诊断指标 `renders` / `drops` / `sync_diff_ms` / `queue` / `fps` / `decode_ms` / `render_ms` / `gpu_pass_ms` / `decode_backend` / `render_backend` / `metrics_json`（见 [API_GUIDE §2.2](API_GUIDE.md)）；`dur=0` 表示直播/未知，不要画比例（见 [API_GUIDE §7.2](API_GUIDE.md)）。
 - 交互仍走 `mnp_ctl_command()` / IPC 命令：`play` / `pause` / `toggle` / `seek <秒>` / `seek_by <秒>` / `volume <0..150>` / `speed <0.25..4>` 等（全表见 [API_GUIDE §2.1](API_GUIDE.md)）。
 - 嵌入式引擎另有 `mnp_render_query_state()`（`pos`/`dur`/`paused`/`eof`/`frame_ready`/`volume`/`speed`/`width`/`height`），直读管线，不受快照写入节流影响；其中 `frame_ready` 是宿主起播就绪的判据（有视频流时表示已有可画的第一帧，纯音频恒为 1）。
 

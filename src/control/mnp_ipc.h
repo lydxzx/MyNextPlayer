@@ -13,6 +13,8 @@
 //   <command text>        → "OK" | "ERR <reason>"
 //   state <key>           → "<value>" | "ERR unknown"
 //   set <key> <value>     → "OK"
+//   diag                  → 单行 JSON 脱敏诊断报告（版本/构建/后端/fps/丢帧/队列/
+//                           音画差/GPU 耗时/RSS；不含任何路径明文）
 //   poll                  → "EVENT <type> <arg> <str>" | "NONE"
 // 安全：TCP 仅绑定 127.0.0.1；Unix socket 文件权限收紧为 0600（仅属主可连）。
 // 默认不启用（需 MNP_IPC_PORT / MNP_IPC_SOCK）。

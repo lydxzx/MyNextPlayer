@@ -475,7 +475,10 @@ const char* PluginManager::apiQueryTrampoline(void* ud, const char* key,
     // 只有未知键才返回 NULL（与 mnp_plugin.h “未知 key 返回 NULL”一致）。
     static const char* const kKnownQueryKeys[] = {
         "pos", "dur", "volume", "speed", "paused", "eof",
-        "audio_device", "width", "height"
+        "audio_device", "width", "height",
+        "renders", "drops", "sync_diff_ms", "queue",
+        "fps", "decode_ms", "render_ms", "gpu_pass_ms",
+        "decode_backend", "render_backend", "metrics_json"
     };
     bool known = false;
     for (const char* k : kKnownQueryKeys) {

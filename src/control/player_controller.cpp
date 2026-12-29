@@ -779,9 +779,66 @@ std::string PlayerController::queryState(const std::string& key) {
     if (key == "eof") return pipeline_->eofReached() ? "1" : "0";
     if (key == "audio_device") return pipeline_->currentAudioDevice();
     // 【嵌入式前端·窗口自适应】视频原始尺寸导出
-    //（QueryState 键集见 async_pipeline.cpp 的 kStateKeys，两处需同步）
+    //（QueryState 键集见 render_loop_driver.cpp 的 kStateKeys，两处需同步；
+    //  IPC 经 AsyncPipeline::stateProviderThunk 直连本函数）
     if (key == "width") return std::to_string(pipeline_->getVideoWidth());
     if (key == "height") return std::to_string(pipeline_->getVideoHeight());
+    // 【诊断指标】只读实时快照（与 SYNCDBG/对打门禁同口径，不写日志、不配额
+    // 外落盘）：renders/drops 为会话累计值，sync_diff_ms 为最近帧调度余量，
+    // queue 为当前视频帧队列深度；fps/decode_ms/render_ms/gpu_pass_ms 与
+    // decode_backend/render_backend 构成结构化运行指标。供 IPC state <key> 与嵌入宿主查询。
+    if (key == "renders") return std::to_string(pipeline_->renderedFrames());
+    if (key == "drops") return std::to_string(pipeline_->droppedFrames());
+    if (key == "sync_diff_ms") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", pipeline_->lastSyncDiff() * 1000.0);
+        return std::string(buf);
+    }
+    if (key == "queue") return std::to_string(pipeline_->videoQueueDepth());
+    if (key == "fps") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.2f", pipeline_->statsFps());
+        return std::string(buf);
+    }
+    if (key == "decode_ms") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", pipeline_->avgDecodeMs());
+        return std::string(buf);
+    }
+    if (key == "render_ms") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", pipeline_->avgRenderMs());
+        return std::string(buf);
+    }
+    if (key == "gpu_pass_ms") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", pipeline_->gpuVideoPassMs());
+        return std::string(buf);
+    }
+    if (key == "decode_backend") return pipeline_->decodeBackendName();
+    if (key == "render_backend") return pipeline_->renderBackendName();
+    if (key == "metrics_json") {
+        const double fps = pipeline_->statsFps();
+        const double dec = pipeline_->avgDecodeMs();
+        const double ren = pipeline_->avgRenderMs();
+        const double gpu = pipeline_->gpuVideoPassMs();
+        const std::string dec_b = pipeline_->decodeBackendName();
+        const std::string ren_b = pipeline_->renderBackendName();
+        char buf[768];
+        snprintf(buf, sizeof(buf),
+                 "{\"renders\":%lld,\"drops\":%lld,\"fps\":%.2f,\"queue\":%d,"
+                 "\"sync_diff_ms\":%.3f,\"decode_ms\":%.3f,\"render_ms\":%.3f,"
+                 "\"gpu_pass_ms\":%.3f,\"decode_backend\":\"%s\","
+                 "\"render_backend\":\"%s\",\"width\":%d,\"height\":%d,"
+                 "\"paused\":%d,\"eof\":%d}",
+                 pipeline_->renderedFrames(), pipeline_->droppedFrames(), fps,
+                 pipeline_->videoQueueDepth(), pipeline_->lastSyncDiff() * 1000.0,
+                 dec, ren, gpu, dec_b.c_str(), ren_b.c_str(),
+                 pipeline_->getVideoWidth(), pipeline_->getVideoHeight(),
+                 (getState() == PlaybackState::PAUSED) ? 1 : 0,
+                 pipeline_->eofReached() ? 1 : 0);
+        return std::string(buf);
+    }
     return std::string();
 }
 

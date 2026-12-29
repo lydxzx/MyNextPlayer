@@ -33,6 +33,7 @@ extern "C" {
 }
 
 #include "util/log.h"
+#include "control/diag_report.h"
 
 namespace jishi {
 namespace control {
@@ -352,11 +353,55 @@ bool IpcServer::flushClient(int fd) {
     return false;
 }
 
+namespace {
+
+// 从状态提供者/快照读一个键的文本；未知键返回空串。
+std::string diagQueryState(const char* key) {
+    char buf[256];
+    const int n = mnp_ctl_get_state(mnp_ctl_default(), key, buf, sizeof(buf));
+    return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string();
+}
+
+// 脱敏诊断报告（IPC `diag`）：只拼白名单字段，不含任何路径/URL/媒体名。
+std::string buildDiagReportLine() {
+    DiagReport r;
+    r.version = diagAppVersion();
+    r.build = diagBuildHead();
+#if defined(_WIN32)
+    r.platform = "windows";
+#elif defined(__linux__)
+    r.platform = "linux";
+#else
+    r.platform = "other";
+#endif
+    r.rss_mb = diagProcessRssMb();
+    r.renders = diagParseInt(diagQueryState("renders"), -1);
+    r.drops = diagParseInt(diagQueryState("drops"), -1);
+    r.fps = diagParseDouble(diagQueryState("fps"), -1.0);
+    r.queue = static_cast<int>(diagParseInt(diagQueryState("queue"), -1));
+    r.sync_diff_ms = diagParseDouble(diagQueryState("sync_diff_ms"), -1.0);
+    r.decode_ms = diagParseDouble(diagQueryState("decode_ms"), -1.0);
+    r.render_ms = diagParseDouble(diagQueryState("render_ms"), -1.0);
+    r.gpu_pass_ms = diagParseDouble(diagQueryState("gpu_pass_ms"), -1.0);
+    r.decode_backend = diagQueryState("decode_backend");
+    r.render_backend = diagQueryState("render_backend");
+    r.width = static_cast<int>(diagParseInt(diagQueryState("width"), 0));
+    r.height = static_cast<int>(diagParseInt(diagQueryState("height"), 0));
+    r.paused = diagQueryState("paused") == "1" ? 1 : 0;
+    r.eof = diagQueryState("eof") == "1" ? 1 : 0;
+    return diagReportJson(r);
+}
+
+}  // namespace
+
 std::string IpcServer::handleLine(const std::string& line) {
     if (line.empty()) return "ERR empty";
+    if (line == "diag") {
+        return buildDiagReportLine();
+    }
     if (line.rfind("state ", 0) == 0) {
         std::string key = line.substr(6);
-        char buf[256];
+        char buf[1024];
         int n = mnp_ctl_get_state(mnp_ctl_default(), key.c_str(), buf, sizeof(buf));
         // 提供者路径可能不写结尾 0：按返回长度构造，不靠 NUL 结束符读
         return n > 0 ? std::string(buf, static_cast<size_t>(n)) : "ERR unknown";

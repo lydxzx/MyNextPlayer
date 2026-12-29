@@ -219,6 +219,19 @@ state <key>
 | `audio_device` | 字符串 | 实际音频设备名；空 = 默认 |
 | `width` | 像素 | 视频源宽；0 = 未知 |
 | `height` | 像素 | 视频源高；0 = 未知 |
+| `renders` | 整数 | 会话累计实际送显成功帧数（不随统计窗口复位；headless 无送显恒为 0） |
+| `drops` | 整数 | 会话累计同步丢帧数（DropOne/BatchDrop，不随 SYNCDBG 窗口复位） |
+| `sync_diff_ms` | 毫秒 | 最近一次同步调度余量 `video_time - audio_time`（三位小数） |
+| `queue` | 整数 | 当前视频帧队列深度 |
+| `fps` | 小数 | 最近统计窗口实际上屏帧率（两位小数） |
+| `decode_ms` | 毫秒 | 解码平均耗时（三位小数） |
+| `render_ms` | 毫秒 | 渲染整圈平均耗时（三位小数） |
+| `gpu_pass_ms` | 毫秒 | GPU 视频 pass 实测耗时（三位小数；`<0` 无 GPU timer 能力，`0` 样本未回，`>0` 实测） |
+| `decode_backend` | 字符串 | 实际解码后端（`SOFTWARE`/`D3D11VA`/`CUDA`/`VAAPI`/`VULKAN` 等） |
+| `render_backend` | 字符串 | 规范渲染后端名（`gl`/`d3d11`/`vk`/`sw`） |
+| `metrics_json` | JSON | 上述结构化指标的单键 JSON 快照（含 `renders/drops/fps/queue/sync_diff_ms/decode_ms/render_ms/gpu_pass_ms/decode_backend/render_backend/width/height/paused/eof`） |
+
+后 11 项是只读诊断指标，直接从管线状态/原子计数读取（`queue` 读取队列深度时加锁），不写日志文件，可用于播放监控、自动化基准或嵌入宿主诊断面板；`renders`/`drops` 会随管线会话继续累加，基准脚本应取窗口前后差值而不是绝对零值。需要一次取全量结构化指标时直接查询 `metrics_json`，无需解析日志文本。
 
 读取的是即时快照（宿主把状态查询直连管线），不是 500ms 轮询缓存；但高频轮询仍建议 100–200ms 一次。
 
@@ -277,6 +290,46 @@ set <key> <value>
 ```
 
 这是宿主写入状态快照的通道（主要给宿主/插件用）。普通控制客户端**不要**用它模拟播放状态；暂停请用 `pause`，seek 请用 `seek`。
+
+### 2.6 脱敏诊断报告 `diag`
+
+```
+diag
+```
+
+无需参数，返回**单行 JSON**（保证以 `{` 开头、`}` 结尾，无换行），适合直接粘给他人排障或喂给自动化脚本。
+
+```json
+{"schema":1,"version":"1.0","build":"f58429f","platform":"windows","rss_mb":123.4,"renders":12345,"drops":3,"fps":29.97,"queue":4,"sync_diff_ms":-3.250,"decode_ms":0.512,"render_ms":0.800,"gpu_pass_ms":2.250,"decode_backend":"d3d11va","render_backend":"d3d11","width":3840,"height":2160,"paused":1,"eof":0}
+```
+
+| 字段 | 类型 | 来源 / 口径 |
+|---|---|---|
+| `schema` | 整数 | 固定 `1`（随字段增减升级） |
+| `version` | 字符串 | 客户端 API 版本（`MNP_CLIENT_API_MAJOR.MINOR`） |
+| `build` | 字符串 | 进程构建 head（`git rev-parse --short HEAD`，未注入时为 `unknown`） |
+| `platform` | 字符串 | `windows` / `linux` / `other` |
+| `rss_mb` | 小数(1位) | 本进程常驻工作集大小（MB；Windows 为 WorkingSetSize，与日志 MEM 同口径）；取不到为 `-1.0` |
+| `renders` | 整数 | 同 `state renders`；不可用 `-1` |
+| `drops` | 整数 | 同 `state drops`（会话累计同步丢帧）；不可用 `-1` |
+| `fps` | 小数(2位) | 同 `state fps`；不可用 `-1.00` |
+| `queue` | 整数 | 同 `state queue`；不可用 `-1` |
+| `sync_diff_ms` | 小数(3位) | 同 `state sync_diff_ms`；不可用 `-1.000` |
+| `decode_ms` | 小数(3位) | 同 `state decode_ms`；不可用 `-1.000` |
+| `render_ms` | 小数(3位) | 同 `state render_ms`；不可用 `-1.000` |
+| `gpu_pass_ms` | 小数(3位) | 同 `state gpu_pass_ms`（`<0` 无 GPU timer，`0` 样本未回）；不可用 `-1.000` |
+| `decode_backend` | 字符串 | 同 `state decode_backend`，经过 token 脱敏；不可用 `unknown` |
+| `render_backend` | 字符串 | 同 `state render_backend`，经过 token 脱敏；不可用 `unknown` |
+| `width` / `height` | 整数 | 同 `state width` / `height`；不可用 `0` |
+| `paused` / `eof` | `0`/`1` | 同 `state paused` / `eof` |
+
+**脱敏与隐私（硬约束）**：
+
+- 报告**只由上述白名单字段组成**，不包含文件路径、URL、媒体名、播放列表、音频设备全名、用户名等任何用户数据；
+- 所有字符串字段（`version`/`build`/`platform`/`decode_backend`/`render_backend`）只允许 `[A-Za-z0-9._+-]`，出现任何其它字符（路径分隔符、空格、中文等）**整串替换为 `redacted`**；空串为 `unknown`；
+- 数值项解析失败或非有限（`nan`/`inf`）一律回落到 `-1`，不会把 `nan`/`inf` 写进 JSON；
+- provider 不可用（例如嵌入宿主尚未接管、或未开始播放）时仍返回合法 JSON，各指标为 `-1`/`unknown`/`0`；
+- 与 `state metrics_json` 的区别：`diag` 额外带 `version`/`build`/`platform`/`rss_mb` 并经 token 脱敏、字段顺序/格式固定，作为**对外分享用的诊断快照**；`metrics_json` 更接近原始键值、不做脱敏，属于本机内部/可信调用方口径。
 
 ---
 
