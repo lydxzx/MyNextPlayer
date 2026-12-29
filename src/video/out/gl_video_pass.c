@@ -176,6 +176,13 @@ static int gl_ensure_hscale(GlRendererPriv* priv, int w, int h) {
 static int gl_ensure_burn_fb(GlRendererPriv* priv, int w, int h) {
     if (w <= 0 || h <= 0) return 0;
     if (priv->burn_fb_ && priv->burn_w_ == w && priv->burn_h_ == h) return 1;
+    // 与 gl_ensure_probe_fb 同口径：本函数可能由烧机调用点调用，随后还要继续
+    // 使用视频 pass 的 FBO/纹理绑定；创建失败分支也不能把绑定留在 burn/默认目标。
+    GLint prev_unit = GL_TEXTURE0, prev_tex = 0, prev_fb = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_unit);
+    glActiveTexture(GL_TEXTURE7);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
     if (priv->burn_fb_) {
         glDeleteFramebuffers(1, &priv->burn_fb_);
         priv->burn_fb_ = 0;
@@ -193,13 +200,17 @@ static int gl_ensure_burn_fb(GlRendererPriv* priv, int w, int h) {
     glBindFramebuffer(GL_FRAMEBUFFER, priv->burn_fb_);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                            priv->burn_tex_, 0);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    const int ok =
+        glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    glActiveTexture((GLenum)prev_unit);
+    if (!ok) {
         MNP_LOGW_ERR("GL", "gl.fbo_incomplete target=burn_diag action=skip_burn");
         glDeleteFramebuffers(1, &priv->burn_fb_);
         glDeleteTextures(1, &priv->burn_tex_);
         priv->burn_fb_ = 0;
         priv->burn_tex_ = 0;
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
         return 0;
     }
     priv->burn_w_ = w;
@@ -741,14 +752,16 @@ int gl_render(void* ctx, int x, int y, int w, int h) {
     }
 
         glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
-        if (burn > 1 && gl_ensure_burn_fb(priv, target_w, target_h)) {
+        if (burn > 1) {
             GLint prev_fb = 0;
             glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
-            glBindFramebuffer(GL_FRAMEBUFFER, priv->burn_fb_);
-            glViewport(0, 0, priv->burn_w_, priv->burn_h_);
-            for (int i = 1; i < burn; i++) glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
-            glViewport(0, 0, target_w, target_h);
-            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
+            if (gl_ensure_burn_fb(priv, target_w, target_h)) {
+                glBindFramebuffer(GL_FRAMEBUFFER, priv->burn_fb_);
+                glViewport(0, 0, priv->burn_w_, priv->burn_h_);
+                for (int i = 1; i < burn; i++) glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+                glViewport(0, 0, target_w, target_h);
+                glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
+            }
         }
         if (dq) video_pass_query_end(priv);            // 只有关了才 End
         video_pass_query_collect(priv);                // 每帧都试回收（与 dq 无关）

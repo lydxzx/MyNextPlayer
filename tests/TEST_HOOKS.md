@@ -27,7 +27,7 @@
 | `MNP_FAKE_GL_TEX_ALLOC_FAIL` | 非 0 | 强制字幕纹理数组 calloc 返 NULL，覆盖字幕纹理分配失败回收 | `src/video/out/gl_renderer.c:1414` | 挂账：headless ctest 不可达（需 GL 上下文）；替代取证=真播放器 `--backend gl` 带 env 跑 |
 | `MNP_FAKE_OSD_ALLOC_FAIL` | 非 0 | 伪造 OSD 位图双缓冲池 malloc 失败（第一块置空），覆盖失败分支新块回收与旧池保留 | `src/render/subtitle_renderer_osd.cpp:791` | ctest `test_osd_pool_alloc_fail`（engine，ENV 注入；存活块计数对称取证） |
 | `MNP_FAKE_CONVBUF_ALLOC_FAIL` | 非 0 | 伪造转换帧 `av_frame_get_buffer` 失败，覆盖 conv 帧缓冲分配失败回收（`av_frame_free`） | `src/render/renderer.cpp:558` | 挂账：headless ctest 不可达（需活 GL 上下文 + 已 init 的 Renderer + 非直通 CPU 帧）；替代取证=真播放器跑 422/444 帧带 env 观察 `conv.buffer_alloc_failed` |
-| `MNP_FAKE_GL_LOST` | 非 0 | 第 10 次 render 伪造 `GL_CONTEXT_LOST` | `src/video/out/gl_video_pass.c:571` | `bench/verify_gl_lost_win.sh`；`bench/ci_gate_win.sh` |
+| `MNP_FAKE_GL_LOST` | 非 0 | 第 10 次 render 伪造 `GL_CONTEXT_LOST` | `src/video/out/gl_video_pass.c:582` | `bench/verify_gl_lost_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_FAKE_PKT_ALLOC_FAIL` | 非 0 | 模拟 `AVPacket` 分配失败（OOM 路径） | `src/pipeline/pipeline_setup.cpp:94` | `bench/verify_oom_path_win.sh`；`bench/ci_gate_win.sh` |
 | `MNP_FAKE_DEC_ALLOC_FAIL` | 非 0 | 强制 `avcodec_alloc_context3` 返 NULL（HW 设备上下文已持有 / SW 纯解两条路径同钩），覆盖 context 未建的回收 | `src/core/decoder/decoder.cpp:676`（HW）、`:851`（SW） | ctest `test_decoder_alloc_fail`（engine，SW 段覆盖；HW 段挂账：headless 不可达，需真实 hwdevice） |
 | `MNP_FAKE_DEC_OPEN_FAIL` | 非 0 | 强制 `avcodec_open2` 返 `AVERROR(ENOMEM)`，覆盖 context 已分配的半程回收（free context；HW 路径同时 unref 设备上下文） | `src/core/decoder/decoder.cpp:718`（HW）、`:887`（SW） | ctest `test_decoder_alloc_fail`（engine，SW 段覆盖；HW 段挂账：headless 不可达） |
@@ -35,8 +35,8 @@
 | `MNP_FAKE_ADEC_OPEN_FAIL` | 非 0 | 强制音频 `avcodec_open2` 返 `AVERROR(ENOMEM)`，覆盖音频 context 已分配的回收 | `src/core/audio/AudioDecoder.cpp:64` | ctest `test_decoder_alloc_fail`（engine） |
 | `MNP_INJECT_RENDER_FAIL` | 非 0 | `render()` 恒回报"没上屏"（EOF/收尾路径） | `src/render/renderer.cpp:88` | `bench/verify_eof_teardown.sh` |
 | `MNP_IO_PARK_MS` | 毫秒；默认 2000 | seek 前 IO worker 停车握手超时注入（确定性命中 abandon 分支） | `src/pipeline/demux_supply.cpp:873` | `bench/verify_ioworker_slow_win.sh`；`bench/ci_gate_win.sh` |
-| `MNP_NO_CONFIG_SAVE` | 非 0 | 不写用户配置（防 e2e 的 2x/0.5x 污染下一条真实播放）；同时挡住宿主 `recordHistory` 与媒体层 `mnp_media_history_set` 的历史落盘（后者只更内存） | `src/pipeline/playback_lifecycle.cpp:24`、`src/main.cpp:314`、`src/media/mnp_media.cpp:865` | 全部 ctest（`ctest_win.sh` / `ctest_linux.sh` 统一设置） |
-| `MNP_FILL_BURN` | 帧数 N | 重复遍历到离屏 FBO 制造填充压力 | `src/video/out/gl_video_pass.c:685` | P4.1 填充门禁（`bench/verify_p4_1*.sh`） |
+| `MNP_NO_CONFIG_SAVE` | 非 0 | 不写用户配置（防 e2e 的 2x/0.5x 污染下一条真实播放）；同时挡住宿主 `recordHistory` 与媒体层 `mnp_media_history_set`/`clear` 的历史落盘（后者只更内存，不删真实历史文件） | `src/pipeline/playback_lifecycle.cpp:24`、`src/main.cpp:327`、`src/media/mnp_media.cpp:1112,1147` | 全部 ctest（`ctest_win.sh` / `ctest_linux.sh` 统一设置） |
+| `MNP_FILL_BURN` | 帧数 N | 重复遍历到离屏 FBO 制造填充压力 | `src/video/out/gl_video_pass.c:696` | P4.1 填充门禁（`bench/verify_p4_1*.sh`） |
 | `MNP_DUMP_FRAME` | 帧序号 N | 把第 N 个渲染帧写为 PPM | `src/render/renderer.cpp:179`、`:831` | 像素比色/后端平价门禁 |
 | `MNP_DUMP_PTS` | 相对媒体秒 T | 把首个 `rel>=T` 的帧写为 PPM | `src/render/renderer.cpp:182`、`:833` | 跨后端同帧比色门禁 |
 | `MNP_FIXED_WINDOW` | 非 0 | 创建不可缩放窗口（dump 尺寸稳定） | `src/render/renderer.cpp:160` | 像素门禁（固定窗口尺寸） |

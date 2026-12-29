@@ -1142,6 +1142,9 @@ int mnp_media_history_clear(MnpMediaHistory* h) {
             im->disk_dirty = true;
             ++im->seq;
         }
+        // 与 set 同口径：测试/门禁进程禁止删除真实用户历史文件（MNP_NO_CONFIG_SAVE），
+        // 内存态已更新（get 归空、seq 前进防旧 set 复活），这里只跳过落盘。
+        if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
         // clear 也走 io_mu 串行落盘队列：不会被并发旧 set 快照“复活”到磁盘。
         return persistHistoryLatest(im);
 

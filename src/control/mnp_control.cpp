@@ -390,7 +390,12 @@ int mnp_ctl_get_state(MnpControl* ctl, const char* key, char* buf, size_t cap) {
         if (fn) {
             const int n = fn(user, key, buf, cap);
             if (n > 0) {
-                return n;
+                // 与 readStateBatch 同口径：C ABI provider 允许只写 n 字节不写
+                // '\0'，这里按返回长度补终止符并把返回值钳到实际写入长度，
+                // 防止调用方 atof/printf 越界读到 buf 上残留字节。
+                const size_t len = (size_t)n < cap ? (size_t)n : cap - 1;
+                buf[len] = '\0';
+                return (int)len;
             }
         }
         std::lock_guard<std::mutex> lk(im->mu);

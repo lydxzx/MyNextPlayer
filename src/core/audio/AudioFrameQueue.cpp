@@ -253,8 +253,8 @@ bool AudioFrameQueue::dropBefore(double target_pts, double* first_kept_pts) {
         if (c.start + c.bytes <= horizon) {
             continue;  // 已被消费/丢弃
         }
-        if (c.pts < target_pts) {
-            continue;  // 落点之前（含未知 PTS）：随前缀一起丢
+        if (!(c.pts == c.pts) || c.pts < target_pts) {
+            continue;  // 落点之前（含未知 PTS/NaN）：随前缀一起丢
         }
         // 首个保留块：把丢弃水位抬到它的起点，后缀原样留给消费线程。
         const uint64_t mark = (c.start > horizon) ? c.start : horizon;

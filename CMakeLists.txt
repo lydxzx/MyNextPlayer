@@ -966,6 +966,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_osd_null_ctx.cpp")
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_gl_osd_null_ctx ${MNP_SUBTITLE_DEPS})
 endif()
+# GL 填充烧机诊断：gl_ensure_burn_fb 必须保存/恢复 FBO/纹理绑定，调用点先取 prev_fb
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_burn_fb_guard.cpp")
+    mnp_add_test(test_gl_burn_fb_guard logic tests/test_gl_burn_fb_guard.cpp)
+endif()
+# AudioFrameQueue::dropBefore 必须把 NaN PTS 块随前缀丢弃，不得写入 first_kept_pts
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_drop_nan.cpp")
+    mnp_add_test(test_audio_drop_nan logic tests/test_audio_drop_nan.cpp
+        src/core/audio/AudioFrameQueue.cpp)
+endif()
 # 同名外挂字幕自动探测：UTF-8 中文路径走 openCFileUtf8
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_subtitle_autodetect.cpp")
     mnp_add_test(test_subtitle_autodetect logic tests/test_subtitle_autodetect.cpp)
@@ -980,6 +989,17 @@ endif()
 if(NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pulse_backend_concurrency.cpp")
     mnp_add_test(test_pulse_backend_concurrency logic tests/test_pulse_backend_concurrency.cpp
         src/core/audio/PulseAudioBackend.cpp)
+endif()
+# 媒体历史 clear 受 MNP_NO_CONFIG_SAVE 门控：禁止测试删除真实用户历史文件
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_history_nosave.cpp")
+    mnp_add_test(test_media_history_nosave logic tests/test_media_history_nosave.cpp
+        src/media/mnp_media.cpp)
+    mnp_test_env(test_media_history_nosave "MNP_TEST_STATE_DIR=${CMAKE_BINARY_DIR}")
+endif()
+# 控制层 mnp_ctl_get_state provider 路径 NUL 终止/cap 钳制（与 readStateBatch 对齐）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ctl_provider_nul.cpp")
+    mnp_add_test(test_ctl_provider_nul logic tests/test_ctl_provider_nul.cpp
+        src/control/mnp_control.cpp src/core/plugin/command_bus.cpp)
 endif()
 # 字幕颜色解析纯函数（纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_subtitle_color.cpp")
