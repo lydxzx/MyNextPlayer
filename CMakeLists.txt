@@ -951,6 +951,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_deinterlace_blend.cpp")
     target_sources(test_deinterlace_blend PRIVATE ${CMAKE_SOURCE_DIR}/src/subtitle/osd_manager.cpp)
     target_link_libraries(test_deinterlace_blend ${MNP_SUBTITLE_DEPS})
 endif()
+# Vulkan 交换链截图用途静态断言：初始创建/重建均须含 TRANSFER_SRC_BIT
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_swapchain_usage.cpp")
+    mnp_add_test(test_vk_swapchain_usage logic tests/test_vk_swapchain_usage.cpp)
+endif()
+# GLSL 权重和除法守卫：sampleYLuma/sampleChroma 必须 max(...,1e-6)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_shader_weight_guard.cpp")
+    mnp_add_test(test_gl_shader_weight_guard logic tests/test_gl_shader_weight_guard.cpp
+        src/video/out/gl_shader_sources.c)
+endif()
+# gl_render_osd 空指针防御：直接以 NULL ctx 调用不得崩
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_osd_null_ctx.cpp")
+    mnp_add_test(test_gl_osd_null_ctx engine tests/test_gl_osd_null_ctx.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_gl_osd_null_ctx ${MNP_SUBTITLE_DEPS})
+endif()
 # 字幕颜色解析纯函数（纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_subtitle_color.cpp")
     mnp_add_test(test_subtitle_color logic tests/test_subtitle_color.cpp)

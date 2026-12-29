@@ -542,7 +542,8 @@ void gl_render_osd(void* ctx, unsigned char* osd_bitmap_data, int bitmap_width, 
     
     // 存活判据改用 OSD 程序本身：三平面程序已惰性编译，硬解片源下
     // priv->shader_program 可能永远是 0，用它当门会把 OSD 整个关掉
-    if (!osd_bitmap_data || !priv->osd_shader_program || bitmap_width <= 0 || bitmap_height <= 0) {
+    if (!priv || !osd_bitmap_data || !priv->osd_shader_program ||
+        bitmap_width <= 0 || bitmap_height <= 0) {
         if (entry_count <= 5 && mnp_log_debug_c()) {
             MNP_LOGD_OUT("OSD", "osd.skip bitmap=%p shader=%u w=%d h=%d",
                          (void*)osd_bitmap_data,

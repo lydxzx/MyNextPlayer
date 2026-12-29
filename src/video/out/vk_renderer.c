@@ -621,7 +621,8 @@ static int vk_recreate_swapchain(VkRendererPriv* priv) {
     ci.imageColorSpace = priv->swapchain_color_space;
     ci.imageExtent = extent;
     ci.imageArrayLayers = 1;
-    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     uint32_t family_indices[2] = { priv->queue_family_index, priv->present_family_index };
     if (priv->queue_family_index != priv->present_family_index) {
         ci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
