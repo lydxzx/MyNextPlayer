@@ -7,6 +7,7 @@
 #include "util/log.h"
 
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -119,9 +120,14 @@ bool parseInt(const std::string& s, long* out) {
     if (s.empty()) return false;
     errno = 0;
     char* end = nullptr;
-    long v = std::strtol(s.c_str(), &end, 10);
+    // 用 64 位中间量解析：既覆盖 LP64（Linux long=64）下 long→int 强转截断，
+    // 也让 LLP64（Windows long=32）上的超界用例走同一条范围校验路径。
+    long long v = std::strtoll(s.c_str(), &end, 10);
     if (errno != 0 || !end || *end != '\0') return false;
-    *out = v;
+    // 所有命令参数随后都按 int 传给 mnp_media_*；在解析层统一拒绝超出 int
+    // 范围的值，避免 64 位值强转截断（如 4294967296 -> 0）绕过索引校验。
+    if (v < INT_MIN || v > INT_MAX) return false;
+    *out = static_cast<long>(v);
     return true;
 }
 

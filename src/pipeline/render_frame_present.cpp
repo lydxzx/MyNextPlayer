@@ -11,6 +11,11 @@
 
 #include "../core/decoder/cuda_gfx.h"
 
+extern "C" {
+#include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
+}
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -782,6 +787,19 @@ bool AsyncPipeline::deintSkipUnsupportedFrame(AVFrame* f) {
         return true;
     }
 
+    const AVPixFmtDescriptor* desc =
+        av_pix_fmt_desc_get(static_cast<AVPixelFormat>(f->format));
+    // blend 按平面逐行混合，只支持 planar（含 NV12/P010 等半平面）；
+    // packed（YUYV/UYVY/RGB24/BGRA…）各分量交织在同一行，既不能按平面
+    // 行宽读取，也不能对交织字节做逐分量垂直混合，必须整帧跳过。
+    if (!desc || !(desc->flags & AV_PIX_FMT_FLAG_PLANAR)) {
+        if (!deint_logged_) {
+            deint_logged_ = true;
+            MNP_LOGI_OUT("Pipeline", "deint.skipped reason=non_planar");
+        }
+        return true;
+    }
+
     if (!deint_logged_) {
         deint_logged_ = true;
         MNP_LOGI_OUT("Pipeline", "deint.blend tff=%d",
@@ -795,19 +813,19 @@ bool AsyncPipeline::deintSkipUnsupportedFrame(AVFrame* f) {
 void AsyncPipeline::blendDeinterlacePlanes(AVFrame* f, const AVPixFmtDescriptor* desc,
                                            int step) {
     for (int p = 0; p < 4 && f->data[p]; p++) {
-        int comps = 0;
-        for (int c = 0; c < desc->nb_components; c++) {
-            if (desc->comp[c].plane == p) comps++;
-        }
-        if (comps == 0) {
-            continue;
-        }
-        const int cw = (p == 0) ? f->width : (f->width + 1) >> desc->log2_chroma_w;
         const int ch = (p == 0) ? f->height : (f->height + 1) >> desc->log2_chroma_h;
-        const size_t row_bytes = (size_t)cw * step * comps;
         if (ch < 3 || f->linesize[p] <= 0) {
             continue;
         }
+        // 行宽由 FFmpeg 按像素格式统一算出：width 必须传整帧宽度（API 内部
+        // 按 plane 做色度降采样与半平面交织步长换算），返回值为该平面有效
+        // 像素行字节数；校验不超过实际 linesize，padding 字节不参与混合。
+        const int line_bytes = av_image_get_linesize(
+            static_cast<AVPixelFormat>(f->format), f->width, p);
+        if (line_bytes <= 0 || line_bytes > f->linesize[p]) {
+            continue;
+        }
+        const size_t row_bytes = static_cast<size_t>(line_bytes);
 
         std::vector<uint8_t> prev(row_bytes);
         std::vector<uint8_t> cur(row_bytes);

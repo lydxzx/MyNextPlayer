@@ -941,6 +941,16 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_accept_backoff.cpp")
     mnp_add_test(test_media_accept_backoff logic tests/test_media_accept_backoff.cpp)
 endif()
+# X11 XDND URI 解码：网络 URL 保留 percent-encoding，本地路径才解码（纯头文件）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_xdnd_decode.cpp")
+    mnp_add_test(test_xdnd_decode logic tests/test_xdnd_decode.cpp)
+endif()
+# 去隔行 blend：packed 像素格式整帧跳过；planar 行宽/混合/防越界回归
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_deinterlace_blend.cpp")
+    mnp_add_test(test_deinterlace_blend engine tests/test_deinterlace_blend.cpp)
+    target_sources(test_deinterlace_blend PRIVATE ${CMAKE_SOURCE_DIR}/src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_deinterlace_blend ${MNP_SUBTITLE_DEPS})
+endif()
 # 字幕颜色解析纯函数（纯头文件，不挂 libass/SDL）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_subtitle_color.cpp")
     mnp_add_test(test_subtitle_color logic tests/test_subtitle_color.cpp)

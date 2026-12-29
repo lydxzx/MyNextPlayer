@@ -19,6 +19,7 @@
 #include "core/embedded_font.h"
 #include "core/config/mnp_env.h"   // 开关统一入口（MNP_X11_GL）
 #include "platform/platform_window.h"
+#include "platform/x11_xdnd.h"
 #include "platform/window_common.h"
 #include "platform/window_icon.h"
 #include "platform/window_x11_egl.h"
@@ -133,34 +134,7 @@ int x11ErrorHandler(Display* dpy, XErrorEvent* ev) {
 }
 
 // ---- XDND（任务3）：拖放 URI → 本地路径（file://）或原样 URL ----
-std::string xdndDecodePath(const std::string& raw) {
-    std::string s = raw;
-    while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back();
-    if (s.empty()) return "";
-    if (s.rfind("file://", 0) == 0) {
-        s = s.substr(7);
-        size_t slash = s.find('/');
-        if (slash == std::string::npos) return "";
-        std::string host = s.substr(0, slash);
-        if (!host.empty() && host != "localhost") return "";  // 远程挂载不处理
-        s = s.substr(slash);
-    }
-    // http/https 原样保留（播放器支持网络源）；纯路径（text/plain）同权处理
-    // percent-decode（file:// 与 URL 均可含 %XX）
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size() &&
-            std::isxdigit((unsigned char)s[i + 1]) &&
-            std::isxdigit((unsigned char)s[i + 2])) {
-            out.push_back((char)std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
-            i += 2;
-        } else {
-            out.push_back(s[i]);
-        }
-    }
-    return out;
-}
+// 实现在 platform/x11_xdnd.h（纯函数，Linux/Windows 均可单测）。
 
 // 引导文案的字体选择。
 //
