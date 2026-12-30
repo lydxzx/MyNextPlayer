@@ -9,7 +9,7 @@
 // 探测内容：实例创建 → 物理设备枚举 → 设备扩展中是否含
 //   VK_KHR_video_queue            （视频队列基础）
 //   VK_KHR_video_decode_queue     （解码队列）
-//   VK_KHR_video_decode_h264 / _hevc / _av1 / _vp9（具体编解码 profile）
+//   VK_KHR_video_decode_h264 / _h265 / _av1 / _vp9（具体编解码 profile）
 // 补齐 AV1/VP9：选型判据从"任意 codec 都走 usable()"改成按 codec 收，
 // 设备只有 H.264 时不再放行 AV1/VP9（否则 FFmpeg 在 Vulkan 上打开失败后才悄悄退软解）。
 // 结果用于解码器选型：不可用 → 安全降级到 CUDA / 软解（行为完全不变）。
@@ -32,7 +32,7 @@ struct VkVideoCaps {
     bool has_video_queue = false;    // VK_KHR_video_queue
     bool has_decode_queue = false;   // VK_KHR_video_decode_queue
     bool has_h264 = false;           // VK_KHR_video_decode_h264
-    bool has_hevc = false;           // VK_KHR_video_decode_hevc
+    bool has_hevc = false;           // VK_KHR_video_decode_h265
     bool has_av1 = false;            // VK_KHR_video_decode_av1
     bool has_vp9 = false;            // VK_KHR_video_decode_vp9
     std::string device_name;

@@ -26,7 +26,7 @@ STAGE="$OUT/stage"
 
 if [ ! -f "$SRC/lib/avcodec.lib" ]; then
     echo "找不到静态 FFmpeg：$SRC/lib/avcodec.lib" >&2
-    echo "先安装：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]:x64-windows-static-md\"" >&2
+    echo "先安装：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2,vulkan]:x64-windows-static-md\"" >&2
     exit 1
 fi
 

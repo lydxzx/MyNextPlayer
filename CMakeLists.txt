@@ -101,7 +101,7 @@ find_package(OpenGL REQUIRED)
 #   - ON：libmnp-1.dll 静态链接 vcpkg x64-windows-static-md 的 FFmpeg，
 #         imports 只剩系统 DLL，第三方只需拷一个文件
 #   vcpkg 依赖安装：
-#     vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,xml2]:x64-windows-static-md"
+#     vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2,vulkan]:x64-windows-static-md"
 # ===================================================================
 # Windows 默认 ON：产物是单文件 exe，运行时不需要 FFmpeg DLL；
 # OFF 则 exe 约 6.8MB，但必须随包分发 avcodec/avformat/avutil/swscale/swresample
@@ -153,7 +153,7 @@ if(MNP_STATIC_LIB)
                 "按耗时从短到长依次选一种：\n"
                 "  1) 已有 vcpkg 安装：确认 C:/vcpkg/installed/x64-windows-static-md/lib/avcodec.lib 存在\n"
                 "  2) 预编译包：bash scripts/fetch_static_deps_win.sh\n"
-                "  3) 现编（较慢）：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]:x64-windows-static-md\"\n"
+                "  3) 现编（较慢）：vcpkg install \"ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2,vulkan]:x64-windows-static-md\"\n"
                 "若只需要共享 FFmpeg 的 6.8MB exe（需随包 5 个 DLL），可显式 -DMNP_STATIC_LIB=OFF。")
         endif()
         # FFmpeg dashdec 硬依赖 libxml2；必须用 imported target 把 iconv/zlib 等
@@ -189,7 +189,7 @@ if(MNP_STATIC_LIB)
             message(FATAL_ERROR
                 "静态 FFmpeg 的 avformat 不含 ff_dash_demuxer（DASH 解复用器未编入）："
                 "vcpkg 安装 ffmpeg 时必须启用 xml2 feature（libxml2），"
-                "例如 ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]"
+                "例如 ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2,vulkan]"
                 "；当前静态根：${MNP_STATIC_FFMPEG_ROOT}。")
         endif()
         message(STATUS "MNP_STATIC_LIB: FFmpeg switched to static ${MNP_STATIC_FFMPEG_ROOT}")

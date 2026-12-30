@@ -62,7 +62,7 @@ else
         echo "预编译依赖包就绪：$STATIC_DEPS"
     else
         echo "预编译包不可用，回退到 vcpkg 现编（耗时较长）..."
-        run_vcpkg "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]:$TRIPLET"
+        run_vcpkg "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2,vulkan]:$TRIPLET"
     fi
 fi
 

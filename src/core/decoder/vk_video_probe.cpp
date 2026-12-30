@@ -156,7 +156,10 @@ VkVideoCaps probeVkVideo(bool verbose) {
         const bool vq = has_ext(exts, "VK_KHR_video_queue");
         const bool dq = has_ext(exts, "VK_KHR_video_decode_queue");
         const bool h264 = has_ext(exts, "VK_KHR_video_decode_h264");
-        const bool hevc = has_ext(exts, "VK_KHR_video_decode_hevc");
+        // 规范扩展名是 VK_KHR_video_decode_h265（不是 _hevc）；同时兼容早期
+        // 驱动/头文件里出现过的 _hevc 别名，避免 HEVC 在真机上被误判为不可用。
+        const bool hevc = has_ext(exts, "VK_KHR_video_decode_h265") ||
+                          has_ext(exts, "VK_KHR_video_decode_hevc");
         const bool av1 = has_ext(exts, "VK_KHR_video_decode_av1");
         const bool vp9 = has_ext(exts, "VK_KHR_video_decode_vp9");
         if (verbose) {

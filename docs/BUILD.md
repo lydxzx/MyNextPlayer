@@ -56,7 +56,7 @@ Debian 11（glibc 2.31）是因为 2.31 太老、历史漏洞多；选它而不�
 |---|---|---|---|
 | 1. 构建机已有 vcpkg | 本机装过这套依赖 | 约 0（只 configure） | 确认 `C:/vcpkg/installed/x64-windows-static-md/lib/avcodec.lib` 存在即可跳过 |
 | 2. 预编译依赖包 | 新机器，想最快 | 下载约 268MB，视带宽约 2–15 分钟 | `MNP_STATIC_DEPS_SHA256=<release-sha256> bash scripts/fetch_static_deps_win.sh` |
-| 3. vcpkg 现编 | 前两条都不可用 | 估算 ffmpeg 20–60 分钟 + openssl 10–20 分钟（4–8 核） | `vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]:x64-windows-static-md"` |
+| 3. vcpkg 现编 | 前两条都不可用 | 估算 ffmpeg 20–60 分钟 + openssl 10–20 分钟（4–8 核） | `vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2,vulkan]:x64-windows-static-md"` |
 
 一次装齐运行时库（已装会自动跳过）：
 
@@ -75,7 +75,7 @@ C:\vcpkg\vcpkg.exe install sdl2:x64-windows-static-md libass:x64-windows-static-
 # 路径 2：预编译包（需先设置 MNP_STATIC_DEPS_SHA256 为 Release 资产校验值）
 MNP_STATIC_DEPS_SHA256=<release-sha256> bash scripts/fetch_static_deps_win.sh
 # 路径 3：现编（较慢）
-C:\vcpkg\vcpkg.exe install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]:x64-windows-static-md"
+C:\vcpkg\vcpkg.exe install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2,vulkan]:x64-windows-static-md"
 ```
 
 CMake 按以下顺序自动查找静态 FFmpeg，**不需要传 `-D`**：
@@ -127,7 +127,7 @@ Windows 侧**不绕开 vcpkg 自己源码编**：vcpkg 的端口已经覆盖这�
 
 | 包 | 本机实测版本 | 上游最新稳定版 | 差异 |
 |---|---|---|---|
-| ffmpeg（features：`avcodec,avformat,swresample,swscale,openssl,version3,xml2`） | 9.0.2 | 9.0.2 | 一致 |
+| ffmpeg（features：`avcodec,avformat,swresample,swscale,openssl,version3,vulkan,xml2`） | 9.0.2 | 9.0.2 | 一致 |
 | openssl（由 `ffmpeg[openssl]` 带入） | 3.6.5 | 4.1.0（3.5 LTS 为 3.5.9） | **故意不跟**：4.x 未验证，保持 vcpkg 既有版本 |
 | sdl2 | 2.32.10#1 | 2.32.10 | 一致 |
 | libass | 0.17.5 | 0.17.5 | 一致 |
@@ -170,7 +170,7 @@ C:\vcpkg\vcpkg.exe install sdl2:x64-windows-static-md libass:x64-windows-static-
   harfbuzz:x64-windows-static-md fribidi:x64-windows-static-md `
   vulkan-headers:x64-windows-static-md vulkan-loader:x64-windows-static-md
 
-C:\vcpkg\vcpkg.exe install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2]:x64-windows-static-md"
+C:\vcpkg\vcpkg.exe install "ffmpeg[core,avcodec,avformat,swresample,swscale,openssl,version3,xml2,vulkan]:x64-windows-static-md"
 ```
 
 ## 2. Linux（GCC/Clang，基线 glibc 2.35）
@@ -242,7 +242,9 @@ Linux 侧支持版本（当前产物实测）：
 | FFmpeg | `--enable-libdav1d` | AV1 软解用 dav1d（上游默认选择），比 FFmpeg 原生 `av1` 解码器快；原生解码器同时保留 |
 | FFmpeg | `--enable-bzlib --enable-zlib --enable-lzma` | bzlib=Matroska 的 bzip2 压缩轨道；zlib=PNG/APNG 与 Matroska 的 zlib 压缩轨道；lzma=TIFF 内的 LZMA 压缩（实测仅 `libavcodec/tiff.c` 引用）。见下方"静默降级拦截" |
 | FFmpeg | `--enable-openssl` | lavf 的 `https`（HLS/ABR）需要 TLS 后端，Windows 侧同样启用了 `ffmpeg[openssl]` |
+| FFmpeg | `vulkan`（`--enable-vulkan`） | Windows 侧 Vulkan Video 硬件解码（H.264/H.265/VP9）依赖 FFmpeg 的 `*_vulkan_hwaccel`；vcpkg 的默认 `ffmpeg` 特性不含 `vulkan`，漏掉时解码器选型会打 `backend.skip reason=codec_unsupported backend=vulkan` 并退回 D3D11VA/软解。用 `vcpkg list` 确认 `ffmpeg[vulkan]`，或检查 `libavcodec` 的 `CONFIG_H264_VULKAN_HWACCEL`（构建元数据），不要只看 `test_vkprobe` 的扩展探测结果。 |
 | FFmpeg | `xml2`（libxml2） | Windows 侧静态 FFmpeg 必须启用 `ffmpeg[xml2]`：`dashdec`（DASH demuxer）硬依赖 libxml2，vcpkg 漏掉该 feature 会编过但 DASH 静默不可用（`ff_dash_demuxer` 缺失）；CMake 静态分支会做构建期硬门禁，Linux 侧 configure 断言 `LIBXML2/DASH_DEMUXER` 为 1 |
+| FFmpeg | `vulkan` | 启用 FFmpeg 内置 Vulkan Video 解码器（`--enable-vulkan`），GTX 1050 + 新版 NVIDIA 驱动实测支持 H.264/H.265/VP9；仅当显卡暴露 `VK_KHR_video_decode_*` 且 FFmpeg 带该 feature 时 `--hwdec vulkan` 才会激活。CUDA Maxine 超分不在该 feature 范围内，需 RTX Tensor Core + CUDA/cuDNN，当前机器不满足。 |
 | FFmpeg | `--enable-vaapi` | Intel/AMD 硬解（VAAPI）。缺 libva-dev 时 configure 会把它静默关成 0，产物只能软解且运行时不报错，因此脚本对它同样做探测与断言 |
 | FFmpeg | `--enable-ffnvcodec --enable-nvdec` | NVIDIA 硬解（NVDEC）。只需要 nv-codec-headers 头文件，运行时 dlopen `libcuda.so.1`，不链接也不分发 CUDA toolkit |
 | OpenSSL | 只构建 3.5 LTS | 4.x 刚发主版本，FFmpeg 9 兼容性未验证 |

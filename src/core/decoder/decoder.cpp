@@ -561,11 +561,11 @@ bool Decoder::tryInitHwDecoder(AVCodecParameters* codecpar, AVFormatContext* fmt
 }
 
 // Vulkan 能力必须对得上**当前这颗 codec**：探测的 usable() 是
-// "h264 或 hevc 有即可"的粗判，直接拿来放行会出现驱动只能 Vulkan 解 H.264、
+// "任一所支持 codec 有即可"的粗判，直接拿来放行会出现驱动只能 Vulkan 解 H.264、
 // 却给 HEVC 片源选了 VULKAN —— FFmpeg 在首帧报
 // "Device type d3d11va expected ... but got vulkan" 后悄悄退回软解，
 // 而 OSD 仍显示 DEC: VULKAN（此前刚批评过的那类误导状态，别在这儿复发）。
-// 未单独建扩展标记的编码（AV1/VP9/…）沿用粗判，不劣于改动前。
+// 四类已探测 codec 均按扩展标记显式匹配，未探测/未知 codec 一律拒绝。
 static bool vkCapsFitCodec(const jishi::core::VkVideoCaps& caps, enum AVCodecID id) {
     using jishi::core::VkVideoCodec;
     switch (id) {
@@ -596,9 +596,9 @@ bool Decoder::tryOpenHwWithCodec(AVCodecParameters* codecpar, const AVCodec* cod
 
         // Vulkan Video 探测按需在这里执行（前面任一后端成功就不会
         // 走到这）。判据 vulkan_loaded && has_device && VK_KHR_video_queue &&
-        // VK_KHR_video_decode_queue && (h264|hevc) 正是 FFmpeg vulkan 解码的硬
-        // 前提，所以"不可用即剔除"与 FFmpeg 自己的要求一致，不存在更严；
-        // probeVkVideo 内部按进程缓存，重复调用零成本。
+        // VK_KHR_video_decode_queue && 当前 codec 的 decode 扩展正是 FFmpeg
+        // vulkan 解码的硬前提，所以"不可用即剔除"与 FFmpeg 自己的要求一致，
+        // 不存在更严；probeVkVideo 内部按进程缓存，重复调用零成本。
         if (dev_type == AV_HWDEVICE_TYPE_VULKAN) {
             mnp_startup_c_tick("dec_vk_enter");
             const char* vkdbg = mnp_env("MNP_VKPROBE");
@@ -1222,6 +1222,14 @@ std::string Decoder::hwAdapterName() {
             hw_adapter_name_ = n;
             hw_adapter_queried_ = true;
         }
+        return hw_adapter_name_;
+    }
+    // Vulkan Video 后端从探测缓存取实际命中的物理设备名，供「解码路径结论」
+    // 日志的适配器字段显示真实硬解卡（此前该后端恒为空）。
+    if (active_hw_backend_ == HwBackend::VULKAN) {
+        const auto caps = jishi::core::probeVkVideo(false);
+        if (!caps.device_name.empty()) hw_adapter_name_ = caps.device_name;
+        hw_adapter_queried_ = true;
         return hw_adapter_name_;
     }
     if (hw_adapter_queried_) return hw_adapter_name_;
