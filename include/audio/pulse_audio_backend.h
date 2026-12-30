@@ -30,6 +30,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <condition_variable>
+#include <shared_mutex>
 
 struct pa_threaded_mainloop;
 struct pa_context;
@@ -104,10 +106,17 @@ private:
     static void keepaliveWriteCb(pa_stream* s, size_t nbytes, void* userdata);
     bool createKeepaliveStream(const char* sink);
 
-    // 外部接口/析构与 close() 的互斥保护：锁序固定 api_mu_ →
-    // pa_threaded_mainloop_lock；libpulse 回调线程只持 mainloop 锁并只使用
-    // 回调参数，绝不在回调里获取 api_mu_（否则死锁）。
-    mutable std::mutex api_mu_;
+    // 外部接口/析构与 close() 的互斥保护：写操作持独占锁保住指针生命周期，
+    // 只读查询持共享锁并发；libpulse 回调线程只持 mainloop 锁并只使用回调参数，
+    // 绝不在回调里获取 api_mu_。
+    // outputPaddingSeconds 是每帧高频查询：持共享锁快照 stream_/mainloop_ 并登记
+    // 在途读者后即释放 api_mu_，再取 mainloop 锁查询 padding（不持 api_mu_ 等
+    // mainloop 回调，否则 0.5x/seek 时渲染/demux/主三线程会一起堵在 api_mu_ 上）；
+    // closeLocked 持独占锁等待在途读者归零后再释放设备，保证无 UAF。
+    mutable std::shared_mutex api_mu_;
+    mutable std::mutex readers_mu_;
+    mutable std::condition_variable readers_cv_;
+    mutable int padding_readers_ = 0;
     pa_threaded_mainloop* mainloop_ = nullptr;
     // pa_threaded_mainloop_start() 是否成功：未启动的 loop 只能 free、不能 stop
     // （libpulse 对未 start 调 stop 的行为随版本而异，不能把清理路径压在它上面）。

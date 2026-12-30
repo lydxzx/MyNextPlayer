@@ -96,7 +96,7 @@ std::vector<AudioDeviceInfo> walkSinks(pa_threaded_mainloop* ml, pa_context* ctx
 }  // namespace
 
 std::vector<AudioDeviceInfo> PulseAudioBackend::enumerateOutputDevices() {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::unique_lock<std::shared_mutex> lk(api_mu_);
     return enumerateOutputDevicesLocked();
 }
 
@@ -156,7 +156,7 @@ void PulseAudioBackend::streamWriteCb(pa_stream* s, size_t nbytes, void* userdat
 // ---- open：mainloop -> context -> stream，逐级等待就绪 ----
 bool PulseAudioBackend::open(int sample_rate, int channels, int samples_per_buffer,
                              const std::string& device) {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::unique_lock<std::shared_mutex> lk(api_mu_);
     if (stream_ && !lost_.load(std::memory_order_relaxed)) return true;
     if (stream_) closeLocked();   // 失效的旧流：释放后重建
     lost_.store(false, std::memory_order_relaxed);
@@ -492,7 +492,7 @@ void PulseAudioBackend::onStreamWrite(pa_stream* s, size_t nbytes) {
 
 // ---- start/stop：cork（暂停设备取数，不断流不重建）----
 void PulseAudioBackend::start() {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::unique_lock<std::shared_mutex> lk(api_mu_);
     if (!stream_ || running_ || lost_.load(std::memory_order_relaxed)) return;
     pa_threaded_mainloop_lock(mainloop_);
     pa_stream_cork(stream_, 0, nullptr, nullptr);
@@ -509,7 +509,7 @@ void PulseAudioBackend::start() {
 }
 
 void PulseAudioBackend::stop() {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::unique_lock<std::shared_mutex> lk(api_mu_);
     if (!stream_ || !running_) return;
     running_ = false;
     pa_threaded_mainloop_lock(mainloop_);
@@ -522,7 +522,7 @@ void PulseAudioBackend::stop() {
 }
 
 void PulseAudioBackend::flush() {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::unique_lock<std::shared_mutex> lk(api_mu_);
     if (!stream_ || !mainloop_) return;
     // stop() 在已停（running_=false）时会早退而不 flush；seek 需要无条件
     // 丢弃流里排队未播的数据，所以单独再 flush 一次（重复调用无副作用）。
@@ -532,11 +532,17 @@ void PulseAudioBackend::flush() {
 }
 
 void PulseAudioBackend::close() {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::unique_lock<std::shared_mutex> lk(api_mu_);
     closeLocked();
 }
 
 void PulseAudioBackend::closeLocked() {
+    // 等所有在途 outputPaddingSeconds 读者用完快照指针，再释放 mainloop/stream；
+    // 读者登记后已释放 api_mu_，故不会与这里的独占锁形成互等。
+    {
+        std::unique_lock<std::mutex> rlk(readers_mu_);
+        readers_cv_.wait(rlk, [this] { return padding_readers_ == 0; });
+    }
     if (mainloop_) {
         if (mainloop_started_) {
             pa_threaded_mainloop_lock(mainloop_);
@@ -585,15 +591,30 @@ void PulseAudioBackend::closeLocked() {
 // 收敛时间 ~4 个采样点。这也是 paddingAware 时钟能在 Linux 默认开启的
 // 前提（AudioOutput 的 MNP_AUDIO_CLOCK_PADDING）。
 double PulseAudioBackend::outputPaddingSeconds() const {
-    std::lock_guard<std::mutex> lk(api_mu_);
-    if (!stream_ || !mainloop_ || lost_.load(std::memory_order_relaxed)) {
-        return 0.0;
+    pa_stream* stream = nullptr;
+    pa_threaded_mainloop* mainloop = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> lk(api_mu_);
+        if (!stream_ || !mainloop_ || lost_.load(std::memory_order_relaxed)) {
+            return 0.0;
+        }
+        stream = stream_;
+        mainloop = mainloop_;
+        std::lock_guard<std::mutex> rlk(readers_mu_);
+        ++padding_readers_;
     }
-    pa_threaded_mainloop_lock(mainloop_);
+    // 已释放 api_mu_：这里等 mainloop 回调结束不会堵住其它时钟查询线程；
+    // closeLocked 在独占锁下等 padding_readers_ 归零，快照指针在此期间有效。
+    const auto release_reader = [this] {
+        std::lock_guard<std::mutex> rlk(readers_mu_);
+        if (--padding_readers_ == 0) readers_cv_.notify_all();
+    };
+    pa_threaded_mainloop_lock(mainloop);
     pa_usec_t usec = 0;
     int neg = 0;
-    const int rc = pa_stream_get_latency(stream_, &usec, &neg);
-    pa_threaded_mainloop_unlock(mainloop_);
+    const int rc = pa_stream_get_latency(stream, &usec, &neg);
+    pa_threaded_mainloop_unlock(mainloop);
+    release_reader();
     if (rc != 0 || neg) {
         // 【取证】padms 恒 0 的现场：读数失败原因取证（默认关，MNP_SYNCDBG=1）
         static std::atomic<int> s_pad_diag{0};
@@ -618,27 +639,27 @@ double PulseAudioBackend::outputPaddingSeconds() const {
 }
 
 bool PulseAudioBackend::isOpen() const {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::shared_lock<std::shared_mutex> lk(api_mu_);
     return stream_ != nullptr && !lost_.load(std::memory_order_relaxed);
 }
 
 int PulseAudioBackend::actualSampleRate() const {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::shared_lock<std::shared_mutex> lk(api_mu_);
     return rate_;
 }
 
 int PulseAudioBackend::actualChannels() const {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::shared_lock<std::shared_mutex> lk(api_mu_);
     return channels_;
 }
 
 int PulseAudioBackend::latencyMs() const {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::shared_lock<std::shared_mutex> lk(api_mu_);
     return latency_ms_;
 }
 
 bool PulseAudioBackend::usedDefaultDevice() const {
-    std::lock_guard<std::mutex> lk(api_mu_);
+    std::shared_lock<std::shared_mutex> lk(api_mu_);
     return !device_requested_named_;
 }
 
