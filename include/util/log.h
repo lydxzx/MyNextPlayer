@@ -405,7 +405,11 @@ inline bool writeRingDumpFile(const std::filesystem::path& path, const char* rea
 #else
     const long pid = static_cast<long>(getpid());
 #endif
-    std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+    // 先写同目录临时文件，成功关闭后再原子替换目标路径；写盘中途失败时
+    // 清理临时文件并保留旧诊断文件，避免留下半截内容。
+    std::filesystem::path tmp_path = path;
+    tmp_path += ".tmp";
+    std::ofstream out(tmp_path, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         if (notify_open_failure) {
             std::fprintf(stderr, "[Diag] 诊断落盘失败：无法打开 %s\n", path.string().c_str());
@@ -424,7 +428,19 @@ inline bool writeRingDumpFile(const std::filesystem::path& path, const char* rea
         out << stamp << e.line << '\n';
     }
     out.close();
-    return static_cast<bool>(out);
+    if (!out) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+        std::error_code cleanup_ec;
+        std::filesystem::remove(tmp_path, cleanup_ec);
+        return false;
+    }
+    return true;
 }
 
 inline std::filesystem::path makeDiagDumpPath() {
