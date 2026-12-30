@@ -100,6 +100,9 @@ namespace jishi { namespace control {
 
         // 状态查询（插件 query_state 落地处；未知 key 返回空串）
         std::string queryState(const std::string& key);
+
+        // 导出脱敏诊断报告（UI/命令/键位共用；空 path 默认当前目录时间戳文件）。
+        bool exportDiagnosticReport(const std::string& path = std::string());
         
     private:
         // 自定义键位动作分发（input.conf）；返回 false=未处理（走默认键位）

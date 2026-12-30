@@ -14,9 +14,13 @@
 //   · 输出保证单行，可直接作为 IPC 行协议应答。
 
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "mnp/version.h"
@@ -117,6 +121,7 @@ struct DiagReport {
     double gpu_pass_ms = -1.0;
     std::string decode_backend;
     std::string render_backend;
+    std::string stall_cause = "none";
     int width = 0;
     int height = 0;
     int paused = 0;
@@ -130,19 +135,115 @@ inline std::string diagReportJson(const DiagReport& r) {
     const double dec = std::isfinite(r.decode_ms) ? r.decode_ms : -1.0;
     const double ren = std::isfinite(r.render_ms) ? r.render_ms : -1.0;
     const double gpu = std::isfinite(r.gpu_pass_ms) ? r.gpu_pass_ms : -1.0;
-    char buf[1024];
+    char buf[1280];
     std::snprintf(
         buf, sizeof(buf),
         "{\"schema\":1,\"version\":\"%s\",\"build\":\"%s\",\"platform\":\"%s\","
         "\"rss_mb\":%.1f,\"renders\":%lld,\"drops\":%lld,\"fps\":%.2f,\"queue\":%d,"
         "\"sync_diff_ms\":%.3f,\"decode_ms\":%.3f,\"render_ms\":%.3f,"
         "\"gpu_pass_ms\":%.3f,\"decode_backend\":\"%s\",\"render_backend\":\"%s\","
-        "\"width\":%d,\"height\":%d,\"paused\":%d,\"eof\":%d}",
+        "\"stall_cause\":\"%s\",\"width\":%d,\"height\":%d,\"paused\":%d,\"eof\":%d}",
         diagSanitizeToken(r.version).c_str(), diagSanitizeToken(r.build).c_str(),
         diagSanitizeToken(r.platform).c_str(), rss, r.renders, r.drops, fps, r.queue,
         sd, dec, ren, gpu, diagSanitizeToken(r.decode_backend).c_str(),
-        diagSanitizeToken(r.render_backend).c_str(), r.width, r.height, r.paused, r.eof);
+        diagSanitizeToken(r.render_backend).c_str(),
+        diagSanitizeToken(r.stall_cause).c_str(),
+        r.width, r.height, r.paused, r.eof);
     return std::string(buf);
+}
+
+// 用状态查询回调组装完整报告（IPC `diag` / PlayerController / C ABI 共用）。
+// 字段顺序与 diagReportJson 白名单一一对应；回调未知键可返回空串。
+template <typename QueryFn>
+inline DiagReport diagBuildReport(QueryFn&& query) {
+    DiagReport r;
+    r.version = diagAppVersion();
+    r.build = diagBuildHead();
+#if defined(_WIN32)
+    r.platform = "windows";
+#elif defined(__linux__)
+    r.platform = "linux";
+#else
+    r.platform = "other";
+#endif
+    r.rss_mb = diagProcessRssMb();
+    r.renders = diagParseInt(query("renders"), -1);
+    r.drops = diagParseInt(query("drops"), -1);
+    r.fps = diagParseDouble(query("fps"), -1.0);
+    r.queue = static_cast<int>(diagParseInt(query("queue"), -1));
+    r.sync_diff_ms = diagParseDouble(query("sync_diff_ms"), -1.0);
+    r.decode_ms = diagParseDouble(query("decode_ms"), -1.0);
+    r.render_ms = diagParseDouble(query("render_ms"), -1.0);
+    r.gpu_pass_ms = diagParseDouble(query("gpu_pass_ms"), -1.0);
+    r.decode_backend = query("decode_backend");
+    r.render_backend = query("render_backend");
+    r.stall_cause = query("stall_cause");
+    r.width = static_cast<int>(diagParseInt(query("width"), 0));
+    r.height = static_cast<int>(diagParseInt(query("height"), 0));
+    r.paused = query("paused") == "1" ? 1 : 0;
+    r.eof = query("eof") == "1" ? 1 : 0;
+    return r;
+}
+
+template <typename QueryFn>
+inline std::string diagReportLineFromQuery(QueryFn&& query) {
+    return diagReportJson(diagBuildReport(query));
+}
+
+// 默认报告文件名（当前目录 cwd）与落盘工具：先写同目录 .tmp 再 rename
+// 原子替换，失败清理 .tmp；报告本身只含白名单字段，不写路径/媒体名。
+inline std::string diagDefaultReportFileName() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "diag_report_%Y%m%d_%H%M%S.json", &tm);
+    return std::string(buf);
+}
+
+inline std::string diagDefaultReportPath(const std::string& dir = std::string()) {
+    const std::string name = diagDefaultReportFileName();
+    if (dir.empty()) return name;
+    return (std::filesystem::u8path(dir) / name).u8string();
+}
+
+inline bool diagWriteReportFile(const std::string& path, const std::string& json) {
+    if (path.empty()) return false;
+    try {
+        const std::filesystem::path target = std::filesystem::u8path(path);
+        const std::filesystem::path tmp = std::filesystem::u8path(path + ".tmp");
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) return false;
+            out.write(json.data(), static_cast<std::streamsize>(json.size()));
+            out.put('\n');
+            out.flush();
+            if (!out.good()) {
+                out.close();
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+            out.close();
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, target, ec);
+        if (ec) {
+            std::error_code ignore;
+            std::filesystem::remove(tmp, ignore);
+            return false;
+        }
+        return true;
+    } catch (...) {
+        std::error_code ignore;
+        std::filesystem::remove(std::filesystem::u8path(path + ".tmp"), ignore);
+        return false;
+    }
 }
 
 }}  // namespace jishi::control

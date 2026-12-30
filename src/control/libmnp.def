@@ -80,4 +80,6 @@ EXPORTS
     mnp_render_gl_start_url
     mnp_render_gl_stop
     mnp_render_query_state
+    mnp_render_query_diag
+    mnp_render_export_diag
     mnp_render_version

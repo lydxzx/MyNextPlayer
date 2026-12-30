@@ -24,7 +24,7 @@ namespace jishi { namespace pipeline {
 inline constexpr const char* kDiagnosticStateKeys[] = {
     "renders", "drops", "sync_diff_ms", "queue",
     "fps", "decode_ms", "render_ms", "gpu_pass_ms",
-    "decode_backend", "render_backend", "metrics_json",
+    "decode_backend", "render_backend", "stall_cause", "metrics_json",
 };
 
 inline bool isDiagnosticStateKey(const char* key) {
@@ -105,6 +105,8 @@ inline std::string formatMetricsJson(IPipeline& p, int paused, int eof) {
     out += jsonEscapeMetric(p.decodeBackendName());
     out += "\",\"render_backend\":\"";
     out += jsonEscapeMetric(p.renderBackendName());
+    out += "\",\"stall_cause\":\"";
+    out += jsonEscapeMetric(p.stallCauseName());
     out += "\",\"width\":";
     out += std::to_string(p.getVideoWidth());
     out += ",\"height\":";
@@ -142,6 +144,8 @@ inline bool queryDiagnosticState(IPipeline& p, const char* key, int paused, int 
         *out = p.decodeBackendName();
     } else if (std::strcmp(key, "render_backend") == 0) {
         *out = p.renderBackendName();
+    } else if (std::strcmp(key, "stall_cause") == 0) {
+        *out = p.stallCauseName();
     } else if (std::strcmp(key, "metrics_json") == 0) {
         *out = formatMetricsJson(p, paused, eof);
     } else {

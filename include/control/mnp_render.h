@@ -76,11 +76,22 @@ int  mnp_render_gl_running(void);
 // 【嵌入式前端·状态查询】同进程直读管线快照。
 // 支持键：pos / dur / paused / eof / frame_ready / volume / speed / width / height，
 // 以及结构化诊断键 renders / drops / sync_diff_ms / queue / fps / decode_ms /
-// render_ms / gpu_pass_ms / decode_backend / render_backend / metrics_json
+// render_ms / gpu_pass_ms / decode_backend / render_backend / stall_cause / metrics_json
 // （与 PlayerController::queryState / IPC state 同一实现；metrics_json 建议 cap>=512）。
 // 返回：写入字节数（不含结尾 NUL）；0=参数无效/引擎未启动/未知键/缓冲不足——
 // 凡 cap>0 且 buf 非空，返回 0 时 buf[0] 保证为 '\0'（不残留旧数据，不输出截断值）。
 int  mnp_render_query_state(const char* key, char* buf, int cap);
+
+/* 【嵌入式诊断报告】返回当前引擎的脱敏单行 JSON（schema=1，含 stall_cause）。
+ * 语义同 IPC `diag`：只包含白名单字段，字符串字段过 token 脱敏，不含路径/URL/媒体名。
+ * 返回：写入字节数（不含 NUL）；0=参数无效/引擎未启动/缓冲不足（buf 置空）。
+ * 建议 cap>=1024。 */
+int  mnp_render_query_diag(char* buf, int cap);
+
+/* 【嵌入式诊断报告落盘】把同一份脱敏 JSON 原子写入 path（先 .tmp 再 rename）；
+ * path 为空/NULL 时写到当前目录 diag_report_YYYYMMDD_HHMMSS.json。
+ * 返回：0=成功；-1=参数/引擎不可用；-2=写盘/替换失败（.tmp 已清理）。 */
+int  mnp_render_export_diag(const char* path);
 
 /* 丢弃已创建的 GL 资源的本地记录，下次 render_frame 在当前上下文重新创建。
  * 上下文已失效/切换（当前无 GL 上下文，或当前上下文不是资源创建时的属主上下文）时，

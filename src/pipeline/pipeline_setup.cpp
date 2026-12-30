@@ -837,6 +837,9 @@ void AsyncPipeline::resetRenderSessionFlags() {
     // 0 帧呈现判据按场求差：rendered_frames_ 是实例生命周期累计值，跨曲不复位。
     rendered_frames_baseline_.store(rendered_frames_.load(std::memory_order_relaxed),
                                     std::memory_order_relaxed);
+    // 卡顿归因按会话重新观察：上一场的丢帧不归因到这一场。
+    last_attributed_drops_ = dropped_frames_.load(std::memory_order_relaxed);
+    stall_cause_.store(0, std::memory_order_relaxed);
     render_fault_reason_.clear();   // 上一场的设备故障不继承到这一场
     // 音频端点丢失/恢复调度按会话复位已随字段迁入
     // RenderLoopDriver::run() 头部。

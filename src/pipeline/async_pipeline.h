@@ -188,6 +188,7 @@ public:
     double gpuVideoPassMs() const override;
     std::string decodeBackendName() const override;
     std::string renderBackendName() const override;
+    std::string stallCauseName() const override;
     // 音频端点丢失/默认端点变化的原位重开结果（供渲染驱动调度退避与日志）。
     struct AudioReopenOutcome {
         bool ok = false;            // 本次动作已落地（播放态设备已开或延后态已就绪）
@@ -931,6 +932,11 @@ private:
     // interop 失败/解码 NONREF 跳帧等；实例生命周期累计，load/换台/stop 不复位）；
     // 供 IPC state drops / 诊断面板读取。
     std::atomic<long long> dropped_frames_{0};
+    // 卡顿归因：渲染线程在统计窗口发现 dropped_frames_ 增长时按当时指标写入，
+    // 查询线程只读原子码（StallCause 的整型值；0=none）。last_attributed_drops_
+    // 仅渲染线程读写，用于识别本窗口是否发生了新的同步丢帧。
+    std::atomic<int> stall_cause_{0};
+    long long last_attributed_drops_ = 0;
     // 暂停路径重绘时 last_video_frame_ 为空的次数（门禁可观测面）
     std::atomic<long long> paused_base_missing_{0};
 

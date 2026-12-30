@@ -7,7 +7,7 @@
 - 媒体层 ABI：`MNP_MEDIA_ABI_VERSION = 1`
 - IPC：行文本协议（UTF-8，一行请求/一行应答）
 - 开关/环境变量：[SWITCHES.md](SWITCHES.md)（取值、默认值、0/1 语义与外部语言设置方式）
-- 更新日期：2026-10-26
+- 更新日期：2026-12-30
 
 > 验证范围：Python、C# 示例在本机构建上实际跑过（C# socket 片段用 .NET
 > Framework csc 编译运行；仓库内另有 C# P/Invoke 门禁）；Rust/Go/Node.js/
@@ -184,6 +184,7 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `volume <0..150>` | 0..150 | 音量，超过 100 为 boost |
 | `speed <0.25..4>` | 0.25..4.0 | 播放速度 |
 | `screenshot` | 无 | 截图到播放器工作目录，文件名 `screenshot_YYYYMMDD_HHMMSS.ppm` |
+| `diag_export` | 无 | 原子导出脱敏诊断报告到播放器工作目录 `diag_report_YYYYMMDD_HHMMSS.json`；IPC 返回 `OK <文件名>` 或 `ERR export`（原生播放器默认键 `D`） |
 | `fullscreen` | 无 | 切换全屏 |
 | `view_mode` | 无 | 循环切换画面模式 |
 | `sub_toggle` | 无 | 字幕开关 |
@@ -229,9 +230,10 @@ state <key>
 | `gpu_pass_ms` | 毫秒 | GPU 视频 pass 实测耗时（三位小数；`<0` 无 GPU timer 能力，`0` 样本未回，`>0` 实测） |
 | `decode_backend` | 字符串 | 实际解码后端（`SOFTWARE`/`D3D11VA`/`CUDA`/`VAAPI`/`VULKAN` 等） |
 | `render_backend` | 字符串 | 规范渲染后端名（`gl`/`d3d11`/`vk`/`sw`） |
-| `metrics_json` | JSON | 上述结构化指标的单键 JSON 快照（含 `renders/drops/fps/queue/sync_diff_ms/decode_ms/render_ms/gpu_pass_ms/decode_backend/render_backend/width/height/paused/eof`；数值均有限，字符串已转义） |
+| `stall_cause` | 字符串 | 自动卡顿归因 token：`none`/`paused`/`eof`/`decode`/`render`/`gpu`/`starved`/`sync`；仅当检测到丢帧增长时更新，按内容帧间隔 85% 判定主瓶颈，未发现耗时瓶颈时队列空判 `starved`、否则判 `sync` |
+| `metrics_json` | JSON | 上述结构化指标的单键 JSON 快照（含 `renders/drops/fps/queue/sync_diff_ms/decode_ms/render_ms/gpu_pass_ms/decode_backend/render_backend/stall_cause/width/height/paused/eof`；数值均有限，字符串已转义） |
 
-后 11 项是只读诊断指标，直接从管线状态/原子计数读取（`queue` 读取队列深度时加锁），不写日志文件，可用于播放监控、自动化基准或嵌入宿主诊断面板；`renders`/`drops` 是**管线实例生命周期累计值**，load/换台/stop 不复位，基准脚本应取窗口前后差值而不是绝对零值；同一实例播放列表切歌时“单曲 0 帧呈现”判据内部用本场基线求差，不影响外部累计语义。需要一次取全量结构化指标时直接查询 `metrics_json`，无需解析日志文本。
+后 12 项是只读诊断指标，直接从管线状态/原子计数读取（`queue` 读取队列深度时加锁），不写日志文件，可用于播放监控、自动化基准或嵌入宿主诊断面板；`renders`/`drops` 是**管线实例生命周期累计值**，load/换台/stop 不复位，基准脚本应取窗口前后差值而不是绝对零值；同一实例播放列表切歌时“单曲 0 帧呈现”判据内部用本场基线求差，不影响外部累计语义。需要一次取全量结构化指标时直接查询 `metrics_json`，无需解析日志文本。原生播放器顶栏统计行在发生丢帧归因时还会追加 `CAUSE <token>`，`none` 不显示。
 
 读取的是即时快照（播放中宿主把状态查询直连管线），不是渲染循环每 500ms 写入的状态缓存；但 provider 仅在播放会话内注册，`stop()` 后或宿主未接管时 `state` 会回退到 500ms 节流快照表，最长约 500ms 滞后。高频轮询仍建议 100–200ms 一次。
 
@@ -300,8 +302,10 @@ diag
 无需参数，返回**单行 JSON**（保证以 `{` 开头、`}` 结尾，无换行），适合直接粘给他人排障或喂给自动化脚本。
 
 ```json
-{"schema":1,"version":"1.0","build":"f58429f","platform":"windows","rss_mb":123.4,"renders":12345,"drops":3,"fps":29.97,"queue":4,"sync_diff_ms":-3.250,"decode_ms":0.512,"render_ms":0.800,"gpu_pass_ms":2.250,"decode_backend":"d3d11va","render_backend":"d3d11","width":3840,"height":2160,"paused":1,"eof":0}
+{"schema":1,"version":"1.0","build":"f58429f","platform":"windows","rss_mb":123.4,"renders":12345,"drops":3,"fps":29.97,"queue":4,"sync_diff_ms":-3.250,"decode_ms":0.512,"render_ms":0.800,"gpu_pass_ms":2.250,"decode_backend":"d3d11va","render_backend":"d3d11","stall_cause":"render","width":3840,"height":2160,"paused":1,"eof":0}
 ```
+
+`diag_export` 无需参数，把同一份脱敏报告以 `.tmp` + 原子改名写到当前工作目录的 `diag_report_YYYYMMDD_HHMMSS.json`，返回 `OK <文件名>`（失败 `ERR export`）。
 
 | 字段 | 类型 | 来源 / 口径 |
 |---|---|---|
@@ -320,13 +324,14 @@ diag
 | `gpu_pass_ms` | 小数(3位) | 同 `state gpu_pass_ms`（`<0` 无 GPU timer，`0` 样本未回）；不可用 `-1.000` |
 | `decode_backend` | 字符串 | 同 `state decode_backend`，经过 token 脱敏；不可用 `unknown` |
 | `render_backend` | 字符串 | 同 `state render_backend`，经过 token 脱敏；不可用 `unknown` |
+| `stall_cause` | 字符串 | 同 `state stall_cause`，经过 token 脱敏；不可用 `unknown` |
 | `width` / `height` | 整数 | 同 `state width` / `height`；不可用 `0` |
 | `paused` / `eof` | `0`/`1` | 同 `state paused` / `eof` |
 
 **脱敏与隐私（硬约束）**：
 
 - 报告**只由上述白名单字段组成**，不包含文件路径、URL、媒体名、播放列表、音频设备全名、用户名等任何用户数据；
-- 所有字符串字段（`version`/`build`/`platform`/`decode_backend`/`render_backend`）只允许 `[A-Za-z0-9._+-]`，出现任何其它字符（路径分隔符、空格、中文等）**整串替换为 `redacted`**；空串为 `unknown`；
+- 所有字符串字段（`version`/`build`/`platform`/`decode_backend`/`render_backend`/`stall_cause`）只允许 `[A-Za-z0-9._+-]`，出现任何其它字符（路径分隔符、空格、中文等）**整串替换为 `redacted`**；空串为 `unknown`；
 - 数值项解析失败或非有限（`nan`/`inf`）一律回落到 `-1`，不会把 `nan`/`inf` 写进 JSON；
 - provider 不可用（例如嵌入宿主尚未接管、或未开始播放）时仍返回合法 JSON，各指标为 `-1`/`unknown`/`0`；
 - 与 `state metrics_json` 的区别：`diag` 额外带 `version`/`build`/`platform`/`rss_mb` 并经 token 脱敏、字段顺序/格式固定，作为**对外分享用的诊断快照**；`metrics_json` 更接近原始键值、不做脱敏，属于本机内部/可信调用方口径。
@@ -592,7 +597,7 @@ mnp_render_gl_stop();
 
 - `render_frame` 必须在**创建/持有 GL 上下文的那条线程**调用。返回 `-3` 表示当时没有 current 上下文（不再"假装画成功"，否则宿主回读到黑屏却拿到 `1`）；GLX/EGL 宿主都适用。
 - `rc=2` 表示同一帧不重绘，宿主可跳过 swap。
-- 状态优先用 `mnp_render_query_state("pos"/"dur"/"paused"/"eof"/"frame_ready"/"volume"/"speed"/"width"/"height")` 直读管线；还支持 11 个结构化诊断键 `"renders"/"drops"/"sync_diff_ms"/"queue"/"fps"/"decode_ms"/"render_ms"/"gpu_pass_ms"/"decode_backend"/"render_backend"/"metrics_json"`（与 IPC `state` 同一实现；`metrics_json` 建议缓冲 `>= 512`，Python SDK `state()` 用 1024）。`mnp_player_get_state` 也可用，但它是通用门面。
+- 状态优先用 `mnp_render_query_state("pos"/"dur"/"paused"/"eof"/"frame_ready"/"volume"/"speed"/"width"/"height")` 直读管线；还支持 12 个结构化诊断键 `"renders"/"drops"/"sync_diff_ms"/"queue"/"fps"/"decode_ms"/"render_ms"/"gpu_pass_ms"/"decode_backend"/"render_backend"/"stall_cause"/"metrics_json"`（与 IPC `state` 同一实现；`metrics_json` 建议缓冲 `>= 512`，Python SDK `state()` 用 1024）。嵌入宿主还可直接用 `mnp_render_query_diag(buf, cap)` 取脱敏单行诊断 JSON（返回写入字节数，0 表示无引擎/缓冲不足），或用 `mnp_render_export_diag(path)` 原子导出到指定路径（`path` 为空用默认时间戳文件名；0 成功、-1 无引擎、-2 写盘失败）；Python SDK 对应 `diag_report()` 与 `export_diag(path=None)`。`mnp_player_get_state` 也可用，但它是通用门面。
   其中 **`frame_ready` 是起播就绪判据**（1=已有可画的第一帧，或纯音频流无视频可画；0=还不该 swap），不能用 `pos` 代替：headless 有音频时媒体钟会冻到宿主第一次真正呈现。
 - 上下文丢失/重建后调用 `mnp_render_gl_forget_context()`。
 - 解码/渲染路径看引擎的 `[DECODE]` 结论行：嵌入式引擎本身不画，`渲染=` 会写 `宿主GL(...)`；零拷贝 sink 在宿主上下文就绪后挂接，届时会补一行 `[DECODE] 路径更新`（如 `传输=零拷贝 GL interop`）。`mnp_render_gl_query_sink_caps` 在 EGL 宿主上同样可用。

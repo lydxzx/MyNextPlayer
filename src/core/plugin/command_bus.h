@@ -24,7 +24,8 @@ struct ParsedCommand {
         AUDIO_DEVICE,      // str = 端点名或 id（具名选择，与启动配置同一语义）
         AUDIO_DEVICE_DEFAULT, // 恢复系统默认输出设备
         AUDIO_DEVICE_NEXT, // 循环切换（等价 A 键）
-        LOADFILE           // str = 文件路径（拖放的文本命令对等物：加入播放列表）
+        LOADFILE,          // str = 文件路径（拖放的文本命令对等物：加入播放列表）
+        DIAG_EXPORT        // 导出脱敏诊断报告 JSON 到当前目录（时间戳文件名）
     };
 
     Type type = Type::NONE;

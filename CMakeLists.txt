@@ -924,6 +924,14 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stats_line.cpp")
     mnp_add_test(test_stats_line logic tests/test_stats_line.cpp)
 endif()
+# 播放诊断仪·自动卡顿归因纯函数（纯头 pipeline/stall_attribution.h；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stall_attribution.cpp")
+    mnp_add_test(test_stall_attribution logic tests/test_stall_attribution.cpp)
+endif()
+# 播放诊断仪·诊断报告组装与原子导出（纯头 control/diag_report.h；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diag_export.cpp")
+    mnp_add_test(test_diag_export logic tests/test_diag_export.cpp)
+endif()
 # 播放诊断仪·脱敏诊断报告（diag JSON + 脱敏/解析边界 + IPC `diag` 往返；logic）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diag_report.cpp")
     mnp_add_test(test_diag_report logic tests/test_diag_report.cpp

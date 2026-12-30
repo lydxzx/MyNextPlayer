@@ -72,6 +72,9 @@ public:
     virtual double gpuVideoPassMs() const { return -1.0; }
     virtual std::string decodeBackendName() const { return std::string(); }
     virtual std::string renderBackendName() const { return std::string(); }
+    // 自动卡顿归因 token（none/decode/render/gpu/starved/sync/paused/eof）；
+    // 默认 none，AsyncPipeline 在丢帧被观察到时更新最近一次归因结果。
+    virtual std::string stallCauseName() const { return "none"; }
 
     // ---- 字幕 ----
     virtual void toggleSubtitle(bool show) = 0;

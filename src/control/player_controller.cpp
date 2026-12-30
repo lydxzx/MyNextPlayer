@@ -5,6 +5,7 @@
 #include "audio/audio_device_resolve.h"
 #include "pipeline/seek_coordinator.h"   // 【seek 时序台账】seektrace
 #include "pipeline/metrics_state.h"      // 只读诊断指标单一实现（IPC/嵌入共用）
+#include "control/diag_report.h"          // 脱敏诊断报告组装/落盘（单一实现）
 #include "util/log.h"
 #include <iostream>
 #include <sstream>
@@ -159,6 +160,9 @@ bool PlayerController::executeAction(KeyAction action) {
 
         case KeyAction::ITEM_PREV:
             return requestMediaNav(-1);
+
+        case KeyAction::DIAG_EXPORT:
+            return exportDiagnosticReport();
 
         default:
             return false;
@@ -552,6 +556,10 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
                 if (pipeline_) pipeline_->toggleStats();
                 break;
 
+            case MnpKey::D:  // D：导出脱敏播放诊断报告（当前目录时间戳 JSON）
+                exportDiagnosticReport();
+                break;
+
             // 播放控制
             case MnpKey::F:    // F：全屏切换
             case MnpKey::F11:
@@ -745,6 +753,9 @@ bool PlayerController::executeCommand(const ParsedCommand& pc) {
         case ParsedCommand::Type::LOADFILE:
             return addMediaFile(pc.str);
 
+        case ParsedCommand::Type::DIAG_EXPORT:
+            return exportDiagnosticReport();
+
         default:
             return false;
     }
@@ -796,6 +807,22 @@ std::string PlayerController::queryState(const std::string& key) {
         return diag_value;
     }
     return std::string();
+}
+
+bool PlayerController::exportDiagnosticReport(const std::string& path) {
+    if (!pipeline_) return false;
+    const std::string target = path.empty() ? diagDefaultReportPath() : path;
+    const std::string json = diagReportLineFromQuery(
+        [this](const char* key) { return queryState(key ? key : ""); });
+    const bool ok = diagWriteReportFile(target, json);
+    if (ok) {
+        const size_t sep = target.find_last_of("/\\");
+        const std::string name = (sep == std::string::npos) ? target : target.substr(sep + 1);
+        showOsd("已导出诊断: " + name, 2000, 1);
+    } else {
+        showOsd("诊断报告导出失败", 1500, 1);
+    }
+    return ok;
 }
 
 }}

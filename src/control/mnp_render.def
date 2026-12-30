@@ -9,6 +9,8 @@ EXPORTS
     mnp_render_gl_report_swap
     mnp_render_gl_running
     mnp_render_query_state
+    mnp_render_query_diag
+    mnp_render_export_diag
     mnp_render_gl_forget_context
     mnp_player_version
     mnp_player_default

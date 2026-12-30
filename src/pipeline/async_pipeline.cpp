@@ -53,6 +53,7 @@ extern "C" {
 #include "pipeline/present_count.h"     // 呈现记账的唯一口径（失败帧不许计数）
 #include "pipeline/path_tag.h"          // 顶栏解码路径标签的映射（纯函数，可单元测试）
 #include "pipeline/stats_line.h"        // 顶栏统计行文本组装（纯函数，可单元测试）
+#include "pipeline/stall_attribution.h"  // 丢帧归因（纯函数，可单元测试）
 #include "pipeline/vsync_pacer.h"       // 确定性 vsync 节拍的整数式（纯函数）
 #include "pipeline/render_loop_driver.h" // 渲染主循环驱动
 #include "pipeline/diag_ring.h"          // 【常开自诊断】环形链路记录/停摆落盘
@@ -1909,6 +1910,10 @@ std::string AsyncPipeline::decodeBackendName() const {
 std::string AsyncPipeline::renderBackendName() const {
     return std::string(jishi::render::renderBackendCanonical(jishi::render::renderBackendEnv()));
 }
+std::string AsyncPipeline::stallCauseName() const {
+    return std::string(stallCauseToken(
+        static_cast<StallCause>(stall_cause_.load(std::memory_order_relaxed))));
+}
 double AsyncPipeline::avgDecodeMs() {
     return decode_predictor_ ? decode_predictor_->getAvgDecodeTime() : 0.0;
 }
@@ -2389,6 +2394,23 @@ void AsyncPipeline::notePresentedFrame() {
     sl.drops = dropped_frames_.load(std::memory_order_relaxed);
     sl.sync_diff_ms = last_sync_diff_.load(std::memory_order_relaxed) * 1000.0;
     sl.gpu_pass_ms = render_tuner_.gpuVideoPassMs();
+    if (sl.drops != last_attributed_drops_) {
+        last_attributed_drops_ = sl.drops;
+        StallAttributionInput ai;
+        ai.paused = pause_.paused_.load(std::memory_order_relaxed);
+        ai.eof = eof_reached_.load(std::memory_order_relaxed);
+        ai.drops = sl.drops;
+        ai.frame_interval_ms = videoFpsIntervalMs();
+        ai.decode_ms = dec;
+        ai.render_ms = avgRenderMs();
+        ai.gpu_pass_ms = sl.gpu_pass_ms;
+        ai.queue = video_queue_ ? static_cast<int>(video_queue_->size()) : 0;
+        ai.sync_diff_ms = sl.sync_diff_ms;
+        stall_cause_.store(static_cast<int>(attributeStall(ai)),
+                           std::memory_order_relaxed);
+    }
+    const std::string stall_cause = stallCauseName();
+    sl.stall_cause = stall_cause.c_str();
     const std::string stats_line = formatStatsLine(sl);
     {
         std::lock_guard<std::mutex> lk(stats_text_mu_);

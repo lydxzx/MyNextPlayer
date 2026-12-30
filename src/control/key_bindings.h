@@ -31,7 +31,8 @@ enum class KeyAction {
     AB_LOOP,
     ITEM_NEXT,
     ITEM_PREV,
-    AUDIO_DEVICE    // 循环切换音频输出设备
+    AUDIO_DEVICE,   // 循环切换音频输出设备
+    DIAG_EXPORT     // 导出脱敏诊断报告 JSON（等价 D 键 / diag_export 命令）
 };
 
 // 轻量 input.conf：每行 "KEY command"（# 开头为注释，空白忽略）。

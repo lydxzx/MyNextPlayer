@@ -140,6 +140,7 @@ class MnpSDK:
                    "mnp_render_gl_render_frame", "mnp_render_gl_running",
                    "mnp_render_gl_forget_context", "mnp_render_gl_query_sink_caps",
                    "mnp_render_query_state",
+                   "mnp_render_query_diag", "mnp_render_export_diag",
                    "mnp_player_play", "mnp_player_pause", "mnp_player_toggle",
                    "mnp_player_seek", "mnp_player_seek_by",
                    "mnp_player_set_volume", "mnp_player_set_speed",
@@ -161,6 +162,10 @@ class MnpSDK:
         L.mnp_render_gl_forget_context.argtypes = []
         L.mnp_render_query_state.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
         L.mnp_render_query_state.restype = ctypes.c_int
+        L.mnp_render_query_diag.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        L.mnp_render_query_diag.restype = ctypes.c_int
+        L.mnp_render_export_diag.argtypes = [ctypes.c_char_p]
+        L.mnp_render_export_diag.restype = ctypes.c_int
         for fn in ("mnp_player_seek", "mnp_player_seek_by", "mnp_player_set_speed"):
             getattr(L, fn).argtypes = [ctypes.c_void_p, ctypes.c_double]
         L.mnp_player_set_volume.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -210,6 +215,19 @@ class MnpSDK:
         if n <= 0:
             return None
         return buf.value.decode("utf-8", "replace")
+
+    def diag_report(self):
+        # 脱敏单行诊断 JSON（schema=1，含指标/后端/stall_cause）；无引擎返回 None。
+        buf = ctypes.create_string_buffer(2048)
+        n = self.lib.mnp_render_query_diag(buf, len(buf))
+        if n <= 0:
+            return None
+        return buf.value.decode("utf-8", "replace")
+
+    def export_diag(self, path=None):
+        # 原子写脱敏诊断报告；path=None 写当前目录 diag_report_<时间戳>.json。
+        target = path.encode("utf-8") if path else b""
+        return self.lib.mnp_render_export_diag(target) == 0
 
     def get_state(self):
         st = MnpPlayerState()

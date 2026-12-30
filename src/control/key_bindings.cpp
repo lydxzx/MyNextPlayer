@@ -74,7 +74,9 @@ const CmdEntry kCommands[] = {
     {"playlist_prev", KeyAction::ITEM_PREV},
     {"item_prev", KeyAction::ITEM_PREV},
     {"audio_device", KeyAction::AUDIO_DEVICE},      // 
-    {"audio_device_next", KeyAction::AUDIO_DEVICE}  // 
+    {"audio_device_next", KeyAction::AUDIO_DEVICE},
+    {"diag_export", KeyAction::DIAG_EXPORT},
+    {"diag_report", KeyAction::DIAG_EXPORT}
 };
 
 std::string trim(const std::string& s) {

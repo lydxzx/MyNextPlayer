@@ -85,6 +85,7 @@ ParsedCommand CommandBus::parse(const std::string& line) {
         // 拖放的文本命令对等物：IPC/插件也能往播放列表里加歌（把拖放接进
         // 播放列表时，两条路径必须共用同一个 sink，否则只有 GUI 能用）。
         {"loadfile",           ParsedCommand::Type::LOADFILE,          true },
+        {"diag_export",        ParsedCommand::Type::DIAG_EXPORT,        false },
     };
 
     for (const Entry& e : kTable) {

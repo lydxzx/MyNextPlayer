@@ -21,6 +21,7 @@
 
 #include "pipeline/async_pipeline.h"
 #include "pipeline/metrics_state.h"   // 诊断指标单一实现（与查询接口共用）
+#include "control/diag_report.h"      // 脱敏诊断报告（查询/导出共用同一组装）
 #include "control/mnp_control.h"
 #include "control/render_engine_guard.h"
 #include "core/decoder/cuda_gfx.h"   // CUDA↔GL 零拷贝
@@ -1421,9 +1422,48 @@ void mnp_render_gl_report_swap(void) {
 // 状态表，直接问管线（只读、加锁），给宿主一个无延迟的基础状态快照。
 // 支持键：pos / dur / paused / eof / frame_ready / volume / speed / width / height
 // 以及结构化诊断键：renders / drops / sync_diff_ms / queue / fps / decode_ms /
-// render_ms / gpu_pass_ms / decode_backend / render_backend / metrics_json
+// render_ms / gpu_pass_ms / decode_backend / render_backend / stall_cause / metrics_json
 //（与 PlayerController::queryState 对应项语义一致；metrics_json 建议 cap >= 512，
 //   Python SDK state() 使用 1024 缓冲）。
+// 状态键读取（基础键 + 共享诊断键）；未知键返回 false。
+static bool queryRenderStateValue(jishi::pipeline::AsyncPipeline& p,
+                                  const char* key, std::string* out) {
+    std::string v;
+    char num[32];
+    if (strcmp(key, "pos") == 0) {
+        // 内核口径：任何片长下位置不为负，且不越过片长
+        double t = p.getCurrentTime();
+        const double d = p.getDuration();
+        if (!std::isfinite(t) || t < 0.0) t = 0.0;
+        if (d > 0 && t > d) t = d;
+        snprintf(num, sizeof(num), "%.3f", t);
+        v = num;
+    } else if (strcmp(key, "dur") == 0) {
+        snprintf(num, sizeof(num), "%.3f", p.getDuration());
+        v = num;
+    } else if (strcmp(key, "paused") == 0) {
+        v = p.isPaused() ? "1" : "0";
+    } else if (strcmp(key, "eof") == 0) {
+        v = p.eofReached() ? "1" : "0";
+    } else if (strcmp(key, "frame_ready") == 0) {
+        v = (!p.hasVideoStream() || p.hasDisplayFrame()) ? "1" : "0";
+    } else if (strcmp(key, "volume") == 0) {
+        v = std::to_string(p.getVolume());
+    } else if (strcmp(key, "speed") == 0) {
+        snprintf(num, sizeof(num), "%.3f", p.getSpeed());
+        v = num;
+    } else if (strcmp(key, "width") == 0) {
+        v = std::to_string(p.getVideoWidth());
+    } else if (strcmp(key, "height") == 0) {
+        v = std::to_string(p.getVideoHeight());
+    } else if (!jishi::pipeline::queryDiagnosticState(
+                   p, key, p.isPaused() ? 1 : 0, p.eofReached() ? 1 : 0, &v)) {
+        return false;
+    }
+    if (out) *out = v;
+    return true;
+}
+
 int mnp_render_query_state(const char* key, char* buf, int cap) {
     if (!key || !buf || cap <= 0) {
         return 0;
@@ -1434,37 +1474,8 @@ int mnp_render_query_state(const char* key, char* buf, int cap) {
         if (!g_impl || !g_impl->pipeline) {
             return 0;
         }
-        jishi::pipeline::AsyncPipeline& p = *g_impl->pipeline;
         std::string v;
-        char num[32];
-        if (strcmp(key, "pos") == 0) {
-            // 内核口径：任何片长下位置不为负，且不越过片长
-            double t = p.getCurrentTime();
-            const double d = p.getDuration();
-            if (!std::isfinite(t) || t < 0.0) t = 0.0;
-            if (d > 0 && t > d) t = d;
-            snprintf(num, sizeof(num), "%.3f", t);
-            v = num;
-        } else if (strcmp(key, "dur") == 0) {
-            snprintf(num, sizeof(num), "%.3f", p.getDuration());
-            v = num;
-        } else if (strcmp(key, "paused") == 0) {
-            v = p.isPaused() ? "1" : "0";
-        } else if (strcmp(key, "eof") == 0) {
-            v = p.eofReached() ? "1" : "0";
-        } else if (strcmp(key, "frame_ready") == 0) {
-            v = (!p.hasVideoStream() || p.hasDisplayFrame()) ? "1" : "0";
-        } else if (strcmp(key, "volume") == 0) {
-            v = std::to_string(p.getVolume());
-        } else if (strcmp(key, "speed") == 0) {
-            snprintf(num, sizeof(num), "%.3f", p.getSpeed());
-            v = num;
-        } else if (strcmp(key, "width") == 0) {
-            v = std::to_string(p.getVideoWidth());
-        } else if (strcmp(key, "height") == 0) {
-            v = std::to_string(p.getVideoHeight());
-        } else if (!jishi::pipeline::queryDiagnosticState(
-                       p, key, p.isPaused() ? 1 : 0, p.eofReached() ? 1 : 0, &v)) {
+        if (!queryRenderStateValue(*g_impl->pipeline, key, &v)) {
             return 0;  // 未知键（buf 已是空串）
         }
         const int n = (int)v.size();
@@ -1476,6 +1487,50 @@ int mnp_render_query_state(const char* key, char* buf, int cap) {
     } catch (...) {
         buf[0] = '\0';
         return 0;
+    }
+}
+
+int mnp_render_query_diag(char* buf, int cap) {
+    if (!buf || cap <= 0) return 0;
+    buf[0] = '\0';
+    try {
+        std::lock_guard<std::mutex> lk(g_impl_mutex);
+        if (!g_impl || !g_impl->pipeline) return 0;
+        jishi::pipeline::AsyncPipeline& p = *g_impl->pipeline;
+        const std::string json = jishi::control::diagReportLineFromQuery(
+            [&p](const char* key) {
+                std::string v;
+                return queryRenderStateValue(p, key, &v) ? v : std::string();
+            });
+        const int n = (int)json.size();
+        if (n >= cap) return 0;
+        memcpy(buf, json.c_str(), (size_t)n + 1);
+        return n;
+    } catch (...) {
+        buf[0] = '\0';
+        return 0;
+    }
+}
+
+int mnp_render_export_diag(const char* path) {
+    std::string json;
+    try {
+        {
+            std::lock_guard<std::mutex> lk(g_impl_mutex);
+            if (!g_impl || !g_impl->pipeline) return -1;
+            jishi::pipeline::AsyncPipeline& p = *g_impl->pipeline;
+            json = jishi::control::diagReportLineFromQuery(
+                [&p](const char* key) {
+                    std::string v;
+                    return queryRenderStateValue(p, key, &v) ? v : std::string();
+                });
+        }
+        const std::string target =
+            (path && *path) ? std::string(path)
+                            : jishi::control::diagDefaultReportPath();
+        return jishi::control::diagWriteReportFile(target, json) ? 0 : -2;
+    } catch (...) {
+        return -1;
     }
 }
 
