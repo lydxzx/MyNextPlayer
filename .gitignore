@@ -100,6 +100,9 @@ win.png
 # rebuild_dist_win.bat 是双击重建 Windows dist 的本机脚本，路径与 vcpkg 前缀
 # 都是本机事实，公开镜像不该带
 scripts/rebuild_dist_win.bat
+# rebuild_linux_packages.sh 依赖本机 /opt/jammy-rootfs + bwrap 命名空间一键重建
+# 三件套，云端 CI 不调用（build.yml 直接调打包脚本），公开镜像不适用
+scripts/rebuild_linux_packages.sh
 
 # ===== 本地评审/变更历史草稿（不入库）=====
 docs/history/

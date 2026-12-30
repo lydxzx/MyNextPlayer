@@ -25,7 +25,6 @@ SCRIPT_FILES = {
     "scripts/fetch_static_deps_win.sh", "scripts/build_linux_deps.sh",
     "scripts/make_static_deps_bundle_win.sh",
     "scripts/make_appimage_linux.sh", "scripts/make_linux_packages.sh",
-    "scripts/rebuild_linux_packages.sh",
     # docs/REPO_POLICY.md §2「卫生门禁」行明确列为必须提交（公开白名单）
     "scripts/check_repo_hygiene.ps1",
 }
@@ -63,6 +62,10 @@ def changed_paths(root: Path) -> list[str]:
         if len(entry) < 4:
             continue
         xy, path = entry[:2], entry[3:]
+        # 纯删除（含 git rm --cached 的暂存删除）不会把文件带进仓库，风险方向
+        # 相反；迁移私有文件时若仍按白名单卡删除会误报，故只校验新增/修改/重命名。
+        if xy.replace(" ", "") == "D":
+            continue
         if "R" in xy or "C" in xy:
             if i < len(fields):
                 i += 1
@@ -77,7 +80,7 @@ def selftest() -> int:
         "docs/history/old.md": False,
         "tests/test_audio.cpp": False,
         "tools/check_repo_policy.py": True,
-        "scripts/rebuild_linux_packages.sh": True,
+        "scripts/rebuild_linux_packages.sh": False,   # §3 本机构建脚本，不入库
         "scripts/check_repo_hygiene.ps1": True,
         "THIRD_PARTY_NOTICES.md": True,
         "python/test_mnp.py": False,

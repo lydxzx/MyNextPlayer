@@ -24,7 +24,7 @@
 | 构建入口 | `CMakeLists.txt`、`third_party_libs.cmake`、`cmake/**` | `cmake/embed_font.py` 属构建期必需 |
 | 构建预设 | `CMakePresets.json`（若新增） | 当前不存在，新增时入库 |
 | 依赖获取脚本 | `setup_ffmpeg.sh`、`scripts/setup_windows_deps.sh`、`scripts/fetch_ffmpeg_win.sh`、`scripts/fetch_static_deps_win.sh`、`scripts/build_linux_deps.sh`、`scripts/make_static_deps_bundle_win.sh` | `docs/BUILD.md` 的 Linux/Windows/打包流程逐条引用 |
-| 打包脚本 | `scripts/make_appimage_linux.sh`、`scripts/make_linux_packages.sh`、`scripts/rebuild_linux_packages.sh` | 生成 Linux 分发物（AppImage / deb / rpm / tar.gz）；产物一律不入库 |
+| 打包脚本 | `scripts/make_appimage_linux.sh`、`scripts/make_linux_packages.sh` | 生成 Linux 分发物（AppImage / deb / rpm / tar.gz）；产物一律不入库；由云端 `.github/workflows/build.yml` 直接调用 |
 | 卫生门禁 | `scripts/check_repo_hygiene.ps1` | public 仓库提交前扫描：token/私钥/内网 IP/用户目录绝对路径；`-SelfTest` 为负样本自检 |
 | 依赖清单 | `third_party/MANIFEST.md` | 第三方库版本、来源、许可证与校验对照 |
 | Linux 依赖（不入库） | 由 `scripts/build_linux_deps.sh` 源码编到 `MNP_DEPS_PREFIX`；仅 `third_party/fontconfig/etc` 文本配置入库 | 见 §5.1，预编译 `.a` 已于 `898de6e` 移除 |
@@ -53,7 +53,7 @@
 | 播放源/媒体 | 任何 `.m3u`、`.m3u8`、`.ts`、`.m4s`、`.mp4`、`.mkv`、`.mpd`、抓包、截图样本 | **敏感 + 体积** |
 | 一次性脚本 | `auto_verify.sh`、`compare_benchmark.sh`、`monitor_player.sh`、`test_render_backends.sh`、压测/探针脚本 | 私有测试资产 |
 | 本地启动 | `play_hls.sh/.bat`、`mnp_win_play.bat`、`run_linux_player.bat`、`.jishi_player.conf(.example)` | 只服务本机 |
-| 本机构建脚本 | `scripts/rebuild_dist_win.bat` | 双击重建 Windows `dist` 用；内含本机 vcpkg 前缀与盘符，公开镜像不适用 |
+| 本机构建脚本 | `scripts/rebuild_dist_win.bat`、`scripts/rebuild_linux_packages.sh` | 双击/本机一键重建分发物用；前者含本机 vcpkg 前缀与盘符，后者依赖本机 `/opt/jammy-rootfs` + bwrap 命名空间布局；云端 CI 不调用（`build.yml` 直接调打包脚本），公开镜像不适用 |
 | 评审/变更历史草稿 | `docs/history/`、`linux.png`、`win.png` | 本机草稿与界面截图，非产品资产 |
 | 字节码 | `*.pyc`、`__pycache__/` | 可再生成 |
 | 脚手架 | `third_party/**/tmp/**`、`third_party/**/src/*-stamp/**` | FetchContent 中间态 |

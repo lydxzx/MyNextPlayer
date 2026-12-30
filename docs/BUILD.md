@@ -336,7 +336,6 @@ AppImage 把构建机 `ldd` 出的共享库（glibc / GL / Vulkan / DRM 除外�
 支持拖放。打包脚本用 `python3` 生成图标。
 
 首次下载 appimagetool 时必须设置 `MNP_APPIMAGETOOL_SHA256`；已有缓存工具时可直接复用。
-`scripts/rebuild_linux_packages.sh` 会自动计算缓存工具哈希并在命名空间内校验，无需额外设置。
 AppImage、DEB/RPM/tar.gz 与 CMake `dist` 都会强制要求并检查 FFmpeg 许可证实际进入成品；
 缺少 `share/doc/ffmpeg/LICENSE.md` 或 `COPYING.LGPLv2.1` 时打包失败。
 
