@@ -72,6 +72,10 @@ inline std::filesystem::path& errorDumpPathRef() {
     static std::filesystem::path p;
     return p;
 }
+inline std::chrono::steady_clock::time_point& errorDumpRetryAfterRef() {
+    static std::chrono::steady_clock::time_point v{};
+    return v;
+}
 inline bool& stallDumpDoneRef() { static bool v = false; return v; }
 inline bool& errorDumpFailNotifiedRef() { static bool v = false; return v; }
 inline bool& stallDumpFailNotifiedRef() { static bool v = false; return v; }
@@ -511,6 +515,10 @@ inline void dumpErrorRing() noexcept {
         if (!ringEnabledRef().load(std::memory_order_relaxed)) return;
         std::lock_guard<std::mutex> dump_lock(dumpMutexRef());
         if (errorDumpStageRef() == 2) return;
+        if (errorDumpStageRef() == 1 &&
+            std::chrono::steady_clock::now() < errorDumpRetryAfterRef()) {
+            return;
+        }
 
         std::deque<Entry> copy;
         {
@@ -530,6 +538,8 @@ inline void dumpErrorRing() noexcept {
             if (!contains_error_line(copy)) return;
             if (!writeDiagDumpWithNotice(errorDumpPathRef(), "error", copy,
                                          errorDumpFailNotifiedRef())) {
+                errorDumpRetryAfterRef() =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(1);
                 return;
             }
             errorDumpStageRef() = 2;
