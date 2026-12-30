@@ -13,6 +13,7 @@
 //     不把 NaN/Inf 写进 JSON（保持单行合法 JSON）。
 //   · 输出保证单行，可直接作为 IPC 行协议应答。
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -22,12 +23,15 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 
 #include "mnp/version.h"
 #include "pipeline/startup_probe.h"   // Windows: K32GetProcessMemoryInfo 手写布局
 
 #ifndef _WIN32
 #include <unistd.h>
+#else
+#include <process.h>
 #endif
 
 namespace jishi { namespace control {
@@ -214,9 +218,23 @@ inline std::string diagDefaultReportPath(const std::string& dir = std::string())
 
 inline bool diagWriteReportFile(const std::string& path, const std::string& json) {
     if (path.empty()) return false;
+    std::filesystem::path tmp;
     try {
         const std::filesystem::path target = std::filesystem::u8path(path);
-        const std::filesystem::path tmp = std::filesystem::u8path(path + ".tmp");
+        static std::atomic<unsigned long long> seq_counter{0};
+        const unsigned long long seq =
+            seq_counter.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+        const long long pid = static_cast<long long>(_getpid());
+        tmp = target.parent_path() /
+              (target.filename().wstring() + L"." + std::to_wstring(pid) + L"." +
+               std::to_wstring(seq) + L".tmp");
+#else
+        const long long pid = static_cast<long long>(getpid());
+        tmp = target.parent_path() /
+              (target.filename().string() + "." + std::to_string(pid) + "." +
+               std::to_string(seq) + ".tmp");
+#endif
         {
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
             if (!out.is_open()) return false;
@@ -230,18 +248,35 @@ inline bool diagWriteReportFile(const std::string& path, const std::string& json
                 return false;
             }
             out.close();
+            if (!out) {
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
         }
         std::error_code ec;
-        std::filesystem::rename(tmp, target, ec);
-        if (ec) {
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            std::filesystem::rename(tmp, target, ec);
+            if (!ec) return true;
+#if defined(_WIN32)
+            // 同目标并发替换时 Windows 可能短暂返回 ACCESS_DENIED/SHARING_VIOLATION；
+            // 仅对可瞬态恢复的错误重试，且每次写的暂存文件唯一、最终 rename 原子。
+            if (ec.value() != 5 && ec.value() != 32) break;
+#else
+            break;
+#endif
+            if (attempt + 1 < 16) std::this_thread::yield();
+        }
+        {
             std::error_code ignore;
             std::filesystem::remove(tmp, ignore);
-            return false;
         }
-        return true;
+        return false;
     } catch (...) {
-        std::error_code ignore;
-        std::filesystem::remove(std::filesystem::u8path(path + ".tmp"), ignore);
+        if (!tmp.empty()) {
+            std::error_code ignore;
+            std::filesystem::remove(tmp, ignore);
+        }
         return false;
     }
 }

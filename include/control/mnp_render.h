@@ -88,7 +88,8 @@ int  mnp_render_query_state(const char* key, char* buf, int cap);
  * 建议 cap>=1024。 */
 int  mnp_render_query_diag(char* buf, int cap);
 
-/* 【嵌入式诊断报告落盘】把同一份脱敏 JSON 原子写入 path（先 .tmp 再 rename）；
+/* 【嵌入式诊断报告落盘】把同一份脱敏 JSON 原子写入 path（先写唯一同目录 .tmp 再 rename；
+ * 并发写同一路径为原子后写覆盖先写）；
  * path 为空/NULL 时写到当前目录 diag_report_YYYYMMDD_HHMMSS.json。
  * 返回：0=成功；-1=参数/引擎不可用；-2=写盘/替换失败（.tmp 已清理）。 */
 int  mnp_render_export_diag(const char* path);

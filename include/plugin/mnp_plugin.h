@@ -24,6 +24,8 @@
  *   speed <0.25..4>
  *   audio_device <name|id>
  *   audio_device_default
+ *   loadfile <path>   加入播放列表
+ *   diag_export       导出脱敏诊断报告到当前目录
  *   screenshot / fullscreen / view_mode
  *   sub_toggle / sub_track / audio_track
  *   frame_step / ab_loop / next / prev
@@ -33,7 +35,8 @@
  *   pos / dur / volume / speed / paused / eof / audio_device / width / height
  *   path / title
  *   以及结构化诊断键 renders / drops / sync_diff_ms / queue / fps / decode_ms /
- *   render_ms / gpu_pass_ms / decode_backend / render_backend / metrics_json
+ *   render_ms / gpu_pass_ms / decode_backend / render_backend / stall_cause /
+ *   metrics_json
  *   （与 PlayerController::queryState 同口径；未知 key 返回 NULL）
  */
 #ifndef MNP_PLUGIN_H
