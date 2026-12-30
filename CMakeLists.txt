@@ -839,6 +839,12 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_log_ring_disabled_flush.cpp")
     mnp_add_test(test_log_ring_disabled_flush logic tests/test_log_ring_disabled_flush.cpp)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_log_concurrent_dump.cpp")
+    mnp_add_test(test_log_concurrent_dump logic tests/test_log_concurrent_dump.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_log_dump_failure_notice.cpp")
+    mnp_add_test(test_log_dump_failure_notice logic tests/test_log_dump_failure_notice.cpp)
+endif()
 
 # P2-S4 / P3-S1：Win32 VK 与 SDL keysym → MnpKey 同表映射对照（Win32 TU 仅 Windows 可编）
 if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_map.cpp")

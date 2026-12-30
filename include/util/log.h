@@ -73,6 +73,8 @@ inline std::filesystem::path& errorDumpPathRef() {
     return p;
 }
 inline bool& stallDumpDoneRef() { static bool v = false; return v; }
+inline bool& errorDumpFailNotifiedRef() { static bool v = false; return v; }
+inline bool& stallDumpFailNotifiedRef() { static bool v = false; return v; }
 inline std::mutex& mutexRef() { static std::mutex m; return m; }
 inline std::deque<Entry>& ringRef() { static std::deque<Entry> r; return r; }
 inline std::ofstream& fileRef() { static std::ofstream f; return f; }
@@ -394,7 +396,9 @@ inline void line(Level lv, Sink sink, const char* tag, const std::string& text) 
 // 把当前 ring 快照写到指定诊断文件；成功写完并关闭才返回 true。
 // 首次落盘与 [ERROR] 后续同路径覆盖写共用，保持文件头/时间戳格式完全一致。
 inline bool writeRingDumpFile(const std::filesystem::path& path, const char* reason,
-                              const std::deque<Entry>& copy) {
+                              const std::deque<Entry>& copy, bool notify_open_failure,
+                              bool& failure_notice_emitted) {
+    failure_notice_emitted = false;
     if (copy.empty()) return false;
 #ifdef _WIN32
     const long pid = static_cast<long>(_getpid());
@@ -403,7 +407,10 @@ inline bool writeRingDumpFile(const std::filesystem::path& path, const char* rea
 #endif
     std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
-        std::fprintf(stderr, "[Diag] 诊断落盘失败：无法打开 %s\n", path.string().c_str());
+        if (notify_open_failure) {
+            std::fprintf(stderr, "[Diag] 诊断落盘失败：无法打开 %s\n", path.string().c_str());
+            failure_notice_emitted = true;
+        }
         return false;
     }
     out << "# MyNextPlayer diagnostics\n";
@@ -442,6 +449,16 @@ inline void emitDiagSavedNotice(size_t count, const std::filesystem::path& path)
     std::fflush(stderr);
 }
 
+// 写盘并保证同一来源（error/stall）的既有打开失败提示最多打印一次；
+// 失败时不推进状态，后续调用仍会重试写盘，但不再重复刷 stderr。
+inline bool writeDiagDumpWithNotice(const std::filesystem::path& path, const char* reason,
+                                    const std::deque<Entry>& copy, bool& fail_notified) {
+    bool emitted = false;
+    if (writeRingDumpFile(path, reason, copy, !fail_notified, emitted)) return true;
+    if (emitted) fail_notified = true;
+    return false;
+}
+
 // 通用诊断落盘（stall 等）：一次性但只记自己的标志，不触碰 error 状态机。
 // 锁序固定 dumpMutexRef() → mutexRef()（拷贝 ring 时短暂取后者）；文件 I/O 在
 // dumpMutex 外层锁内做，不持 mutexRef()，避免阻塞热路径日志写入或反向加锁。
@@ -461,7 +478,7 @@ inline void dumpRing(const char* reason) noexcept {
         if (copy.empty()) return;
 
         const std::filesystem::path path = makeDiagDumpPath();
-        if (!writeRingDumpFile(path, reason, copy)) return;
+        if (!writeDiagDumpWithNotice(path, reason, copy, stallDumpFailNotifiedRef())) return;
         stallDumpDoneRef() = true;
         emitDiagSavedNotice(copy.size(), path);
     } catch (...) {
@@ -495,13 +512,18 @@ inline void dumpErrorRing() noexcept {
 
         if (errorDumpStageRef() == 1) {
             if (!contains_error_line(copy)) return;
-            if (!writeRingDumpFile(errorDumpPathRef(), "error", copy)) return;
+            if (!writeDiagDumpWithNotice(errorDumpPathRef(), "error", copy,
+                                         errorDumpFailNotifiedRef())) {
+                return;
+            }
             errorDumpStageRef() = 2;
             return;
         }
 
         const std::filesystem::path path = makeDiagDumpPath();
-        if (!writeRingDumpFile(path, "error", copy)) return;
+        if (!writeDiagDumpWithNotice(path, "error", copy, errorDumpFailNotifiedRef())) {
+            return;
+        }
         errorDumpPathRef() = path;
         emitDiagSavedNotice(copy.size(), path);
         errorDumpStageRef() = contains_error_line(copy) ? 2 : 1;
