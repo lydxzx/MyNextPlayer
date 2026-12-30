@@ -64,7 +64,15 @@ inline constexpr long long kFileFlushBytes = 64LL * 1024;
 inline std::atomic<int>& levelRef() { static std::atomic<int> v{static_cast<int>(Level::Info)}; return v; }
 inline std::atomic<bool>& ringEnabledRef() { static std::atomic<bool> v{true}; return v; }
 inline std::atomic<bool>& fileAllLevelsRef() { static std::atomic<bool> v{false}; return v; }
-inline std::atomic<bool>& dumpStartedRef() { static std::atomic<bool> v{false}; return v; }
+inline std::mutex& dumpMutexRef() { static std::mutex m; return m; }
+// 错误诊断落盘状态机（受 dumpMutexRef 保护）：0=未落盘，1=已落盘但尚无 [ERROR] 行，
+// 2=已含 [ERROR] 的完整落盘。stall 等通用落盘单独记账，不占用/不阻塞 error 状态。
+inline int& errorDumpStageRef() { static int v = 0; return v; }
+inline std::filesystem::path& errorDumpPathRef() {
+    static std::filesystem::path p;
+    return p;
+}
+inline bool& stallDumpDoneRef() { static bool v = false; return v; }
 inline std::mutex& mutexRef() { static std::mutex m; return m; }
 inline std::deque<Entry>& ringRef() { static std::deque<Entry> r; return r; }
 inline std::ofstream& fileRef() { static std::ofstream f; return f; }
@@ -280,6 +288,7 @@ inline const char* levelName(Level lv) {
 }
 
 inline void dumpRing(const char* reason) noexcept;
+inline void dumpErrorRing() noexcept;
 
 inline void storeLine(Level lv, Sink sink, std::string&& line) {
     const auto now = std::chrono::steady_clock::now();
@@ -335,7 +344,7 @@ inline void emitText(Level lv, Sink sink, const char* tag, std::string text) noe
         std::fprintf(f, "%s\n", line.c_str());
         std::fflush(f);
     }
-    if (lv == Level::Error) dumpRing("error");
+    if (lv == Level::Error) dumpErrorRing();
 }
 
 // 格式化的公共实现（C 桥 mnp_log_emit_c 也走这里，避免两处各写一套）。
@@ -382,37 +391,20 @@ inline void line(Level lv, Sink sink, const char* tag, const std::string& text) 
     emitText(lv, sink, tag, text);
 }
 
-inline void dumpRing(const char* reason) noexcept {
-    init();
-    if (!ringEnabledRef().load(std::memory_order_relaxed)) return;
-    if (dumpStartedRef().exchange(true)) return;
-
-    std::deque<Entry> copy;
-    {
-        std::lock_guard<std::mutex> lock(mutexRef());
-        copy = ringRef();
-        flushFileLocked(std::chrono::steady_clock::now());
-    }
-    if (copy.empty()) return;
-
-    std::error_code ec;
-    std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
-    if (ec) dir = std::filesystem::current_path(ec);
+// 把当前 ring 快照写到指定诊断文件；成功写完并关闭才返回 true。
+// 首次落盘与 [ERROR] 后续同路径覆盖写共用，保持文件头/时间戳格式完全一致。
+inline bool writeRingDumpFile(const std::filesystem::path& path, const char* reason,
+                              const std::deque<Entry>& copy) {
+    if (copy.empty()) return false;
 #ifdef _WIN32
     const long pid = static_cast<long>(_getpid());
 #else
     const long pid = static_cast<long>(getpid());
 #endif
-    const long long uid = static_cast<long long>(
-        std::chrono::system_clock::now().time_since_epoch().count());
-    char name[96];
-    std::snprintf(name, sizeof(name), "mnp_diag_%ld_%lld.log", pid, uid);
-    const std::filesystem::path path = dir / name;
-
     std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         std::fprintf(stderr, "[Diag] 诊断落盘失败：无法打开 %s\n", path.string().c_str());
-        return;
+        return false;
     }
     out << "# MyNextPlayer diagnostics\n";
     out << "# reason=" << (reason ? reason : "?") << " pid=" << pid
@@ -425,9 +417,96 @@ inline void dumpRing(const char* reason) noexcept {
         out << stamp << e.line << '\n';
     }
     out.close();
-    std::fprintf(stderr, "[Diag] 最近 %zu 条诊断已保存: %s\n", copy.size(),
+    return static_cast<bool>(out);
+}
+
+inline std::filesystem::path makeDiagDumpPath() {
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+    if (ec) dir = std::filesystem::current_path(ec);
+#ifdef _WIN32
+    const long pid = static_cast<long>(_getpid());
+#else
+    const long pid = static_cast<long>(getpid());
+#endif
+    const long long uid = static_cast<long long>(
+        std::chrono::system_clock::now().time_since_epoch().count());
+    char name[96];
+    std::snprintf(name, sizeof(name), "mnp_diag_%ld_%lld.log", pid, uid);
+    return dir / name;
+}
+
+inline void emitDiagSavedNotice(size_t count, const std::filesystem::path& path) {
+    std::fprintf(stderr, "[Diag] 最近 %zu 条诊断已保存: %s\n", count,
                  path.string().c_str());
     std::fflush(stderr);
+}
+
+// 通用诊断落盘（stall 等）：一次性但只记自己的标志，不触碰 error 状态机。
+// 锁序固定 dumpMutexRef() → mutexRef()（拷贝 ring 时短暂取后者）；文件 I/O 在
+// dumpMutex 外层锁内做，不持 mutexRef()，避免阻塞热路径日志写入或反向加锁。
+inline void dumpRing(const char* reason) noexcept {
+    try {
+        init();
+        flushFile();   // MNP_LOG_RING=0 时也要把主日志文件里未到周期的缓冲行落盘
+        if (!ringEnabledRef().load(std::memory_order_relaxed)) return;
+        std::lock_guard<std::mutex> dump_lock(dumpMutexRef());
+        if (stallDumpDoneRef()) return;
+
+        std::deque<Entry> copy;
+        {
+            std::lock_guard<std::mutex> lock(mutexRef());
+            copy = ringRef();
+        }
+        if (copy.empty()) return;
+
+        const std::filesystem::path path = makeDiagDumpPath();
+        if (!writeRingDumpFile(path, reason, copy)) return;
+        stallDumpDoneRef() = true;
+        emitDiagSavedNotice(copy.size(), path);
+    } catch (...) {
+    }
+}
+
+// Error 自动落盘两阶段状态机：首条 Error 写出当前 ring（并缓存路径、只提示一次），
+// 若快照里还没有文本 `[ERROR]` 行则置 stage=1；后续某条 Error 让 ring 出现
+// `[ERROR]` 行时，截断覆盖写回同一路径并置 stage=2（不再打印第二条 [Diag]）。
+inline void dumpErrorRing() noexcept {
+    try {
+        init();
+        flushFile();   // 同上：入口先刷主日志缓冲，保证关键 Error 不留在内存缓冲
+        if (!ringEnabledRef().load(std::memory_order_relaxed)) return;
+        std::lock_guard<std::mutex> dump_lock(dumpMutexRef());
+        if (errorDumpStageRef() == 2) return;
+
+        std::deque<Entry> copy;
+        {
+            std::lock_guard<std::mutex> lock(mutexRef());
+            copy = ringRef();
+        }
+        if (copy.empty()) return;
+
+        auto contains_error_line = [](const std::deque<Entry>& snap) {
+            for (const auto& e : snap) {
+                if (e.line.find("[ERROR]") != std::string::npos) return true;
+            }
+            return false;
+        };
+
+        if (errorDumpStageRef() == 1) {
+            if (!contains_error_line(copy)) return;
+            if (!writeRingDumpFile(errorDumpPathRef(), "error", copy)) return;
+            errorDumpStageRef() = 2;
+            return;
+        }
+
+        const std::filesystem::path path = makeDiagDumpPath();
+        if (!writeRingDumpFile(path, "error", copy)) return;
+        errorDumpPathRef() = path;
+        emitDiagSavedNotice(copy.size(), path);
+        errorDumpStageRef() = contains_error_line(copy) ? 2 : 1;
+    } catch (...) {
+    }
 }
 
 }  // namespace jishi::log
