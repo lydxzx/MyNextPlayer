@@ -28,6 +28,7 @@ struct BitmapSubEvent {
     double start = 0.0;                 // 秒
     double end = 0.0;                   // 秒；<= start 表示持续到下一事件
     std::vector<BitmapSubRect> rects;   // 空 = 清屏/无显示
+    uint64_t generation = 0;            // 事件代际（Track::push 赋单调递增序号）
 };
 
 inline void bitmapsubBlendOver(uint8_t* dst, const uint8_t* src) {
@@ -94,9 +95,11 @@ inline void composeBitmapSubtitle(const BitmapSubEvent& ev, int src_w, int src_h
 
 class BitmapSubtitleTrack {
 public:
-    // 按 start 稳定插入（同 start 保留到达顺序）；超过上限时丢弃前一半旧事件
+    // 按 start 稳定插入（同 start 保留到达顺序）；超过上限时丢弃前一半旧事件。
+    // 每次 push 赋唯一递增 generation，使同时间戳内容更新也能触发画布重合成。
     void push(BitmapSubEvent ev) {
         std::lock_guard<std::mutex> lk(mu_);
+        ev.generation = next_gen_++;
         if (events_.size() >= 1024) {
             events_.erase(events_.begin(),
                           events_.begin() + static_cast<std::ptrdiff_t>(events_.size() / 2));
@@ -137,6 +140,7 @@ public:
 private:
     mutable std::mutex mu_;
     std::vector<BitmapSubEvent> events_;
+    uint64_t next_gen_ = 1;
 };
 
 }}  // namespace jishi::subtitle

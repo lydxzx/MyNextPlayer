@@ -3,10 +3,12 @@
 
 // 内嵌位图字幕流解码（PGS / VobSub-dvdsub / DVB 等）：
 // 用 FFmpeg 字幕解码器把压缩包解成 AVSubtitle，转成 BitmapSubEvent（RGBA rect）。
-// 仅 demux 线程调用；渲染线程只读 BitmapSubtitleTrack。
+// 解码器内部状态（AVCodecContext）由互斥锁保护：demux 线程 decode，
+// 渲染/seek 线程可并发 flush/close；渲染线程只读 BitmapSubtitleTrack。
 
 #include "subtitle/bitmap_subtitle.h"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -40,7 +42,10 @@ public:
 
     bool open(AVFormatContext* fmt, int stream_index);
     void close();
-    bool isOpen() const { return ctx_ != nullptr; }
+    bool isOpen() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ctx_ != nullptr;
+    }
 
     // 解码一个包：成功返回 true（*got_any 表示是否产出事件）；事件追加进 out。
     bool decode(const AVPacket* pkt, std::vector<BitmapSubEvent>* out, bool* got_any);
@@ -49,6 +54,9 @@ public:
     void flush();
 
 private:
+    void closeLocked();  // 调用方已持 mu_
+
+    mutable std::mutex mu_;
     AVCodecContext* ctx_ = nullptr;
     AVRational time_base_{0, 1};
 };

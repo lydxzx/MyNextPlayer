@@ -122,6 +122,11 @@ namespace jishi { namespace control {
 
         // 键位绑定表（~/.jishi_player_input.conf，未配置则全默认）
         KeyBindings bindings_;
+        // KeyDown 触发 seek 累积时的 (key,mods)：KeyUp 时修饰键可能已先松开，
+        // 结算必须按按下时的绑定判定，避免漏结算或误判成无修饰默认键。
+        bool seek_key_held_ = false;
+        jishi::platform::MnpKey seek_key_ = jishi::platform::MnpKey::Empty;
+        unsigned seek_key_mods_ = jishi::platform::MnpModNone;
         int osd_duration_ms_ = 0;  // 配置覆盖值（0=沿用调用方时长）
         
         // 音量状态

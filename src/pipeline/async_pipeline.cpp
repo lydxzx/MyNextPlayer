@@ -1158,7 +1158,7 @@ void AsyncPipeline::setupBitmapSubtitles() {
     }
     bitmap_sub_decoder_ = std::move(dec);
     bitmap_sub_stream_ = idx;
-    bitmap_sub_canvas_start_ = -1e30;
+    bitmap_sub_canvas_gen_ = 0;
     MNP_LOGI_OUT("Subtitle", "bitmap_sub.open stream=%d", idx);
 }
 
@@ -1167,7 +1167,7 @@ void AsyncPipeline::teardownBitmapSubtitles() {
     bitmap_sub_stream_ = -1;
     bitmap_sub_track_.clear();
     bitmap_sub_canvas_.clear();
-    bitmap_sub_canvas_start_ = -1e30;
+    bitmap_sub_canvas_gen_ = 0;
     bitmap_sub_canvas_w_ = 0;
     bitmap_sub_canvas_h_ = 0;
     bitmap_sub_canvas_dirty_ = false;
@@ -1177,7 +1177,7 @@ void AsyncPipeline::resetBitmapSubtitleState() {
     // 换源/seek：丢弃已解码事件与解码器内部状态（PGS 是状态机，seek 后需重同步）
     if (bitmap_sub_decoder_) bitmap_sub_decoder_->flush();
     bitmap_sub_track_.clear();
-    bitmap_sub_canvas_start_ = -1e30;
+    bitmap_sub_canvas_gen_ = 0;
     bitmap_sub_canvas_dirty_ = true;
 }
 
@@ -1205,11 +1205,11 @@ void AsyncPipeline::composeBitmapSubtitleLayer() {
     if (!bitmap_sub_track_.activeAt(t, &ev)) return;
     const int sw = sub_coded_w_ > 0 ? sub_coded_w_ : dw;
     const int sh = sub_coded_h_ > 0 ? sub_coded_h_ : dh;
-    if (ev.start != bitmap_sub_canvas_start_ || dw != bitmap_sub_canvas_w_ ||
+    if (ev.generation != bitmap_sub_canvas_gen_ || dw != bitmap_sub_canvas_w_ ||
         dh != bitmap_sub_canvas_h_) {
         jishi::subtitle::composeBitmapSubtitle(ev, sw, sh, dw, dh,
                                                &bitmap_sub_canvas_);
-        bitmap_sub_canvas_start_ = ev.start;
+        bitmap_sub_canvas_gen_ = ev.generation;
         bitmap_sub_canvas_w_ = dw;
         bitmap_sub_canvas_h_ = dh;
         bitmap_sub_canvas_dirty_ = true;
@@ -2411,10 +2411,19 @@ int AsyncPipeline::stateProviderThunk(void* user, const char* key,
     if (v.empty()) {
         return 0;
     }
-    const size_t n = v.size() < cap - 1 ? v.size() : cap - 1;
-    v.copy(buf, n);
-    buf[n] = '\0';
-    return static_cast<int>(n);
+    // 超限时返回合法 JSON 错误对象而非半截内容：IPC `state` / `observe` 客户端
+    // 直接 json.loads，静默截断会产出非法 JSON 并使两路结果不一致。
+    if (v.size() >= cap) {
+        const char* err = "{\"error\":\"state_too_large\"}";
+        const size_t n = std::strlen(err);
+        if (n >= cap) return 0;
+        std::memcpy(buf, err, n);
+        buf[n] = '\0';
+        return static_cast<int>(n);
+    }
+    v.copy(buf, v.size());
+    buf[v.size()] = '\0';
+    return static_cast<int>(v.size());
 }
 
 void AsyncPipeline::dispatchPluginEvent(int ev, double arg, const char* str) {

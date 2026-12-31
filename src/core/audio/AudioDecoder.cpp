@@ -30,6 +30,9 @@ void AudioDecoder::close() {
     applied_tempo_ = 1.0;
     stream_time_base_ = {0, 1};
     trim_until_pts_.store(-1.0, std::memory_order_relaxed);
+    // decode() 先判 passthrough_ 再判 !codec_ctx_；close 后必须复位，
+    // 否则误调用会绕过空指针守卫直接推 IEC61937 burst。
+    passthrough_ = false;
 }
 
 bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {

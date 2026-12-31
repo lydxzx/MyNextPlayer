@@ -887,7 +887,7 @@ private:
     jishi::subtitle::BitmapSubtitleTrack bitmap_sub_track_;
     bool bitmap_sub_enabled_ = true;
     std::vector<uint8_t> bitmap_sub_canvas_;   // 渲染线程私有缓存（重合成用）
-    double bitmap_sub_canvas_start_ = -1e30;
+    uint64_t bitmap_sub_canvas_gen_ = 0;  // 已合成事件的 generation（0=无缓存）
     int bitmap_sub_canvas_w_ = 0;
     int bitmap_sub_canvas_h_ = 0;
     bool bitmap_sub_canvas_dirty_ = false;

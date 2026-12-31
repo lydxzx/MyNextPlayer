@@ -747,8 +747,14 @@ std::string srtToAssText(const std::string& srt) {
 namespace {
 
 bool isVttBlockKeyword(const std::string& line) {
-    return line.rfind("NOTE", 0) == 0 || line.rfind("STYLE", 0) == 0 ||
-           line.rfind("REGION", 0) == 0;
+    // 整词匹配：关键字后必须是空白或行尾，正文行 "NOTES..." 不得被当成注释块。
+    auto startsWord = [&](const char* kw) {
+        const size_t n = std::strlen(kw);
+        if (line.compare(0, n, kw) != 0) return false;
+        return line.size() == n || line[n] == ' ' || line[n] == '\t' ||
+               line[n] == '\r';
+    };
+    return startsWord("NOTE") || startsWord("STYLE") || startsWord("REGION");
 }
 
 // VTT 时间码 HH:MM:SS.mmm 或 MM:SS.mmm → 毫秒；失败返回 false。

@@ -10,7 +10,8 @@ namespace jishi {
 namespace subtitle {
 
 bool BitmapSubtitleDecoder::open(AVFormatContext* fmt, int stream_index) {
-    close();
+    std::lock_guard<std::mutex> lk(mu_);
+    closeLocked();
     if (!fmt || !fmt->streams || stream_index < 0 ||
         stream_index >= static_cast<int>(fmt->nb_streams) ||
         !fmt->streams[stream_index]) {
@@ -40,6 +41,11 @@ bool BitmapSubtitleDecoder::open(AVFormatContext* fmt, int stream_index) {
 }
 
 void BitmapSubtitleDecoder::close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    closeLocked();
+}
+
+void BitmapSubtitleDecoder::closeLocked() {
     if (ctx_) {
         avcodec_free_context(&ctx_);
         ctx_ = nullptr;
@@ -48,11 +54,13 @@ void BitmapSubtitleDecoder::close() {
 }
 
 void BitmapSubtitleDecoder::flush() {
+    std::lock_guard<std::mutex> lk(mu_);
     if (ctx_) avcodec_flush_buffers(ctx_);
 }
 
 bool BitmapSubtitleDecoder::decode(const AVPacket* pkt, std::vector<BitmapSubEvent>* out,
                                    bool* got_any) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (got_any) *got_any = false;
     if (!ctx_ || !pkt || !out) return false;
     AVSubtitle sub;

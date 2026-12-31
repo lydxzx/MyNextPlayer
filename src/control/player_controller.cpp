@@ -501,6 +501,11 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
         {
             KeyAction act = bindings_.actionFor(event.key, event.mods);
             if (act != KeyAction::NONE && executeAction(act)) {
+                if (act == KeyAction::SEEK_BACK || act == KeyAction::SEEK_FWD) {
+                    seek_key_held_ = true;
+                    seek_key_ = event.key;
+                    seek_key_mods_ = event.mods;
+                }
                 return false;
             }
             if (act == KeyAction::NONE) {
@@ -526,10 +531,16 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
 
         switch (event.key) {
             case MnpKey::Left:  // 左箭头：后退 SEEK_STEP 秒（seekBy 累积）
+                seek_key_held_ = true;
+                seek_key_ = event.key;
+                seek_key_mods_ = event.mods;
                 seekByKey(-SEEK_STEP);
                 break;
 
             case MnpKey::Right:  // 右箭头：前进 SEEK_STEP 秒（seekBy 累积）
+                seek_key_held_ = true;
+                seek_key_ = event.key;
+                seek_key_mods_ = event.mods;
                 seekByKey(+SEEK_STEP);
                 break;
 
@@ -679,18 +690,21 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
     // 由 SeekCoordinator 的静默窗 + req_seq 快照识别后丢弃，不会在连按中途补跳。
     // 单发点按即便到达这里，need_settle 为假时结算也会被丢弃（不多跳一次）。
     if (event.type == MnpEventType::KeyUp) {
-        KeyAction act = bindings_.actionFor(event.key, event.mods);
-        const bool seek_key =
-            (act == KeyAction::SEEK_BACK || act == KeyAction::SEEK_FWD) ||
-            (act == KeyAction::NONE &&
-             (event.key == MnpKey::Left || event.key == MnpKey::Right));
-        if (seek_key) {
-            // 【seek 时序台账】KeyUp 到达用户态：Win32 WM_KEYUP 不自带硬件
-            // 时间戳（available=0），本行 t_ms 即用户态可见的松手时刻。
-            jishi::pipeline::seektrace::log("keyup", 0, 0, "hw_ts=unavailable");
-        }
-        if (seek_key && pipeline_) {
-            pipeline_->seekSettle();
+        // 按 KeyDown 时记录的 (key,mods) 结算：Ctrl 等修饰键可能先于主键松开，
+        // 此时 event.mods 已变，直接用当前 mods 会漏结算或误判为默认方向键。
+        if (seek_key_held_ && event.key == seek_key_) {
+            const KeyAction act = bindings_.actionFor(seek_key_, seek_key_mods_);
+            const bool seek_key =
+                (act == KeyAction::SEEK_BACK || act == KeyAction::SEEK_FWD) ||
+                (act == KeyAction::NONE &&
+                 (seek_key_ == MnpKey::Left || seek_key_ == MnpKey::Right));
+            if (seek_key) {
+                // 【seek 时序台账】KeyUp 到达用户态：Win32 WM_KEYUP 不自带硬件
+                // 时间戳（available=0），本行 t_ms 即用户态可见的松手时刻。
+                jishi::pipeline::seektrace::log("keyup", 0, 0, "hw_ts=unavailable");
+                if (pipeline_) pipeline_->seekSettle();
+            }
+            seek_key_held_ = false;
         }
         return true;
     }

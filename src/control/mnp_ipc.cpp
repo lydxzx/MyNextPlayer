@@ -10,6 +10,7 @@
 #include <cstring>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -363,6 +364,21 @@ std::string diagQueryState(const char* key) {
     return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string();
 }
 
+// state / observe / pushObserves 统一状态查询缓冲：长 JSON（如带标题的播放列表）
+// 不能被 1024 字节缓冲静默截断成非法 JSON；超限时由 provider 返回明确错误对象。
+constexpr size_t kIpcStateBuf = 64 * 1024;
+
+int queryStateValue(const std::string& key, std::string* out) {
+    std::vector<char> buf(kIpcStateBuf);
+    const int n = mnp_ctl_get_state(mnp_ctl_default(), key.c_str(),
+                                    buf.data(), buf.size());
+    if (out) {
+        out->clear();
+        if (n > 0) out->assign(buf.data(), static_cast<size_t>(n));
+    }
+    return n;
+}
+
 // 脱敏诊断报告（IPC `diag`）：只拼白名单字段，不含任何路径/URL/媒体名。
 std::string buildDiagReportLine() {
     return diagReportLineFromQuery(
@@ -383,10 +399,9 @@ std::string IpcServer::handleLine(const std::string& line) {
     }
     if (line.rfind("state ", 0) == 0) {
         std::string key = line.substr(6);
-        char buf[1024];
-        int n = mnp_ctl_get_state(mnp_ctl_default(), key.c_str(), buf, sizeof(buf));
+        std::string val;
         // 提供者路径可能不写结尾 0：按返回长度构造，不靠 NUL 结束符读
-        return n > 0 ? std::string(buf, static_cast<size_t>(n)) : "ERR unknown";
+        return queryStateValue(key, &val) > 0 ? val : "ERR unknown";
     }
     if (line.rfind("set ", 0) == 0) {
         size_t sp = line.find(' ', 4);
@@ -459,9 +474,7 @@ std::string IpcServer::handleObserve(int fd, const std::string& line, bool remov
         return "OK";
     }
     // 只接受当前可读的状态键（未知 key 拒绝，避免订阅永远推不出值的属性）
-    char buf[4096];
-    const int n = mnp_ctl_get_state(mnp_ctl_default(), key.c_str(), buf, sizeof(buf));
-    if (n <= 0) return "ERR unknown";
+    if (queryStateValue(key, nullptr) <= 0) return "ERR unknown";
 
     int interval = 200;
     if (iss >> extra) {
@@ -507,16 +520,17 @@ void IpcServer::pushObserves() {
         for (auto& ob : c.observes) {
             if (now < ob.next_due_ms) continue;
             ob.next_due_ms = now + ob.interval_ms;
-            char buf[8192];
-            const int n = mnp_ctl_get_state(mnp_ctl_default(), ob.key.c_str(),
-                                            buf, sizeof(buf));
-            std::string val = (n > 0) ? std::string(buf, static_cast<size_t>(n))
-                                      : std::string();
-            // 行协议单行约束：值内 CR/LF/NUL 替换为空格；超长截断
+            std::string val;
+            const int n = queryStateValue(ob.key, &val);
+            if (n <= 0) val.clear();
+            // 行协议单行约束：值内 CR/LF/NUL 替换为空格；查询缓冲写满视作超限，
+            // 以合法错误对象替代半截 JSON（不静默截断）。
             for (char& ch : val) {
                 if (ch == '\r' || ch == '\n' || ch == '\0') ch = ' ';
             }
-            if (val.size() > 4096) val.resize(4096);
+            if (val.size() >= kIpcStateBuf - 1) {
+                val = "{\"error\":\"state_too_large\"}";
+            }
             if (ob.has_last && val == ob.last_value) continue;  // 值未变不推
             ob.last_value = val;
             ob.has_last = true;
@@ -600,12 +614,15 @@ void IpcServer::tick() {
         p.events = POLLIN | (client.output.empty() ? 0 : POLLOUT);
         pfds.push_back(p);
     }
-    if (::poll(pfds.data(), pfds.size(), 0) <= 0) return;
-    for (size_t i = 0; i < pfds.size(); i++) {
-        if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
-            service(pfds[i].fd);
-        } else if (pfds[i].revents & POLLOUT) {
-            flushClient(pfds[i].fd);
+    // poll<=0（无 socket 活动或 EINTR）只跳过收发，不能早退：
+    // 订阅客户端处于只收不发的空闲态时，observe 仍须按周期推送 CHANGE。
+    if (::poll(pfds.data(), pfds.size(), 0) > 0) {
+        for (size_t i = 0; i < pfds.size(); i++) {
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                service(pfds[i].fd);
+            } else if (pfds[i].revents & POLLOUT) {
+                flushClient(pfds[i].fd);
+            }
         }
     }
 #else

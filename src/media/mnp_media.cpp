@@ -204,6 +204,22 @@ bool parse_int_full(const std::string& s, int& out) {
     return true;
 }
 
+// 解析 V2 位置行附带的 LRU touch 序号（纯正整数，无符号/空白）。
+bool parse_history_touch(const std::string& s, long long& out) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno == ERANGE || end == s.c_str() || *end != '\0' || v < 1) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
 std::string trim_cr(std::string s) {
     if (!s.empty() && s.back() == '\r') s.pop_back();
     return s;
@@ -454,7 +470,9 @@ int persistHistoryLatest(MnpMediaHistoryImpl* im) {
                 for (const auto& kv : snap_positions) {
                     f << kv.first << "\n";
                     std::snprintf(pbuf, sizeof(pbuf), "%.6f", kv.second.pos);
-                    f << pbuf << "\n";
+                    // 附带 touch 序号跨重启保持 LRU 新旧顺序；无 "\t<touch>" 的旧
+                    // V2 位置行由 create 按行序回退解析，向下兼容。
+                    f << pbuf << "\t" << kv.second.touch << "\n";
                 }
                 return static_cast<bool>(f);
             });
@@ -1117,39 +1135,63 @@ MnpMediaHistory* mnp_media_history_create(const char* path) {
         std::string body = pos_line;
         if (pos_line.rfind("position=", 0) == 0) body = pos_line.substr(9);
         double pos = 0.0;
-        const bool v1_ok = ((header == "MNP_HISTORY_V1" || v2) && !url.empty() &&
-                            parse_history_position(body, pos));
-        if (v1_ok) {
-            h->pos = pos > 0.0 ? pos : 0.0;
-            h->url = url;
-            if (v2) {
-                // V2 前三行与 V1 同构（position= / latest_url），第 4 行起是
-                // positions=N 与 N 对 "url\npos\n"；latest 也登记进位置表。
-                h->positions[url] = {h->pos, 1};
-                std::string count_line;
-                if (std::getline(f, count_line)) {
-                    count_line = trim_cr(count_line);
-                    int n = 0;
-                    if (count_line.rfind("positions=", 0) == 0 &&
-                        parse_int_full(count_line.substr(10), n) && n > 0 &&
-                        n <= (long long)MnpMediaHistoryImpl::kMaxPositions) {
-                        std::string u2, p2;
-                        for (long long i = 0; i < n && std::getline(f, u2) &&
-                                             std::getline(f, p2); ++i) {
-                            u2 = trim_cr(u2);
-                            p2 = trim_cr(p2);
-                            double pp = 0.0;
-                            if (u2.empty() || !parse_history_position(p2, pp)) {
+        const bool pos_ok = (header == "MNP_HISTORY_V1" || v2) &&
+                            parse_history_position(body, pos);
+        // V1 要求 latest_url 非空；V2 允许 latest 为空——自然播完清掉 latest 后，
+        // 位置表仍须完整恢复，因此 latest 解析与 positions 解析解耦。
+        const bool latest_ok = pos_ok && !url.empty();
+        if (v2) {
+            // V2 前三行与 V1 同构（position= / latest_url），第 4 行起是
+            // positions=N 与 N 对 "url\npos[\ttouch]\n"。latest 也登记进位置表
+            // （已存在时以位置表条目及其 touch 为准）。
+            std::string count_line;
+            if (std::getline(f, count_line)) {
+                count_line = trim_cr(count_line);
+                int n = 0;
+                if (count_line.rfind("positions=", 0) == 0 &&
+                    parse_int_full(count_line.substr(10), n) && n >= 0 &&
+                    n <= (long long)MnpMediaHistoryImpl::kMaxPositions) {
+                    std::string u2, p2;
+                    for (long long i = 0; i < n && std::getline(f, u2) &&
+                                         std::getline(f, p2); ++i) {
+                        u2 = trim_cr(u2);
+                        p2 = trim_cr(p2);
+                        double pp = 0.0;
+                        long long tc = i + 2;  // 旧 V2 无 touch 字段时按行序回退
+                        if (u2.empty()) continue;
+                        if (!parse_history_position(p2, pp)) {
+                            const size_t tab = p2.find('\t');
+                            if (tab == std::string::npos ||
+                                !parse_history_position(p2.substr(0, tab), pp) ||
+                                !parse_history_touch(p2.substr(tab + 1), tc)) {
                                 continue;
                             }
-                            h->positions[u2] = {pp > 0.0 ? pp : 0.0,
-                                                (long long)(i + 2)};
                         }
+                        h->positions[u2] = {pp > 0.0 ? pp : 0.0, tc};
                     }
                 }
-            } else if (h->pos > 0.0) {
-                // V1 迁移：最后一条带有效位置 ⇒ 进位置表，旧文件升级不丢续播。
+            }
+            if (latest_ok) {
+                h->pos = pos > 0.0 ? pos : 0.0;
+                h->url = url;
+                if (h->positions.find(url) == h->positions.end()) {
+                    h->positions[url] = {h->pos, 1};
+                }
+            }
+            // 把 seq 初始化为已加载的最大 touch：重启后首次 set/position_set 的
+            // ++seq 必然大于所有旧条目，不会被 LRU 当成最旧条目优先淘汰。
+            long long max_touch = 0;
+            for (const auto& kv : h->positions) {
+                if (kv.second.touch > max_touch) max_touch = kv.second.touch;
+            }
+            h->seq = static_cast<uint64_t>(max_touch);
+        } else if (latest_ok) {
+            h->pos = pos > 0.0 ? pos : 0.0;
+            h->url = url;
+            // V1 迁移：最后一条带有效位置 ⇒ 进位置表，旧文件升级不丢续播。
+            if (h->pos > 0.0) {
                 h->positions[url] = {h->pos, 1};
+                h->seq = 1;
             }
         }
     }
