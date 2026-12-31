@@ -301,6 +301,22 @@ bool ControlBar::handleMouseButtonDown(double dur, long long now_ms,
                     out->index = r.index;
                 }
                 menu_ = kMenuNone;
+            } else if (menu_ == kMenuContext) {
+                // 右键上下文菜单：r.index 为动作码（与 buildMenu 的 kItems 对齐）
+                if (out) {
+                    switch (r.index) {
+                        case 0: out->type = ControlBarAction::TogglePlay; break;
+                        case 1: out->type = ControlBarAction::ToggleSubtitle; break;
+                        case 2: out->type = ControlBarAction::NextSubtitle; break;
+                        case 3: out->type = ControlBarAction::NextAudio; break;
+                        case 4: out->type = ControlBarAction::AbLoop; break;
+                        case 5: out->type = ControlBarAction::Screenshot; break;
+                        case 6: out->type = ControlBarAction::ToggleFullscreen; break;
+                        case 7: out->type = ControlBarAction::DiagExport; break;
+                        default: break;
+                    }
+                }
+                menu_ = kMenuNone;
             } else {
                 if (out) {
                     out->type = ControlBarAction::SetSpeed;
@@ -519,6 +535,21 @@ bool ControlBar::handleEvent(const jishi::platform::MnpEvent& ev, int win_w,
 
     if (ev.type == MnpEventType::MouseMove) {
         return handleMouseMove(dur, now_ms, out, geom);
+    }
+    // 右键上下文菜单：任意位置（含视频区）切换；再次右键关闭
+    if (ev.type == MnpEventType::MouseButtonDown && ev.mouse_button == 3) {
+        if (menu_ == kMenuContext) {
+            menu_ = kMenuNone;
+        } else {
+            menu_ = kMenuContext;
+            ctx_mx_ = geom.mx;
+            ctx_my_ = geom.my;
+        }
+        layoutCanvas();
+        refreshMouseGeom(geom);
+        dirty_ = true;
+        show(now_ms);
+        return true;
     }
     if (ev.type == MnpEventType::MouseButtonDown && ev.mouse_button == 1) {
         return handleMouseButtonDown(dur, now_ms, out, geom);

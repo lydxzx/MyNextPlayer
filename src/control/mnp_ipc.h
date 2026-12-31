@@ -9,13 +9,16 @@
 // 本实现最小化：非阻塞 accept/read，主线程每轮 tick() 驱动（无额外线程），
 // 协议与 CommandBus 文本命令一致，另加 state/poll 查询。
 //
-// 协议（一问一答，行以 \n 结尾）：
+// 协议（一问一答，行以 \n 结尾；observe 订阅后另有异步推送行）：
 //   <command text>        → "OK" | "ERR <reason>"
 //   state <key>           → "<value>" | "ERR unknown"
 //   set <key> <value>     → "OK"
 //   diag                  → 单行 JSON 脱敏诊断报告（版本/构建/后端/fps/丢帧/队列/
 //                           音画差/GPU 耗时/RSS；不含任何路径明文）
 //   poll                  → "EVENT <type> <arg> <str>" | "NONE"
+//   observe <key> [ms]    → "OK"（注册属性订阅；缺省 200ms，范围 50..60000）；
+//                           值变化时异步推送 "CHANGE <key> <value>"
+//   unobserve [key]       → "OK"（取消单键订阅；无参清空本连接全部订阅）
 // 安全：TCP 仅绑定 127.0.0.1；Unix socket 文件权限收紧为 0600（仅属主可连）。
 // 默认不启用（需 MNP_IPC_PORT / MNP_IPC_SOCK）。
 // =====================================================================
@@ -37,7 +40,7 @@ public:
     void stop();
     bool running() const { return listen_fd_ >= 0; }
 
-    // 非阻塞驱动（主循环每轮调用；内部 poll timeout=0）
+    // 非阻塞驱动（主循环每轮调用；内部 poll timeout=0；末尾推送到期订阅）
     void tick();
 
     uint16_t port() const { return port_; }
@@ -47,10 +50,18 @@ public:
     static constexpr size_t kMaxClients = 32;
 
 private:
+    struct Observe {
+        std::string key;
+        int interval_ms = 200;
+        long long next_due_ms = 0;
+        std::string last_value;
+        bool has_last = false;
+    };
     struct Client {
         int fd;
         std::string input;
         std::string output;
+        std::vector<Observe> observes;   // 本连接的属性订阅（断开即随对象销毁）
     };
 
     void acceptNew();
@@ -59,6 +70,9 @@ private:
     bool flushClient(int fd);
     void service(int fd);
     std::string handleLine(const std::string& line);
+    // observe/unobserve 需要连接上下文（订阅表挂在 Client 上）
+    std::string handleObserve(int fd, const std::string& line, bool remove);
+    void pushObserves();
 
     int listen_fd_ = -1;
     uint16_t port_ = 0;

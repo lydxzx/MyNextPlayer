@@ -107,6 +107,22 @@ bool AsyncPipeline::handleControlBarEvent(const jishi::platform::MnpEvent& event
                     case jishi::ui::ControlBarAction::SelectPlaylist:
                         if (playlist_select_) playlist_select_(act.index);
                         break;
+                    // 右键上下文菜单动作
+                    case jishi::ui::ControlBarAction::ToggleSubtitle:
+                        toggleSubtitle(!subtitlesVisible());
+                        break;
+                    case jishi::ui::ControlBarAction::NextSubtitle:
+                        nextSubtitleTrack();
+                        break;
+                    case jishi::ui::ControlBarAction::NextAudio:
+                        switchAudioTrack();
+                        break;
+                    case jishi::ui::ControlBarAction::AbLoop:
+                        toggleAbLoop();
+                        break;
+                    case jishi::ui::ControlBarAction::DiagExport:
+                        if (controller_) controller_->exportDiagnosticReport();
+                        break;
                     default:
                         break;
                 }

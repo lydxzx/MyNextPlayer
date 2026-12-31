@@ -213,6 +213,27 @@ void ControlBar::buildMenu() {
                 menu_rows_.push_back(r);
             }
         }
+    } else if (menu_ == kMenuContext) {
+        // 右键上下文菜单：固定动作行（index = 动作码，见 handleMouseButtonDown）
+        static const struct {
+            const char* text;
+            int code;
+        } kItems[] = {
+            {"Play / Pause", 0},
+            {"Toggle Subtitles", 1},
+            {"Next Subtitle", 2},
+            {"Next Audio Track", 3},
+            {"A-B Loop", 4},
+            {"Screenshot", 5},
+            {"Fullscreen", 6},
+            {"Export Diagnostics", 7},
+        };
+        for (const auto& it : kItems) {
+            MenuRow r;
+            r.text = it.text;
+            r.index = it.code;
+            menu_rows_.push_back(r);
+        }
     }
 }
 
@@ -309,6 +330,30 @@ void ControlBar::layoutCanvas() {
             r.rc = {mx + px(6), y, row_w, menu_row_h_};
             y += menu_row_h_;
         }
+    } else if (menu_ == kMenuContext) {
+        // 右键上下文菜单：锚定在鼠标点附近，贴边时向另一侧翻转/收拢
+        buildMenu();
+        int widest = 0;
+        for (const auto& r : menu_rows_) {
+            widest = std::max(widest, stringWidth(r.text, textPx()));
+        }
+        int mw = std::max(px(170), widest + 2 * menu_pad_ + px(18));
+        mw = std::min(mw, std::max(px(80), win_w_ - px(16)));
+        const int mh = (int)menu_rows_.size() * menu_row_h_ + 2 * menu_pad_;
+        int mx = (int)std::lround(ctx_mx_) + px(2);
+        int my = (int)std::lround(ctx_my_) + px(2);
+        if (mx + mw > win_w_ - px(8)) mx = (int)std::lround(ctx_mx_) - mw - px(2);
+        if (my + mh > win_h_ - px(8)) my = (int)std::lround(ctx_my_) - mh - px(2);
+        mx = std::max(px(8), std::min(win_w_ - px(8) - mw, mx));
+        my = std::max(px(8), std::min(win_h_ - px(8) - mh, my));
+        menu_rect_ = {mx, my, mw, mh};
+        canvas_h_ = win_h_;
+        bar_top_ = win_h_ - bar_h_;
+        int y = my + menu_pad_;
+        for (auto& r : menu_rows_) {
+            r.rc = {mx + px(4), y, mw - px(8), menu_row_h_};
+            y += menu_row_h_;
+        }
     } else if (menu_ >= 0) {
         buildMenu();
         int widest = 0;
@@ -341,7 +386,7 @@ void ControlBar::layoutCanvas() {
         preview_rect_ = {0, px(4), pw, ph};
     }
 
-    if (menu_ != kMenuPlaylist) {
+    if (menu_ != kMenuPlaylist && menu_ != kMenuContext) {
         canvas_h_ = bar_h_ + popup;
         bar_top_ = popup;
         if (menu_ >= 0 && !menu_rows_.empty()) {

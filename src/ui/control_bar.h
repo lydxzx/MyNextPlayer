@@ -52,7 +52,12 @@ struct ControlBarAction {
         SetSubtitleTrack, // index = -1 表示关闭字幕
         PrevMedia,        // 上一频道（宿主/媒体层处理）
         NextMedia,        // 下一频道
-        SelectPlaylist    // index = 播放列表下标
+        SelectPlaylist,   // index = 播放列表下标
+        ToggleSubtitle,   // 字幕显示/隐藏（右键菜单）
+        NextSubtitle,     // 循环切换字幕轨（右键菜单）
+        NextAudio,        // 循环切换音轨（右键菜单）
+        AbLoop,           // A-B 循环标记/清除（右键菜单）
+        DiagExport        // 导出脱敏诊断报告（右键菜单）
     };
     Type type = None;
     double value = 0.0;   // Seek: 目标秒；SetVolume: 0..150；SetSpeed: 倍率
@@ -137,7 +142,7 @@ private:
     };
 
     enum MenuKind { kMenuNone = -1, kMenuSubtitle = 0, kMenuAudio = 1, kMenuSpeed = 2,
-                    kMenuPlaylist = 3 };
+                    kMenuPlaylist = 3, kMenuContext = 4 };
 
     struct MenuRow {
         Rect rc;
@@ -239,6 +244,8 @@ private:
     int menu_ = kMenuNone;
     Rect menu_rect_;
     std::vector<MenuRow> menu_rows_;
+    float ctx_mx_ = 0.0f;   // 右键上下文菜单锚点（窗口逻辑坐标）
+    float ctx_my_ = 0.0f;
     int hover_row_ = -1;
     int menu_scale_ = 2;
     int menu_row_h_ = 26;

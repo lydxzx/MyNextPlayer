@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <thread>
 
 #ifdef _WIN32
@@ -419,6 +420,117 @@ std::string IpcServer::handleLine(const std::string& line) {
     return "ERR parse";
 }
 
+namespace {
+
+long long ipcSteadyMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+std::string IpcServer::handleObserve(int fd, const std::string& line, bool remove) {
+    Client* cl = nullptr;
+    for (auto& c : clients_) {
+        if (c.fd == fd) {
+            cl = &c;
+            break;
+        }
+    }
+    if (!cl) return "ERR client";
+
+    std::istringstream iss(line);
+    std::string cmd, key, extra;
+    iss >> cmd;
+    if (!(iss >> key)) {
+        if (remove) {
+            cl->observes.clear();   // unobserve 无参：清空本连接全部订阅
+            return "OK";
+        }
+        return "ERR arg";
+    }
+    if (remove) {
+        for (auto it = cl->observes.begin(); it != cl->observes.end(); ++it) {
+            if (it->key == key) {
+                cl->observes.erase(it);
+                break;
+            }
+        }
+        return "OK";
+    }
+    // 只接受当前可读的状态键（未知 key 拒绝，避免订阅永远推不出值的属性）
+    char buf[4096];
+    const int n = mnp_ctl_get_state(mnp_ctl_default(), key.c_str(), buf, sizeof(buf));
+    if (n <= 0) return "ERR unknown";
+
+    int interval = 200;
+    if (iss >> extra) {
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(extra.c_str(), &end, 10);
+        if (errno != 0 || end == extra.c_str() || *end != '\0' ||
+            v < 50 || v > 60000) {
+            return "ERR arg";
+        }
+        interval = static_cast<int>(v);
+    }
+    for (auto& ob : cl->observes) {
+        if (ob.key == key) {
+            // 重订阅：更新周期并立即重推一次当前值
+            ob.interval_ms = interval;
+            ob.next_due_ms = ipcSteadyMs();
+            ob.has_last = false;
+            return "OK";
+        }
+    }
+    if (cl->observes.size() >= 32) return "ERR full";  // 每连接订阅上限
+    Observe ob;
+    ob.key = key;
+    ob.interval_ms = interval;
+    ob.next_due_ms = ipcSteadyMs();
+    cl->observes.push_back(std::move(ob));
+    return "OK";
+}
+
+void IpcServer::pushObserves() {
+    if (clients_.empty()) return;
+    struct Out {
+        int fd;
+        std::string line;
+    };
+    std::vector<Out> outs;
+    const long long now = ipcSteadyMs();
+    for (auto& c : clients_) {
+        if (c.observes.empty()) continue;
+        // 慢客户端：输出缓冲积压过半时先不堆推送，等它消费后再推
+        if (c.output.size() > kMaxPendingOutputBytes / 2) continue;
+        for (auto& ob : c.observes) {
+            if (now < ob.next_due_ms) continue;
+            ob.next_due_ms = now + ob.interval_ms;
+            char buf[8192];
+            const int n = mnp_ctl_get_state(mnp_ctl_default(), ob.key.c_str(),
+                                            buf, sizeof(buf));
+            std::string val = (n > 0) ? std::string(buf, static_cast<size_t>(n))
+                                      : std::string();
+            // 行协议单行约束：值内 CR/LF/NUL 替换为空格；超长截断
+            for (char& ch : val) {
+                if (ch == '\r' || ch == '\n' || ch == '\0') ch = ' ';
+            }
+            if (val.size() > 4096) val.resize(4096);
+            if (ob.has_last && val == ob.last_value) continue;  // 值未变不推
+            ob.last_value = val;
+            ob.has_last = true;
+            outs.push_back({c.fd, "CHANGE " + ob.key + " " + val});
+        }
+    }
+    // 统一在迭代外入队/冲刷：queueReply 满缓冲时会 dropClient（erase），
+    // 在遍历 clients_ 期间调用会踩失效迭代器。
+    for (const auto& o : outs) {
+        queueReply(o.fd, o.line);
+        flushClient(o.fd);
+    }
+}
+
 void IpcServer::service(int fd) {
     char buf[1024];
     for (;;) {
@@ -441,7 +553,18 @@ void IpcServer::service(int fd) {
                 std::string line = client->input.substr(0, pos);
                 client->input.erase(0, pos + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
-                queueReply(fd, handleLine(line));
+                // observe/unobserve 需要连接上下文（订阅表挂在 Client 上）
+                std::string reply;
+                if (line.rfind("unobserve", 0) == 0 &&
+                    (line.size() == 9 || line[9] == ' ' || line[9] == '\t')) {
+                    reply = handleObserve(fd, line, true);
+                } else if (line.rfind("observe", 0) == 0 &&
+                           (line.size() == 7 || line[7] == ' ' || line[7] == '\t')) {
+                    reply = handleObserve(fd, line, false);
+                } else {
+                    reply = handleLine(line);
+                }
+                queueReply(fd, reply);
                 if (std::none_of(clients_.begin(), clients_.end(),
                                  [fd](const Client& c) { return c.fd == fd; })) {
                     return;
@@ -494,6 +617,7 @@ void IpcServer::tick() {
         flushClient(fd);
     }
 #endif
+    pushObserves();
 }
 
 }  // namespace control

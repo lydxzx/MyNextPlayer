@@ -157,6 +157,7 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `ERR <原因>` | 失败，原因见下表 |
 | `state`/数值查询的原始值 | 例如 `12.345` |
 | `EVENT <id> <arg> <str>` | `poll` 有事件 |
+| `CHANGE <key> <value>` | `observe` 订阅的属性值发生变化时异步推送（无请求触发） |
 | `NONE` | `poll` 本轮无事件 |
 
 `ERR <原因>` 的取值（`src/control/mnp_ipc.cpp:221-253`）：
@@ -166,9 +167,31 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `ERR empty` | 发了空行 |
 | `ERR arg` | 参数错（如 `set` 缺值） |
 | `ERR parse` | 命令拼写错或参数越界 |
-| `ERR full` | 命令队列满 |
-| `ERR unknown` | `state <key>` 的 key 不认识 |
+| `ERR full` | 命令队列满（或单连接 `observe` 订阅数超过 32） |
+| `ERR unknown` | `state <key>` 的 key 不认识（或 `observe` 订阅了未知 key） |
 | `ERR set` | `set <key> <value>` 被拒绝 |
+
+### 2.0 属性订阅 `observe` / `unobserve`
+
+除了一问一答，连接还可以订阅状态键的属性变化（等价 mpv `observe_property`）：
+
+```
+→ observe pos 100
+← OK
+...
+← CHANGE pos 12.345        （异步推送，值变化时才推，按订阅周期节流）
+→ unobserve pos
+← OK
+→ unobserve                （无参：清空本连接全部订阅）
+← OK
+```
+
+- `observe <key> [interval_ms]`：`key` 必须为 `state` 支持的键（未知键返回 `ERR unknown`）；
+  `interval_ms` 缺省 `200`，范围 `50..60000`，非法返回 `ERR arg`；单连接最多 32 个订阅（超出 `ERR full`）；
+  重订阅同一 key 会更新周期并立即重推一次当前值。首帧推送在注册后立即发生（即使值未变）。
+- 推送行 `CHANGE <key> <value>` 与命令应答共用同一连接流，客户端要按行前缀区分；
+  值的 CR/LF 会被替换为空格、截断到 4096 字节以保持单行协议。
+- 订阅按连接隔离，断开连接自动清理；同一 key 的值未变化时不推送。
 
 ### 2.1 命令表
 

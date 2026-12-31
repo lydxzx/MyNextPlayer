@@ -2,7 +2,7 @@
 
 A next-generation high-performance media player built with C++17.
 
-Native control bar (play/pause, previous/next channel, playlist panel with arrow-key navigation, wheel scrolling and a draggable scrollbar, seek with drag preview thumbnail, volume, subtitle/audio/speed menus, screenshot, fullscreen) is drawn by the player's own overlay renderer -- no Qt or other UI framework. Channel switching is in-place: the same window and the playlist panel stay put while the demuxer/decoders reload. Disable the bar with `MNP_CONTROLBAR=0`; disable drag preview with `MNP_PREVIEW=0`.
+Native control bar (play/pause, previous/next channel, playlist panel with arrow-key navigation, wheel scrolling and a draggable scrollbar, seek with drag preview thumbnail, volume, subtitle/audio/speed menus, screenshot, fullscreen, right-click context menu) is drawn by the player's own overlay renderer -- no Qt or other UI framework. Channel switching is in-place: the same window and the playlist panel stay put while the demuxer/decoders reload. Disable the bar with `MNP_CONTROLBAR=0`; disable drag preview with `MNP_PREVIEW=0`.
 
 ## Architecture
 
