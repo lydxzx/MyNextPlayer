@@ -217,6 +217,9 @@ typedef struct {
     GLuint osd_tex_;  int osd_tex_w_, osd_tex_h_;
     GLuint prog_tex_; int prog_tex_w_, prog_tex_h_;
     GLuint spec_tex_; int spec_tex_w_, spec_tex_h_;
+    // 【位图字幕层】PGS/VobSub 合成画布（全屏 RGBA）：独立纹理与脏标志
+    GLuint bsub_tex_; int bsub_tex_w_, bsub_tex_h_;
+    int bsub_upload_dirty_;
 
     // 【PBO 异步上传】像素缓冲三缓冲轮转
 #define GLR_PBO_RING 3

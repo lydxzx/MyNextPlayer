@@ -1016,6 +1016,10 @@ bool AsyncPipeline::dispatchDemuxPacket(AVPacket* pkt, std::deque<AVPacket*>& v_
                                         pace_mark, frame_interval_ms)) return true;
     } else if (pkt->stream_index == audio_stream_index_) {
         if (enqueueAudioPacketFromDemux(pkt)) return true;
+    } else if (bitmap_sub_stream_ >= 0 && pkt->stream_index == bitmap_sub_stream_) {
+        // 内嵌位图字幕（PGS/VobSub）：demux 线程内直接解码成 RGBA 事件入时间轴
+        handleBitmapSubtitlePacket(pkt);
+        return true;
     }
     return false;
 }

@@ -78,6 +78,8 @@ namespace jishi { namespace core {
         std::vector<std::pair<std::string, std::string>> getMetadata() const;
         // 全部流的可展示信息（IPC state streams；锁内快照拷贝）
         std::vector<jishi::control::StreamInfoView> getStreamInfos() const;
+        // 查找第一个内嵌位图字幕流（PGS / dvdsub / dvb 等）；没有返回 -1
+        int findBitmapSubtitleStream() const;
 
         // 网络韧性：关闭当前输入（重连 reopen 前置；流索引复位）
         void close();

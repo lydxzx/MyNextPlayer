@@ -70,8 +70,13 @@ public:
     int getSampleRate() const { return sample_rate_; }
     int getChannels() const { return channels_; }
     AVSampleFormat getSampleFormat() const { return sample_format_; }
+    // S/PDIF 直通是否生效（MNP_AUDIO_PASSTHROUGH=1 且源为 AC-3；输出为
+    // 48kHz/2ch/S16 的 IEC61937 承载流，不解码）
+    bool isPassthrough() const { return passthrough_; }
     
 private:
+    bool decodePassthroughAc3(AVPacket* pkt, double* out_pts, bool* out_pts_valid);
+    bool passthrough_ = false;
     AVCodecContext* codec_ctx_ = nullptr;
     SwrContext* swr_ctx_ = nullptr;  // 重采样上下文
     AudioFrameQueue* queue_ = nullptr;

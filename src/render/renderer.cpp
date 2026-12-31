@@ -358,6 +358,18 @@ bool Renderer::drawSpectrum(unsigned char* bitmap, int bitmap_w, int bitmap_h) {
     return true;
 }
 
+bool Renderer::drawBitmapSubtitles(unsigned char* rgba, int bitmap_w, int bitmap_h,
+                                   bool dirty) {
+    if (!gpuPathActive()) return false;
+    const GpuRenderer* gr = use_gpu_ ? &gpu_renderer_ : nullptr;
+    if (!rgba || bitmap_w <= 0 || bitmap_h <= 0) return false;
+    if (!gr || !gr->api || !gr->api->priv) return false;
+    // 位图字幕层走覆盖层 slot 3（GL/D3D11/VK 三后端均已接入：全屏 RGBA）
+    gpu_renderer_draw_overlay_layer(&gpu_renderer_, 3, rgba, bitmap_w, bitmap_h,
+                                   width_, height_, dirty ? 1 : 0);
+    return true;
+}
+
 Renderer::InteropHealth& Renderer::healthForEvent(const char* event) {
     const char* e = event ? event : "";
     if (std::strcmp(e, "cuda.interop") == 0) return cuda_health_;

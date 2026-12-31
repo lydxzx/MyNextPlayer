@@ -35,6 +35,7 @@
 | SDK 绑定 | `python/mnp_sdk.py`、`mnp_control.py`、`mnp_media_client.py`、`mnp_media_rest.py` | 不含 `test_*` |
 | SDK 文档 | `docs/API_GUIDE.md`、`docs/KERNEL_API.md`、`docs/SWITCHES.md` | 对外接入手册、API 调用与开关说明 |
 | 构建文档 | `README.md`、`docs/BUILD.md`、`BUILD_NOTES.md`、`docs/FFMPEG_SETUP.md`、`docs/REPO_POLICY.md` | 最小构建说明；`FFMPEG_SETUP.md` 当前在根目录，迁移后入 `docs/` |
+| 设计路线文档 | `docs/NEXT_STEPS.md` | 尚未落地的平台能力路线（VK 零拷贝互操作、Wayland 原生窗口），含实测能力表与验收口径 |
 | 许可证 | `LICENSE`（GPL-3.0 全文）、`THIRD_PARTY_NOTICES.md`、`third_party/**/LICENSE*` | FFmpeg Windows 包自带 `LICENSE.txt`，其余库的声明见 notices |
 | 仓库元数据 | `.gitignore`、`.gitattributes` | — |
 | 示例 | `examples/**` | SDK 调用示例，可公开 |

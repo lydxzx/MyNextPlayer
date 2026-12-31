@@ -100,6 +100,8 @@
 | `MNP_DRC_ATTACK` | `0.5..500` ms；默认 `15` | DRC attack |
 | `MNP_DRC_RELEASE` | `20..2000` ms；默认 `250` | DRC release |
 | `MNP_SPECTRUM` | `0` / `1`；默认 `0` | 频谱 OSD；也可由配置 `spectrum=1` 开启 |
+| `MNP_AUDIO_PASSTHROUGH` | `0` / `1`；默认 `0` | **S/PDIF 直通实验开关**：`1` 且音轨为 AC-3 时跳过解码，把压缩帧按 IEC61937（6144 字节 burst，Pa/Pb=0xF872/0x4E1F、Pc=data_type\|bitstream_mode、Pd=对齐后 bit 长）封装为 48kHz/2ch/S16 承载流送音频输出，音频时钟按 1536 采样/帧推进；EAC3/DTS 当前回退正常解码。是否真到功放解码取决于系统音频端点与驱动，未在功放上做听感验证 |
+| `MNP_BITMAP_SUB` | `0` / `1`；默认 `1` | 内嵌位图字幕（PGS/VobSub-dvdsub/DVB 等）开关：`0` 不加载内嵌位图字幕流。开启时 demux 线程解码成 RGBA 事件、按当前显示时间（含字幕延迟 X/Z）叠到覆盖层 slot 3（全屏），文本字幕有图元时优先文本字幕；`MNP_SUB_*` 字体/颜色配置对位图字幕无效 |
 | `MNP_ABR` | `0` / `1`；默认 `1` | `0` 关闭 HLS/DASH ABR 切档 |
 | `MNP_TELEMETRY` | `0` / `1`；默认 `0` | JSONL 遥测 |
 | `MNP_TELEMETRY_PATH` | 文件路径；默认 `$HOME/.jishi_player_telemetry.jsonl` | 遥测输出路径 |

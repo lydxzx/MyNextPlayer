@@ -29,6 +29,7 @@ extern "C" {
 #include "pipeline/frame_scheduler.h"     // 【架构债抽取】帧调度决策（纯逻辑）
 #include "control/mnp_ipc.h"      // 跨进程控制通道
 #include "core/subtitle/subtitle_manager.h"
+#include "core/subtitle/bitmap_subtitle_decoder.h"   // 位图字幕解码/时间轴（PGS/VobSub）
 #include "audio/AudioDecoder.h"
 #include "audio/AudioOutput.h"
 #include "audio/AudioFrameQueue.h"
@@ -872,6 +873,24 @@ private:
     // 上一帧的**编码尺寸**：字幕的排版空间必须跟着它走（渲染侧本来就每帧比这个，
     // 只有字幕坐标系是开播时 codecpar 里那一对 ⇒ 中途变尺寸时两边会分家）。
     int sub_coded_w_ = 0, sub_coded_h_ = 0;
+
+    // ---- 位图字幕（PGS/VobSub 等内嵌图形字幕） ----
+    // demux 线程解码进 track；渲染线程按当前时间取活动事件合成全屏 RGBA，
+    // 经覆盖层 slot 3（全屏）叠加（文本字幕优先，同时存在时不叠加位图字幕）。
+    void setupBitmapSubtitles();
+    void teardownBitmapSubtitles();
+    void resetBitmapSubtitleState();
+    void handleBitmapSubtitlePacket(AVPacket* pkt);
+    void composeBitmapSubtitleLayer();
+    std::unique_ptr<jishi::subtitle::BitmapSubtitleDecoder> bitmap_sub_decoder_;
+    int bitmap_sub_stream_ = -1;
+    jishi::subtitle::BitmapSubtitleTrack bitmap_sub_track_;
+    bool bitmap_sub_enabled_ = true;
+    std::vector<uint8_t> bitmap_sub_canvas_;   // 渲染线程私有缓存（重合成用）
+    double bitmap_sub_canvas_start_ = -1e30;
+    int bitmap_sub_canvas_w_ = 0;
+    int bitmap_sub_canvas_h_ = 0;
+    bool bitmap_sub_canvas_dirty_ = false;
 
     // 解码器本体与 GL 初始化并行完成，这里只做需要 renderer_ 的剩余接线
     bool initVideoDecoderRest(AVFormatContext* fmt_ctx);

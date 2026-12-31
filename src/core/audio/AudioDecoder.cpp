@@ -1,4 +1,5 @@
 #include "audio/AudioDecoder.h"
+#include "audio/iec61937.h"
 #include "util/log.h"
 #include "core/config/mnp_env.h"
 
@@ -50,6 +51,22 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
 
     // 记录容器流时基：解码帧的 pts 来自包时间戳，必须按流时基换算成秒
     stream_time_base_ = fmtCtx->streams[streamIndex]->time_base;
+
+    // 【S/PDIF 直通】MNP_AUDIO_PASSTHROUGH=1 且源为 AC-3：不解码，按 IEC61937
+    // 封装成 48kHz/2ch/S16 承载流（1536 采样 / 6144 字节 / 帧）送音频输出。
+    // 其它编码（EAC3/DTS）当前回退正常解码，避免不完整的 burst 时序。
+    {
+        const char* pt = mnp_env("MNP_AUDIO_PASSTHROUGH");
+        passthrough_ = (pt && pt[0] == '1' && codecpar->codec_id == AV_CODEC_ID_AC3);
+        if (passthrough_) {
+            sample_rate_ = 48000;
+            channels_ = 2;
+            sample_format_ = AV_SAMPLE_FMT_S16;
+            applied_tempo_ = 1.0;
+            MNP_LOGI_OUT("Audio", "passthrough.enabled codec=ac3 rate=48000");
+            return true;
+        }
+    }
 
     // 查找解码器
     const AVCodec* codec = avcodec_find_decoder(codecpar->codec_id);
@@ -139,6 +156,9 @@ bool AudioDecoder::init(int streamIndex, AVFormatContext* fmtCtx) {
 bool AudioDecoder::decode(AVPacket* pkt, double* out_pts, bool* out_pts_valid) {
     if (out_pts) *out_pts = (double)AV_NOPTS_VALUE;
     if (out_pts_valid) *out_pts_valid = false;
+    if (passthrough_) {
+        return decodePassthroughAc3(pkt, out_pts, out_pts_valid);
+    }
     if (!codec_ctx_) {
         return false;
     }
@@ -252,4 +272,51 @@ void AudioDecoder::flush() {
     if (swr_ctx_) {
         swr_init(swr_ctx_);
     }
+}
+
+// S/PDIF 直通（AC-3）：跳过解码，把压缩帧封成 6144 字节 IEC61937 burst 入队。
+// 音频时钟按承载流的已播样本推进（1536 采样 / 48kHz = 32ms）；媒体时间同口径。
+bool AudioDecoder::decodePassthroughAc3(AVPacket* pkt, double* out_pts,
+                                        bool* out_pts_valid) {
+    if (!pkt || !pkt->data || pkt->size < 6) return false;
+    constexpr double kRate = 48000.0;
+    constexpr double kFrameDur = (double)jishi::audio::kAc3BurstSamples / kRate;
+
+    double fpts = (double)AV_NOPTS_VALUE;
+    bool has_pts = false;
+    if (pkt->pts != AV_NOPTS_VALUE && stream_time_base_.num > 0) {
+        fpts = (double)pkt->pts * av_q2d(stream_time_base_);
+        if (std::isfinite(fpts)) {
+            has_pts = true;
+        } else {
+            fpts = (double)AV_NOPTS_VALUE;
+        }
+    }
+    if (!has_pts && pts_cursor_valid_) {
+        fpts = next_pts_sec_;
+        has_pts = true;
+    }
+    if (has_pts) {
+        next_pts_sec_ = fpts + kFrameDur;
+        pts_cursor_valid_ = true;
+    }
+    const double trim = trim_until_pts_.load(std::memory_order_relaxed);
+    if (trim >= 0.0 && has_pts && fpts >= 0.0 && fpts < trim - 1e-3) {
+        return false;
+    }
+    std::vector<uint8_t> burst;
+    if (!jishi::audio::iec61937EncapsulateAc3(
+            pkt->data, static_cast<size_t>(pkt->size), &burst)) {
+        // 坏帧/超大帧：取证细节进 debug，避免坏流刷屏
+        MNP_LOGD_STREAM_ERR("Audio", "passthrough.bad_frame size=" << pkt->size);
+        return false;
+    }
+    if (!queue_) return false;
+    if (!queue_->pushBlocking(burst.data(), (int)burst.size(), queue_abort_,
+                              has_pts ? fpts : (double)AV_NOPTS_VALUE)) {
+        return false;
+    }
+    if (out_pts) *out_pts = has_pts ? fpts : (double)AV_NOPTS_VALUE;
+    if (out_pts_valid) *out_pts_valid = has_pts;
+    return true;
 }

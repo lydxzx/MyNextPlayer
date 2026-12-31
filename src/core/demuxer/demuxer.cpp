@@ -726,6 +726,25 @@ std::vector<std::pair<std::string, std::string>> Demuxer::getMetadata() const {
     return out;
 }
 
+int Demuxer::findBitmapSubtitleStream() const {
+    std::lock_guard<std::mutex> lk(input_mu_);
+    if (!ready_ || !format_ctx_) return -1;
+    for (unsigned i = 0; i < format_ctx_->nb_streams; ++i) {
+        const AVStream* st = format_ctx_->streams[i];
+        if (!st || st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) continue;
+        switch (st->codecpar->codec_id) {
+            case AV_CODEC_ID_HDMV_PGS_SUBTITLE:
+            case AV_CODEC_ID_DVD_SUBTITLE:
+            case AV_CODEC_ID_DVB_SUBTITLE:
+            case AV_CODEC_ID_XSUB:
+                return static_cast<int>(i);
+            default:
+                break;
+        }
+    }
+    return -1;
+}
+
 std::vector<jishi::control::StreamInfoView> Demuxer::getStreamInfos() const {
     std::lock_guard<std::mutex> lk(input_mu_);
     std::vector<jishi::control::StreamInfoView> out;

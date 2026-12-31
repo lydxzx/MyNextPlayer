@@ -145,6 +145,7 @@ add_library(player_core
     subtitle/subtitle_track.cpp
     subtitle/srt_parser.cpp
     subtitle/subtitle_manager.cpp
+    subtitle/bitmap_subtitle_decoder.cpp   # 位图字幕（PGS/VobSub）解码 → RGBA 事件
     ../pipeline/async_pipeline.cpp
     ../pipeline/demux_supply.cpp   # demux 音频包入队段（自 async_pipeline.cpp 迁出）
     ../pipeline/pause_ui.cpp   # 暂停态底图/UI（自 async_pipeline.cpp 迁出，行为不变）

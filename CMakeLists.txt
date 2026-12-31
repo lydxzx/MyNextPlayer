@@ -993,6 +993,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vtt_to_ass.cpp")
     target_link_libraries(test_vtt_to_ass ${MNP_SUBTITLE_DEPS})
     mnp_test_env(test_vtt_to_ass "SDL_AUDIODRIVER=dummy")
 endif()
+# IEC 61937 AC-3 burst 封装（纯头 audio/iec61937.h；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_iec61937.cpp")
+    mnp_add_test(test_iec61937 logic tests/test_iec61937.cpp)
+endif()
+# 位图字幕时间轴与 RGBA 合成（纯头 subtitle/bitmap_subtitle.h；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bitmap_subtitle.cpp")
+    mnp_add_test(test_bitmap_subtitle logic tests/test_bitmap_subtitle.cpp)
+endif()
+# 位图字幕真实解码往返：dvdsub 编码 → 解码器 → RGBA 合成（engine）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bitmap_dvdsub_roundtrip.cpp")
+    mnp_add_test(test_bitmap_dvdsub_roundtrip engine
+        tests/test_bitmap_dvdsub_roundtrip.cpp)
+endif()
 
 # PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plugin_cmd_queue.cpp")

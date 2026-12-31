@@ -70,6 +70,13 @@ public:
                               bool dirty) = 0;
     // 频谱位图（无脏标志：沿用原来每帧上传的语义， 不改）。
     virtual bool drawSpectrum(unsigned char* bitmap, int bitmap_w, int bitmap_h) = 0;
+    // 位图字幕层（PGS/VobSub 合成画布，全屏 RGBA8，按 drawable 尺寸）。
+    // 默认空实现（非 GPU / 未接入后端返回 false，调用方据此不置脏清除标志）。
+    virtual bool drawBitmapSubtitles(unsigned char* rgba, int bitmap_w, int bitmap_h,
+                                     bool dirty) {
+        (void)rgba; (void)bitmap_w; (void)bitmap_h; (void)dirty;
+        return false;
+    }
 };
 
 }}

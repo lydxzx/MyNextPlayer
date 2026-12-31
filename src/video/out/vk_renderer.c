@@ -1431,6 +1431,10 @@ static void vk_draw_overlay_layer(void* ctx, int slot, const unsigned char* bitm
     case 2:  // kLayerBottomLeft：频谱贴左下，进度条(10)+间隙(4) 上方 14px
         y = (float)dh - h_px - (float)dh * (14.0f / (float)video_h);
         break;
+    case 3:  // 位图字幕层（PGS/VobSub 合成画布）：全屏铺满 drawable（与 ASS 画布共用槽）
+        rw = (float)dw;
+        rh = (float)dh;
+        break;
     default:
         return;
     }

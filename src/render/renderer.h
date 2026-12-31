@@ -45,6 +45,8 @@ namespace jishi { namespace render {
         bool drawProgress(unsigned char* bitmap, int bitmap_w, int bitmap_h,
                           bool dirty) override;
         bool drawSpectrum(unsigned char* bitmap, int bitmap_w, int bitmap_h) override;
+        bool drawBitmapSubtitles(unsigned char* rgba, int bitmap_w, int bitmap_h,
+                                 bool dirty) override;
         
         void onResize(int width, int height);
         

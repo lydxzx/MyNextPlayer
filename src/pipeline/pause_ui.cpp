@@ -326,6 +326,7 @@ void AsyncPipeline::handlePausedState() {
         if (!no_overlay) {
             subtitle_renderer_.render(current_time);
             renderer_.drawSubtitles(subtitle_renderer_.getAssImageList());
+            composeBitmapSubtitleLayer();   // 位图字幕层（PGS/VobSub，文本字幕优先）
 
             subtitle_renderer_.renderOsdToTexture(nullptr,
                                                   renderer_.getWidth(),

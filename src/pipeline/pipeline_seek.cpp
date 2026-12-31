@@ -186,6 +186,7 @@ void AsyncPipeline::finishSeekExecution(double target_pts, bool was_paused) {
     // 之后）。seek 不换内容，上一帧仍是有效底图；新落点帧 pop 时
     // rememberFrameForPause 自动替换。换轨/reopen/load 仍走默认清空。
     flush(true);
+    resetBitmapSubtitleState();   // 位图字幕时间轴/解码器随 seek 重置
     if (seek_prof_enabled_) {
         seek_prof_.flush_ms.store(seekProfNowUs());   // 解码器已刷、时钟已重锚
     }

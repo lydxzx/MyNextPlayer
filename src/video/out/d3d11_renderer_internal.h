@@ -43,7 +43,7 @@ struct PsParams {
 };
 static_assert(sizeof(PsParams) == 272, "PsParams 必须与 HLSL cbuffer 逐字节对齐（16×16）");
 
-constexpr int kMaxLayers = 3;   // 0=OSD 顶栏 1=进度条 2=频谱（ASS 字幕另有入口）
+constexpr int kMaxLayers = 4;   // 0=OSD 顶栏 1=进度条 2=频谱 3=位图字幕层（ASS 字幕另有入口）
 
 // 一次 GPU 计时 = 一对时间戳 + 包住它们的 disjoint（变频时这一对作废）。
 // 放在 D3D11Backend **之外**：嵌套类型的名字在成员函数外要写 D3D11Backend::DqSlot，

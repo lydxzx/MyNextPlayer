@@ -1611,6 +1611,7 @@ static int gl_init(void* ctx, void* gl_host, int width, int height) {
     g_mnp_gl_priv = priv;                  // 【性能对打】脏标志入口登记
     priv->osd_upload_dirty_ = 1;           // 首帧必须上传
     priv->progress_upload_dirty_ = 1;
+    priv->bsub_upload_dirty_ = 1;
 
     // GL 上下文由窗口系统（IWindowSystem）创建并持有；
     // 此处只接宿主包（swap/interval/drawable/proc），不再 SDL_GL_CreateContext
@@ -1791,6 +1792,7 @@ static void gl_destroy(void* ctx) {
     if (priv->osd_tex_) glDeleteTextures(1, &priv->osd_tex_);
     if (priv->prog_tex_) glDeleteTextures(1, &priv->prog_tex_);
     if (priv->spec_tex_) glDeleteTextures(1, &priv->spec_tex_);
+    if (priv->bsub_tex_) glDeleteTextures(1, &priv->bsub_tex_);
     
     if (priv->shader_program) glDeleteProgram(priv->shader_program);
     if (priv->shader_program_nv12) glDeleteProgram(priv->shader_program_nv12);  // 清理 NV12 着色器
@@ -1881,6 +1883,72 @@ static int gl_save_screenshot(void* ctx, const char* path, int w, int h) {
     fclose(f);
     free(pixels);
     return 0;
+}
+
+// 位图字幕层绘制（PGS/VobSub 合成画布）：全屏 RGBA 纹理，独立纹理与脏标志。
+// 几何口径：画布已是 drawable 全屏像素，直接铺满 NDC [-1,1]^2（与 OSD 同着色器/混合）。
+static void gl_render_bitmap_sub(void* ctx, unsigned char* bitmap_data,
+                                 int bitmap_width, int bitmap_height,
+                                 int video_width, int video_height) {
+    GlRendererPriv* priv = (GlRendererPriv*)ctx;
+    (void)video_width;
+    (void)video_height;
+    if (!bitmap_data || !priv->osd_shader_program ||
+        bitmap_width <= 0 || bitmap_height <= 0) {
+        return;
+    }
+    glUseProgram(priv->osd_shader_program);
+    glBindVertexArray(priv->vao);
+
+    if (priv->bsub_tex_ == 0 || priv->bsub_tex_w_ != bitmap_width ||
+        priv->bsub_tex_h_ != bitmap_height) {
+        if (priv->bsub_tex_ == 0) glGenTextures(1, &priv->bsub_tex_);
+        glBindTexture(GL_TEXTURE_2D, priv->bsub_tex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bitmap_width, bitmap_height, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        priv->bsub_tex_w_ = bitmap_width;
+        priv->bsub_tex_h_ = bitmap_height;
+        priv->bsub_upload_dirty_ = 1;   // 新纹理内容未定义：必须上传
+    } else {
+        glBindTexture(GL_TEXTURE_2D, priv->bsub_tex_);
+    }
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    if (priv->bsub_upload_dirty_) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, bitmap_width, bitmap_height,
+                        GL_RGBA, GL_UNSIGNED_BYTE, bitmap_data);
+        priv->bsub_upload_dirty_ = 0;
+    }
+
+    const GLfloat vertices[] = {
+        -1.0f, -1.0f,
+         1.0f, -1.0f,
+         1.0f,  1.0f,
+        -1.0f,  1.0f
+    };
+    const GLfloat texcoords[] = {
+        0.0f, 1.0f,
+        1.0f, 1.0f,
+        1.0f, 0.0f,
+        0.0f, 0.0f
+    };
+    glBindBuffer(GL_ARRAY_BUFFER, priv->vbo_vertices);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
+    glBindBuffer(GL_ARRAY_BUFFER, priv->vbo_texcoords);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(texcoords), texcoords);
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, priv->bsub_tex_);
+    glUniform1i(priv->osd_uniform_texture, 0);
+    glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDisable(GL_BLEND);
 }
 
 // 底部进度条绘制（与 OSD 同管线，条带位于屏幕底部）
@@ -2058,6 +2126,12 @@ static void gl_draw_overlay_layer(void* ctx, int slot, const unsigned char* bitm
     case 2:
         gl_render_spectrum(ctx, (unsigned char*)bitmap, bitmap_w, bitmap_h,
                            video_w, video_h);
+        break;
+    case 3:
+        // 位图字幕层（PGS/VobSub 合成画布）：全屏 RGBA，脏区语义与 OSD/进度条一致
+        if (g_mnp_gl_priv) g_mnp_gl_priv->bsub_upload_dirty_ = dirty;
+        gl_render_bitmap_sub(ctx, (unsigned char*)bitmap, bitmap_w, bitmap_h,
+                             video_w, video_h);
         break;
     default:
         break;

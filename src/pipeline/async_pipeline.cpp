@@ -340,6 +340,7 @@ bool AsyncPipeline::load(const std::string& path) {
         return false;
     }
     mnpStartupProbeTick("demux_open");
+    setupBitmapSubtitles();   // 内嵌位图字幕流（PGS/VobSub）
 
     video_stream_index_ = demuxer_.getVideoStreamIndex();
     // 【复审重构】整个 load 期间持有会话快照（句柄续命），同步 init 都用它
@@ -590,6 +591,7 @@ void AsyncPipeline::stop() {
 
     // 运行时资源收尾（IO worker/配置落盘/音频/队列/解码器/watchdog）。
     stopSessionRuntime();
+    teardownBitmapSubtitles();
 }
 
 void AsyncPipeline::pausePlayback() {
@@ -690,6 +692,7 @@ void AsyncPipeline::stopPlayback() {
     pause_.paused_ = false;
     jishi::pipeline::diag::set_session_active(false);
     audio_output_.stop();
+    resetBitmapSubtitleState();
 }
 
 void AsyncPipeline::setVolume(int volume) {
@@ -1136,6 +1139,86 @@ std::string AsyncPipeline::getSubtitleTrackName(int index) const {
 
 int AsyncPipeline::getActiveSubtitleIndex() const {
     return subtitle_renderer_.activeSubtitleIndex();
+}
+
+// ---------------- 位图字幕（PGS/VobSub 等内嵌图形字幕） ----------------
+void AsyncPipeline::setupBitmapSubtitles() {
+    teardownBitmapSubtitles();
+    const char* env = mnp_env("MNP_BITMAP_SUB");
+    bitmap_sub_enabled_ = !(env && env[0] == '0');
+    if (!bitmap_sub_enabled_) return;
+    const int idx = demuxer_.findBitmapSubtitleStream();
+    if (idx < 0) return;
+    jishi::core::Demuxer::SessionView sess = demuxer_.lockSession();
+    if (!sess) return;
+    auto dec = std::make_unique<jishi::subtitle::BitmapSubtitleDecoder>();
+    if (!dec->open(sess.fmt, idx)) {
+        MNP_LOGW_ERR("Subtitle", "bitmap_sub.open_failed stream=%d", idx);
+        return;
+    }
+    bitmap_sub_decoder_ = std::move(dec);
+    bitmap_sub_stream_ = idx;
+    bitmap_sub_canvas_start_ = -1e30;
+    MNP_LOGI_OUT("Subtitle", "bitmap_sub.open stream=%d", idx);
+}
+
+void AsyncPipeline::teardownBitmapSubtitles() {
+    bitmap_sub_decoder_.reset();
+    bitmap_sub_stream_ = -1;
+    bitmap_sub_track_.clear();
+    bitmap_sub_canvas_.clear();
+    bitmap_sub_canvas_start_ = -1e30;
+    bitmap_sub_canvas_w_ = 0;
+    bitmap_sub_canvas_h_ = 0;
+    bitmap_sub_canvas_dirty_ = false;
+}
+
+void AsyncPipeline::resetBitmapSubtitleState() {
+    // 换源/seek：丢弃已解码事件与解码器内部状态（PGS 是状态机，seek 后需重同步）
+    if (bitmap_sub_decoder_) bitmap_sub_decoder_->flush();
+    bitmap_sub_track_.clear();
+    bitmap_sub_canvas_start_ = -1e30;
+    bitmap_sub_canvas_dirty_ = true;
+}
+
+void AsyncPipeline::handleBitmapSubtitlePacket(AVPacket* pkt) {
+    if (!bitmap_sub_decoder_ || !pkt) return;
+    std::vector<jishi::subtitle::BitmapSubEvent> evs;
+    bool got = false;
+    if (!bitmap_sub_decoder_->decode(pkt, &evs, &got)) return;
+    for (auto& ev : evs) {
+        bitmap_sub_track_.push(std::move(ev));
+    }
+}
+
+void AsyncPipeline::composeBitmapSubtitleLayer() {
+    if (bitmap_sub_stream_ < 0 || !bitmap_sub_enabled_) return;
+    if (!subtitlesVisible()) return;
+    // 文本字幕优先：libass 当前帧有图元时不叠位图字幕（同层互斥，避免互相覆盖）
+    if (subtitle_renderer_.getAssImageList() != nullptr) return;
+    int dw = 0, dh = 0;
+    renderer_.getDrawableSize(&dw, &dh);
+    if (dw <= 0 || dh <= 0) return;
+    // 位图字幕时间轴与文本字幕同轴：受字幕延迟（X/Z）影响
+    const double t = getCurrentTime() - subtitle_renderer_.getSubtitleDelay();
+    jishi::subtitle::BitmapSubEvent ev;
+    if (!bitmap_sub_track_.activeAt(t, &ev)) return;
+    const int sw = sub_coded_w_ > 0 ? sub_coded_w_ : dw;
+    const int sh = sub_coded_h_ > 0 ? sub_coded_h_ : dh;
+    if (ev.start != bitmap_sub_canvas_start_ || dw != bitmap_sub_canvas_w_ ||
+        dh != bitmap_sub_canvas_h_) {
+        jishi::subtitle::composeBitmapSubtitle(ev, sw, sh, dw, dh,
+                                               &bitmap_sub_canvas_);
+        bitmap_sub_canvas_start_ = ev.start;
+        bitmap_sub_canvas_w_ = dw;
+        bitmap_sub_canvas_h_ = dh;
+        bitmap_sub_canvas_dirty_ = true;
+    }
+    if (bitmap_sub_canvas_.empty()) return;
+    if (renderer_.drawBitmapSubtitles(bitmap_sub_canvas_.data(), dw, dh,
+                                      bitmap_sub_canvas_dirty_)) {
+        bitmap_sub_canvas_dirty_ = false;
+    }
 }
 
 std::string AsyncPipeline::trackListJson() {
@@ -3386,6 +3469,10 @@ void AsyncPipeline::composeGpuOverlayLayers(AVFrame* queued_frame, RenderSegment
             {   static bool t = false;   // 【启动分段计时】字幕 GL 合成首帧
                 if (!t) { t = true; mnpStartupProbeTick("first_sub_gl"); }
             }
+        }
+        // 位图字幕（PGS/VobSub）：文本字幕无图元时按当前时间叠全屏 RGBA 层
+        if (!lowlat_passthrough_ && !no_overlay) {
+            composeBitmapSubtitleLayer();
         }
 
         if (!no_overlay) {

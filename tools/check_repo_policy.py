@@ -18,7 +18,7 @@ ROOT_FILES = {
 }
 DOC_FILES = {
     "docs/API_GUIDE.md", "docs/KERNEL_API.md", "docs/SWITCHES.md",
-    "docs/BUILD.md", "docs/REPO_POLICY.md",
+    "docs/BUILD.md", "docs/REPO_POLICY.md", "docs/NEXT_STEPS.md",
 }
 SCRIPT_FILES = {
     "scripts/setup_windows_deps.sh", "scripts/fetch_ffmpeg_win.sh",
