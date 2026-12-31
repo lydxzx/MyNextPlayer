@@ -411,6 +411,7 @@ public:
     double chapterStartTime(int index) const override;
     std::string chaptersJson() override;
     std::string mediaMetaJson() override;
+    std::string streamsJson() override;
     void adjustSubtitleDelay(double delta);   // 字幕延迟 ±0.5s
     void setAudioDelay(double sec) override;
     void adjustAudioDelay(double delta) override;

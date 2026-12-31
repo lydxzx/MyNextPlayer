@@ -104,7 +104,7 @@
 | `MNP_TELEMETRY` | `0` / `1`；默认 `0` | JSONL 遥测 |
 | `MNP_TELEMETRY_PATH` | 文件路径；默认 `$HOME/.jishi_player_telemetry.jsonl` | 遥测输出路径 |
 | `MNP_PLUGINS` | 插件路径（可多个） | 启动时加载插件；`--plugin` 追加 |
-| `MNP_INPUT_CONF` | 文件路径；默认 `~/.jishi_player_input.conf` | 键位绑定文件覆盖 |
+| `MNP_INPUT_CONF` | 文件路径；默认 `~/.jishi_player_input.conf` | 键位绑定文件覆盖。行格式 `KEY command`：键名可带修饰前缀（`Ctrl+Left` / `Shift+Home` / `Alt+Q`，'+' 连接，修饰位须与事件精确匹配）；command 为动作名（如 `pause`）、任意命令总线命令（如 `seek_by 30` / `screenshot png video`）或 `;` 分隔的多命令链（按序执行）；同一键 last-wins 覆盖，动作与命令链互斥。外挂字幕自动探测扩展名含 `.vtt`（WebVTT 归一成 SRT 后复用同一转换路径） |
 | `MNP_OSD_ICON_FONT` | 字体文件路径 | 仅调试用：覆盖**内嵌**的 DejaVu Serif OSD 图标字体（默认只用二进制内嵌字节，不读盘；这是唯一允许的外部字体文件入口，且不参与兜底判断） |
 | `MNP_SUB_FONT` | 字体族名 | 字幕字体覆盖（配置 `subtitle.font` 的 env 优先） |
 | `MNP_SUB_COLOR` | 颜色值（如 `&H00FFFFFF`） | 字幕主色覆盖（配置 `subtitle.color`） |

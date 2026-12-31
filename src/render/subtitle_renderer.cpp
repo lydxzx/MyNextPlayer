@@ -737,6 +737,141 @@ std::string srtToAssText(const std::string& srt) {
     return srtToAss(srt);
 }
 
+// ---------------------------------------------------------------------------
+// WebVTT → SRT 文本转换（纯函数）：加载路径把 VTT 归一成 SRT 后复用 srtToAss。
+// 处理：WEBVTT 头、NOTE/STYLE/REGION 块（到空行结束）整块跳过、cue-id 行丢弃、
+// 时间码行 MM:SS.mmm 短格式补小时段并把毫秒分隔归一成逗号（SRT 口径）、
+// cue settings（align/line/position/size）丢弃；文本行交给 srtToAss 的
+// sanitizeSrtText（剥 <c>/<v> 等内联标签、<b>/<i>/<u> 转 ASS 标记）。
+// ---------------------------------------------------------------------------
+namespace {
+
+bool isVttBlockKeyword(const std::string& line) {
+    return line.rfind("NOTE", 0) == 0 || line.rfind("STYLE", 0) == 0 ||
+           line.rfind("REGION", 0) == 0;
+}
+
+// VTT 时间码 HH:MM:SS.mmm 或 MM:SS.mmm → 毫秒；失败返回 false。
+bool vttTimeToMs(const std::string& raw, long long* out_ms) {
+    std::vector<std::string> parts;
+    std::string cur;
+    for (char c : raw) {
+        if (c == ':' || c == '.') {
+            parts.push_back(cur);
+            cur.clear();
+        } else if (c >= '0' && c <= '9') {
+            cur += c;
+        } else {
+            return false;
+        }
+    }
+    parts.push_back(cur);
+    if (parts.size() < 3 || parts.size() > 4) return false;
+    long long vals[4] = {0, 0, 0, 0};
+    int n = (int)parts.size();
+    for (int i = 0; i < n; ++i) {
+        if (parts[i].empty() || parts[i].size() > 3) return false;
+        for (char c : parts[i]) vals[i] = vals[i] * 10 + (c - '0');
+    }
+    long long h = 0, m = 0, s = 0, ms = 0;
+    if (n == 4) {
+        h = vals[0];
+        m = vals[1];
+        s = vals[2];
+        ms = vals[3];
+    } else {
+        m = vals[0];
+        s = vals[1];
+        ms = vals[2];
+    }
+    if (m >= 60 || s >= 60 || ms >= 1000) return false;
+    *out_ms = ((h * 60 + m) * 60 + s) * 1000 + ms;
+    return true;
+}
+
+std::string vttMsToSrtTime(long long total_ms) {
+    char buf[32];
+    const long long h = total_ms / 3600000;
+    const long long m = (total_ms / 60000) % 60;
+    const long long s = (total_ms / 1000) % 60;
+    const long long ms = total_ms % 1000;
+    std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld,%03lld", h, m, s, ms);
+    return buf;
+}
+
+}  // namespace
+
+std::string vttToSrtText(const std::string& vtt) {
+    std::istringstream ss(vtt);
+    std::string line;
+    std::vector<std::string> lines;
+    while (std::getline(ss, line)) {
+        lines.push_back(line);
+    }
+
+    std::string out;
+    size_t i = 0;
+    // WEBVTT 头行（允许 "WEBVTT - 标题"）
+    while (i < lines.size()) {
+        std::string l = trimLine(lines[i]);
+        if (l.empty()) { ++i; continue; }
+        if (l.rfind("WEBVTT", 0) == 0) { ++i; break; }
+        break;  // 无头行也宽容处理（从当前位置继续）
+    }
+    int cue_no = 0;
+    while (i < lines.size()) {
+        std::string l = trimLine(lines[i]);
+        if (l.empty()) { ++i; continue; }
+        if (isVttBlockKeyword(l)) {
+            // 块内到空行为止（含其后所有行）
+            ++i;
+            while (i < lines.size() && !trimLine(lines[i]).empty()) ++i;
+            continue;
+        }
+        // cue：可选 id 行（下一行是时间码才认），然后时间码行
+        std::string timing = l;
+        if (timing.find("-->") == std::string::npos) {
+            if (i + 1 >= lines.size()) break;
+            timing = trimLine(lines[i + 1]);
+            if (timing.find("-->") == std::string::npos) {
+                // 既非时间码也非块关键字 ⇒ 无法理解的行，跳过
+                ++i;
+                continue;
+            }
+            ++i;
+        }
+        // 时间码行：start --> end[ settings]（settings 与 SRT 一样丢弃）
+        const size_t arrow = timing.find("-->");
+        if (arrow == std::string::npos) { ++i; continue; }
+        std::string end_part = trimLine(timing.substr(arrow + 3));
+        const size_t end_sp = end_part.find_first_of(" \t");
+        if (end_sp != std::string::npos) end_part = end_part.substr(0, end_sp);
+        long long start_ms = 0, end_ms = 0;
+        if (!vttTimeToMs(trimLine(timing.substr(0, arrow)), &start_ms) ||
+            !vttTimeToMs(end_part, &end_ms) || end_ms < start_ms) {
+            ++i;
+            continue;
+        }
+        ++i;
+        std::string text;
+        while (i < lines.size()) {
+            std::string t = trimLine(lines[i]);
+            if (t.empty() || isVttBlockKeyword(t) ||
+                t.find("-->") != std::string::npos) {
+                break;
+            }
+            if (!text.empty()) text += "\n";
+            text += t;
+            ++i;
+        }
+        if (text.empty()) continue;
+        ++cue_no;
+        out += std::to_string(cue_no) + "\n" + vttMsToSrtTime(start_ms) + " --> " +
+               vttMsToSrtTime(end_ms) + "\n" + text + "\n\n";
+    }
+    return out;
+}
+
 // 字幕样式覆盖（成员；env 优先，config 兜底——对齐 频谱接线模式）
 void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
     if (!track || track->n_styles <= 0) return;
@@ -939,7 +1074,10 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
         }
     }
     std::string converted;
-    if (!looks_ass) {
+    if (content.rfind("WEBVTT", 0) == 0) {
+        // WebVTT：先归一成 SRT 再走同一条 srtToAss 转换（内联标签由其清洗）
+        converted = srtToAssText(vttToSrtText(content));
+    } else if (!looks_ass) {
         converted = srtToAssText(content);
     }
     if (!converted.empty()) {

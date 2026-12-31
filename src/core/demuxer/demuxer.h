@@ -12,6 +12,8 @@ extern "C" {
     #include <libavformat/avformat.h>
 }
 
+#include "control/media_meta.h"   // StreamInfoView（streams JSON 视图，公开纯头）
+
 namespace jishi { namespace core {
     // 容器章节（来自 AVFormatContext::chapters；时间已换算为秒）
     struct MediaChapterView {
@@ -74,6 +76,8 @@ namespace jishi { namespace core {
         // 容器章节与元数据（IPC state chapters/meta；锁内快照拷贝）
         std::vector<MediaChapterView> getChapters() const;
         std::vector<std::pair<std::string, std::string>> getMetadata() const;
+        // 全部流的可展示信息（IPC state streams；锁内快照拷贝）
+        std::vector<jishi::control::StreamInfoView> getStreamInfos() const;
 
         // 网络韧性：关闭当前输入（重连 reopen 前置；流索引复位）
         void close();

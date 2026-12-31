@@ -855,6 +855,10 @@ private:
                     MnpEvent ev;
                     ev.type = MnpEventType::KeyDown;
                     ev.key = k;
+                    // 修饰键取实时键态（WM_KEYDOWN 的 wParam 无修饰位）
+                    if (GetKeyState(VK_CONTROL) & 0x8000) ev.mods |= MnpModCtrl;
+                    if (GetKeyState(VK_SHIFT) & 0x8000) ev.mods |= MnpModShift;
+                    if (GetKeyState(VK_MENU) & 0x8000) ev.mods |= MnpModAlt;
                     self->pushEvent(ev);
                 }
                 return 0;
@@ -865,6 +869,9 @@ private:
                     MnpEvent ev;
                     ev.type = MnpEventType::KeyUp;
                     ev.key = k;
+                    if (GetKeyState(VK_CONTROL) & 0x8000) ev.mods |= MnpModCtrl;
+                    if (GetKeyState(VK_SHIFT) & 0x8000) ev.mods |= MnpModShift;
+                    if (GetKeyState(VK_MENU) & 0x8000) ev.mods |= MnpModAlt;
                     self->pushEvent(ev);
                 }
                 return 0;

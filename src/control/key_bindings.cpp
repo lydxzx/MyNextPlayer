@@ -178,12 +178,14 @@ bool KeyBindings::load(const std::string& path) {
         std::getline(iss, rest);
         // 命令原文保留参数与空格（`seek_by 30`、`screenshot png video`）
         rest = trim(rest);
-        jishi::platform::MnpKey key = parseKeyName(key_name);
-        if (key == jishi::platform::MnpKey::Unknown || rest.empty()) {
+        jishi::platform::MnpKey key = jishi::platform::MnpKey::Unknown;
+        unsigned mods = 0;
+        if (rest.empty() || !parseBindingSpec(key_name, &key, &mods)) {
             MNP_LOGW_ERR("Input", "binding.ignored key=%s cmd=%s",
                          key_name.c_str(), rest.c_str());
             continue;
         }
+        const unsigned id = bindingId(key, mods);
 
         KeyAction act = KeyAction::NONE;
         std::vector<std::string> segs;
@@ -191,14 +193,14 @@ bool KeyBindings::load(const std::string& path) {
         if (!is_chain) act = parseCommand(rest);
         if (act != KeyAction::NONE) {
             // 旧路径：单动作绑定
-            auto it = map_.find(key);
+            auto it = map_.find(id);
             if (it != map_.end() && it->second != act) {
                 MNP_LOGW_ERR("Input", "binding.conflict key=%s old_cmd=%d new_cmd=%d",
                              key_name.c_str(), static_cast<int>(it->second),
                              static_cast<int>(act));
             }
-            map_[key] = act;
-            chains_.erase(key);   // last-wins：动作覆盖旧命令链
+            map_[id] = act;
+            chains_.erase(id);   // last-wins：动作覆盖旧命令链
             bound++;
             continue;
         }
@@ -231,12 +233,12 @@ bool KeyBindings::load(const std::string& path) {
                          key_name.c_str(), rest.c_str());
             continue;
         }
-        if (map_.count(key) || chains_.count(key)) {
+        if (map_.count(id) || chains_.count(id)) {
             MNP_LOGW_ERR("Input", "binding.conflict key=%s old=bound new_cmd=%s",
                          key_name.c_str(), rest.c_str());
         }
-        chains_[key] = std::move(segs);
-        map_.erase(key);      // last-wins：命令链覆盖旧动作
+        chains_[id] = std::move(segs);
+        map_.erase(id);      // last-wins：命令链覆盖旧动作
         bound++;
     }
     path_ = p;
@@ -246,18 +248,56 @@ bool KeyBindings::load(const std::string& path) {
     return bound > 0;
 }
 
-KeyAction KeyBindings::actionFor(jishi::platform::MnpKey key) const {
+KeyAction KeyBindings::actionFor(jishi::platform::MnpKey key, unsigned mods) const {
     if (map_.empty()) {
         return KeyAction::NONE;
     }
-    auto it = map_.find(key);
+    auto it = map_.find(bindingId(key, mods));
     return (it == map_.end()) ? KeyAction::NONE : it->second;
 }
 
 const std::vector<std::string>* KeyBindings::chainFor(
-    jishi::platform::MnpKey key) const {
-    auto it = chains_.find(key);
+    jishi::platform::MnpKey key, unsigned mods) const {
+    auto it = chains_.find(bindingId(key, mods));
     return (it == chains_.end()) ? nullptr : &it->second;
+}
+
+bool KeyBindings::parseBindingSpec(const std::string& spec,
+                                   jishi::platform::MnpKey* out_key,
+                                   unsigned* out_mods) {
+    if (!out_key || !out_mods || spec.empty()) return false;
+    *out_key = jishi::platform::MnpKey::Unknown;
+    *out_mods = 0;
+    // 修饰段：Ctrl/Shift/Alt（大小写不敏感），以 '+' 连接；最后一段为键名。
+    // 例：`Ctrl+Shift+Left`、`alt+q`、裸键名 `Left`。空段（`Ctrl++`）非法。
+    size_t start = 0;
+    bool have_key = false;
+    while (start <= spec.size()) {
+        size_t end = spec.find('+', start);
+        if (end == std::string::npos) end = spec.size();
+        const std::string seg_raw = spec.substr(start, end - start);
+        std::string seg;
+        for (char c : seg_raw) {
+            seg.push_back((c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c);
+        }
+        if (seg.empty()) return false;
+        if (!have_key && (seg == "CTRL" || seg == "SHIFT" || seg == "ALT")) {
+            // 已解析出键名之后的段一律按键名处理（`Shift+Shift` 视为无效键名）
+            if (seg == "CTRL") *out_mods |= jishi::platform::MnpModCtrl;
+            else if (seg == "SHIFT") *out_mods |= jishi::platform::MnpModShift;
+            else *out_mods |= jishi::platform::MnpModAlt;
+        } else if (!have_key) {
+            *out_key = parseKeyName(seg_raw);
+            if (*out_key == jishi::platform::MnpKey::Unknown) return false;
+            have_key = true;
+        } else {
+            return false;  // 键名后再出现段（`Left+X`）非法
+        }
+        if (end == spec.size()) break;
+        start = end + 1;
+        if (start > spec.size()) return false;  // 尾部 '+'（`Left+`）
+    }
+    return have_key;
 }
 
 }  // namespace control

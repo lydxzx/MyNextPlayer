@@ -499,14 +499,14 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
     if (event.type == MnpEventType::KeyDown) {
         // 自定义键位优先（input.conf）；未绑定则落到下方默认键位
         {
-            KeyAction act = bindings_.actionFor(event.key);
+            KeyAction act = bindings_.actionFor(event.key, event.mods);
             if (act != KeyAction::NONE && executeAction(act)) {
                 return false;
             }
             if (act == KeyAction::NONE) {
                 // 命令链/原文命令（';' 分隔多条按序执行；单条可为任意命令总线命令）
                 const std::vector<std::string>* chain =
-                    bindings_.chainFor(event.key);
+                    bindings_.chainFor(event.key, event.mods);
                 if (chain) {
                     bool consumed = false;
                     for (const auto& seg : *chain) {
@@ -679,7 +679,7 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
     // 由 SeekCoordinator 的静默窗 + req_seq 快照识别后丢弃，不会在连按中途补跳。
     // 单发点按即便到达这里，need_settle 为假时结算也会被丢弃（不多跳一次）。
     if (event.type == MnpEventType::KeyUp) {
-        KeyAction act = bindings_.actionFor(event.key);
+        KeyAction act = bindings_.actionFor(event.key, event.mods);
         const bool seek_key =
             (act == KeyAction::SEEK_BACK || act == KeyAction::SEEK_FWD) ||
             (act == KeyAction::NONE &&
@@ -995,6 +995,8 @@ std::string PlayerController::queryState(const std::string& key) {
     // 容器章节与元数据（单行 JSON；媒体文件自带的展示信息，仅本机可信通道）
     if (key == "chapters") return pipeline_->chaptersJson();
     if (key == "meta") return pipeline_->mediaMetaJson();
+    // 全部流的可展示信息（codec/语言/宽高/帧率/采样率/声道；单行 JSON）
+    if (key == "streams") return pipeline_->streamsJson();
     // 【嵌入式前端·窗口自适应】视频原始尺寸导出
     //（QueryState 键集见 render_loop_driver.cpp 的 kStateKeys，两处需同步；
     //  IPC 经 AsyncPipeline::stateProviderThunk 直连本函数）

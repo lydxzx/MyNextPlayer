@@ -987,6 +987,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_chains.cpp")
     mnp_add_test(test_key_chains logic tests/test_key_chains.cpp
         src/control/key_bindings.cpp src/core/plugin/command_bus.cpp)
 endif()
+# WebVTT → SRT → ASS 转换（真实在跑路径 subtitle_renderer.cpp::vttToSrtText；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vtt_to_ass.cpp")
+    mnp_add_test(test_vtt_to_ass engine tests/test_vtt_to_ass.cpp)
+    target_link_libraries(test_vtt_to_ass ${MNP_SUBTITLE_DEPS})
+    mnp_test_env(test_vtt_to_ass "SDL_AUDIODRIVER=dummy")
+endif()
 
 # PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plugin_cmd_queue.cpp")

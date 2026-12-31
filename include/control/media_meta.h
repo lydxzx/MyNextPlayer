@@ -26,6 +26,46 @@ struct MediaMetaPair {
     std::string value;
 };
 
+// 单个流的可展示信息（demuxer 从容器枚举；type: video/audio/subtitle/...）
+struct StreamInfoView {
+    int index = -1;               // 容器流索引
+    std::string type;             // video / audio / subtitle / data
+    std::string codec;            // 编解码器名
+    std::string language;         // 元数据 language；无 = "und"
+    int width = 0, height = 0;    // 视频专属
+    double fps = 0.0;             // 视频专属
+    int sample_rate = 0;          // 音频专属
+    int channels = 0;             // 音频专属
+    bool is_default = false;      // AV_DISPOSITION_DEFAULT
+};
+
+inline std::string streamsJson(const std::vector<StreamInfoView>& streams) {
+    auto i2s = [](long long v) { return std::to_string(v); };
+    std::string out = "[";
+    for (size_t i = 0; i < streams.size(); ++i) {
+        if (i) out += ',';
+        const auto& s = streams[i];
+        out += std::string("{\"index\":") + i2s(s.index) +
+               ",\"type\":\"" + trackListJsonEscape(s.type) +
+               "\",\"codec\":\"" + trackListJsonEscape(s.codec) +
+               "\",\"language\":\"" + trackListJsonEscape(s.language) + "\"";
+        if (s.type == "video") {
+            char num[32];
+            std::snprintf(num, sizeof(num), "%.3f", s.fps);
+            out += std::string(",\"width\":") + i2s(s.width) +
+                   ",\"height\":" + i2s(s.height) +
+                   ",\"fps\":" + num;
+        } else if (s.type == "audio") {
+            out += std::string(",\"sample_rate\":") + i2s(s.sample_rate) +
+                   ",\"channels\":" + i2s(s.channels);
+        }
+        if (s.is_default) out += ",\"default\":true";
+        out += "}";
+    }
+    out += "]";
+    return out;
+}
+
 inline std::string chaptersJson(const std::vector<MediaChapter>& chapters) {
     std::string out = "[";
     char num[48];

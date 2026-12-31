@@ -416,6 +416,10 @@ private:
 // activateSubtitleFile 的 SRT 回退路径共用同一入口（坏样本健壮性据此覆盖真实在跑路径）。
 std::string srtToAssText(const std::string& srt);
 
+// 纯 WebVTT → SRT 文本转换：剥离 WEBVTT 头/NOTE/STYLE/REGION 块与 cue settings，
+// 短时间格式补小时段；产物交给 srtToAssText 完成后续（内联标签由其统一清洗）。
+std::string vttToSrtText(const std::string& vtt);
+
 }}
 
 #endif

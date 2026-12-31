@@ -152,6 +152,7 @@ public:
     virtual double chapterStartTime(int index) const { (void)index; return -1.0; }
     virtual std::string chaptersJson() { return "[]"; }
     virtual std::string mediaMetaJson() { return "{}"; }
+    virtual std::string streamsJson() { return "[]"; }
 
     // ---- 音频设备选择（默认空实现：无音频设备的实现返回空列表） ----
     virtual std::vector<std::string> listAudioDevices() { return {}; }

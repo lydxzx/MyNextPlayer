@@ -47,9 +47,16 @@ enum class MnpKey {
     Backquote,          // ` ~（US OEM_3 / SDL_BACKQUOTE / XK_grave）
 };
 
+// 平台无关修饰键位（MnpEvent::mods 的位掩码；三平台翻译层各自提取）
+inline constexpr unsigned MnpModNone  = 0;
+inline constexpr unsigned MnpModCtrl  = 1u << 0;
+inline constexpr unsigned MnpModShift = 1u << 1;
+inline constexpr unsigned MnpModAlt   = 1u << 2;
+
 struct MnpEvent {
     MnpEventType type = MnpEventType::Empty;
     MnpKey key = MnpKey::Empty;
+    unsigned mods = MnpModNone;       // KeyDown/KeyUp 携带的修饰键组合
     int window_w = 0, window_h = 0;   // Resize
     float mouse_x = 0, mouse_y = 0;   // 鼠标（窗口逻辑坐标）
     int mouse_button = 0;             // 1=左 2=中 3=右

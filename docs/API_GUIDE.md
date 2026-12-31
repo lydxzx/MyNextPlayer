@@ -239,6 +239,7 @@ state <key>
 | `playlist` | JSON | 播放列表运行时状态：`{"count":n,"current":i,"repeat":"off\|list\|one","items":[{"index":0,"title":"...","url":"..."}]}`；`url` 为原文（本机可信通道，不脱敏，勿写日志）；宿主未注入列表 sink 时恒为空列表 |
 | `chapters` | JSON | 容器章节：`[{"index":0,"start":0.000,"end":12.500,"title":"..."}]`；无章节返回 `[]` |
 | `meta` | JSON | 容器元数据键值：`{"title":"...","artist":"..."}`；键值按 JSON 转义；无元数据返回 `{}` |
+| `streams` | JSON | 全部流的可展示信息：`[{"index":0,"type":"video","codec":"hevc","language":"und","width":3840,"height":2160,"fps":50.000},{"index":1,"type":"audio","codec":"aac","language":"chi","sample_rate":48000,"channels":2,"default":true}]`；视频含宽高/帧率、音频含采样率/声道，`default` 仅在 AV_DISPOSITION_DEFAULT 时出现 |
 | `width` | 像素 | 视频源宽；0 = 未知 |
 | `height` | 像素 | 视频源高；0 = 未知 |
 | `renders` | 整数 | 实例生命周期累计实际送显成功帧数（只有渲染器回报成功后 +1；load/换台/stop 不复位；headless 无送显恒为 0；不等同 SYNCDBG 入口计数） |

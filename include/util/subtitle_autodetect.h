@@ -18,7 +18,7 @@ inline std::vector<std::string> findAutoSubtitleCandidates(const std::string& vi
     const size_t last_dot = video_path.find_last_of('.');
     if (last_dot == std::string::npos) return out;
     const std::string base_path = video_path.substr(0, last_dot);
-    const char* subtitle_exts[] = {".srt", ".ass", ".ssa", ".sub"};
+    const char* subtitle_exts[] = {".srt", ".ass", ".ssa", ".sub", ".vtt"};
     for (const char* ext : subtitle_exts) {
         std::string candidate = base_path + ext;
         FILE* f = openCFileUtf8(candidate, "r");

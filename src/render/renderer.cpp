@@ -1327,6 +1327,10 @@ bool Renderer::pollWindowEvent(jishi::platform::MnpEvent& ev) {
                               ? jishi::platform::MnpEventType::KeyDown
                               : jishi::platform::MnpEventType::KeyUp;
                 ev.key = k;
+                const unsigned m = sdl_ev.key.keysym.mod;
+                ev.mods = (unsigned)((m & KMOD_CTRL) ? jishi::platform::MnpModCtrl : 0) |
+                          ((m & KMOD_SHIFT) ? jishi::platform::MnpModShift : 0) |
+                          ((m & KMOD_ALT) ? jishi::platform::MnpModAlt : 0);
                 return true;
             }
             default:

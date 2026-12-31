@@ -1219,6 +1219,10 @@ std::string AsyncPipeline::mediaMetaJson() {
     return jishi::control::metadataJson(out);
 }
 
+std::string AsyncPipeline::streamsJson() {
+    return jishi::control::streamsJson(demuxer_.getStreamInfos());
+}
+
 void AsyncPipeline::switchAudioTrack() {
     const int count = demuxer_.getAudioTrackCount();
     if (count < 2 || !audio_queue_) {

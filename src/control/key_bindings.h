@@ -40,11 +40,14 @@ enum class KeyAction {
 
 // 轻量 input.conf：每行 "KEY command"（# 开头为注释，空白忽略）。
 // 仅覆盖出现的键，其余沿用内建默认键位。
-// 支持两类扩展（2027-01 P1）：
-//   1. 命令原文：command 可以是命令总线任意合法命令（如 `seek_by 30`、
+// 支持扩展（2027-01 P1）：
+//   1. 修饰键：键名可带 Ctrl/Shift/Alt 前缀（`Ctrl+Left`、`Shift+Home`、
+//      `Alt+Q`；段间用 '+' 连接），修饰位取自 MnpEvent::mods；
+//   2. 命令原文：command 可以是命令总线任意合法命令（如 `seek_by 30`、
 //      `audio_delay_by 0.5`、`screenshot png video`），不再限于动作名表；
-//   2. 多命令链：command 用 ';' 分隔多条，按序执行（`KEY q quit; screenshot`）。
+//   3. 多命令链：command 用 ';' 分隔多条，按序执行（`KEY q quit; screenshot`）。
 // 单键同一时刻要么是动作（map_）要么是命令链（chains_），last-wins 覆盖。
+// 内部绑定 id = (mods << 8) | 键值：无修饰绑定与旧格式完全兼容。
 class KeyBindings {
 public:
     // 加载绑定文件；失败/不存在 → 空映射（保留默认键位）
@@ -53,22 +56,30 @@ public:
     // 默认路径：~/.jishi_player_input.conf（MNP_INPUT_CONF 可覆盖）
     static std::string defaultPath();
 
-    // 查绑定（未绑定返回 NONE）
-    KeyAction actionFor(jishi::platform::MnpKey key) const;
+    // 查绑定（未绑定返回 NONE；mods 须与绑定时的修饰位一致）
+    KeyAction actionFor(jishi::platform::MnpKey key, unsigned mods) const;
 
     // 命令链（未绑定返回 nullptr；返回指针指向内部存储，仅同步读取）
-    const std::vector<std::string>* chainFor(jishi::platform::MnpKey key) const;
+    const std::vector<std::string>* chainFor(jishi::platform::MnpKey key,
+                                             unsigned mods) const;
 
     size_t size() const { return map_.size() + chains_.size(); }
     const std::string& path() const { return path_; }
 
     // 名称解析（供测试/诊断）
     static jishi::platform::MnpKey parseKeyName(const std::string& name);
+    // 组合键规格解析：修饰段（Ctrl/Shift/Alt，大小写不敏感）+ 键名；
+    // 返回 false = 规格非法（空段/未知修饰段/未知键名）。
+    static bool parseBindingSpec(const std::string& spec,
+                                 jishi::platform::MnpKey* key, unsigned* mods);
     static KeyAction parseCommand(const std::string& cmd);
 
 private:
-    std::unordered_map<jishi::platform::MnpKey, KeyAction> map_;
-    std::unordered_map<jishi::platform::MnpKey, std::vector<std::string>> chains_;
+    static unsigned bindingId(jishi::platform::MnpKey key, unsigned mods) {
+        return (mods << 8) | static_cast<unsigned>(key);
+    }
+    std::unordered_map<unsigned, KeyAction> map_;
+    std::unordered_map<unsigned, std::vector<std::string>> chains_;
     std::string path_;
 };
 

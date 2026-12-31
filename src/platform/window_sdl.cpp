@@ -75,6 +75,10 @@ bool translateSdlEvent(const SDL_Event& ev, MnpEvent& out) {
             out.type = (ev.type == SDL_KEYDOWN) ? MnpEventType::KeyDown
                                                 : MnpEventType::KeyUp;
             out.key = k;
+            const unsigned m = ev.key.keysym.mod;
+            out.mods = (unsigned)((m & KMOD_CTRL) ? MnpModCtrl : 0) |
+                       ((m & KMOD_SHIFT) ? MnpModShift : 0) |
+                       ((m & KMOD_ALT) ? MnpModAlt : 0);
             return true;
         }
         case SDL_MOUSEBUTTONDOWN:

@@ -955,6 +955,10 @@ public:
                     out.type = (ev.type == KeyPress) ? MnpEventType::KeyDown
                                                      : MnpEventType::KeyUp;
                     out.key = k;
+                    // state 位掩码：ControlMask/ShiftMask/Mod1Mask(Alt)
+                    out.mods = (unsigned)((ev.xkey.state & ControlMask) ? MnpModCtrl : 0) |
+                               ((ev.xkey.state & ShiftMask) ? MnpModShift : 0) |
+                               ((ev.xkey.state & Mod1Mask) ? MnpModAlt : 0);
                     return true;
                 }
                 case ButtonPress:

@@ -726,6 +726,44 @@ std::vector<std::pair<std::string, std::string>> Demuxer::getMetadata() const {
     return out;
 }
 
+std::vector<jishi::control::StreamInfoView> Demuxer::getStreamInfos() const {
+    std::lock_guard<std::mutex> lk(input_mu_);
+    std::vector<jishi::control::StreamInfoView> out;
+    if (!ready_ || !format_ctx_) return out;
+    out.reserve(format_ctx_->nb_streams);
+    for (unsigned i = 0; i < format_ctx_->nb_streams; ++i) {
+        const AVStream* st = format_ctx_->streams[i];
+        if (!st) continue;
+        jishi::control::StreamInfoView s;
+        s.index = static_cast<int>(i);
+        switch (st->codecpar->codec_type) {
+            case AVMEDIA_TYPE_VIDEO: s.type = "video"; break;
+            case AVMEDIA_TYPE_AUDIO: s.type = "audio"; break;
+            case AVMEDIA_TYPE_SUBTITLE: s.type = "subtitle"; break;
+            default: s.type = "data"; break;
+        }
+        const char* codec = avcodec_get_name(st->codecpar->codec_id);
+        s.codec = codec ? codec : "?";
+        if (const AVDictionaryEntry* lang =
+                av_dict_get(st->metadata, "language", nullptr, 0)) {
+            s.language = lang->value ? lang->value : "und";
+        }
+        if (s.language.empty()) s.language = "und";
+        s.is_default = (st->disposition & AV_DISPOSITION_DEFAULT) != 0;
+        if (s.type == "video") {
+            s.width = st->codecpar->width;
+            s.height = st->codecpar->height;
+            const AVRational fr = st->avg_frame_rate;
+            if (fr.den > 0) s.fps = (double)fr.num / (double)fr.den;
+        } else if (s.type == "audio") {
+            s.sample_rate = st->codecpar->sample_rate;
+            s.channels = st->codecpar->ch_layout.nb_channels;
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
 Demuxer::SessionView Demuxer::lockSession() const {
     std::lock_guard<std::mutex> lk(input_mu_);
     SessionView v;
