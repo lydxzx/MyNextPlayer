@@ -150,9 +150,8 @@ bool ControlBar::handleKeyDown(const jishi::platform::MnpEvent& ev,
                     out->type = ControlBarAction::SelectPlaylist;
                     out->index = sel;
                 }
-                layoutCanvas();
-                dirty_ = true;
-                return true;
+                // 与方向键共用滚动窗口钳位：Enter 后高亮仍保持在可见范围内。
+                break;
             default: handled = false; break;
         }
         if (handled) {

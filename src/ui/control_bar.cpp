@@ -184,7 +184,13 @@ void ControlBar::setPlaylist(const ControlBarPlaylist& playlist) {
         return;
     }
     playlist_ = playlist;
-    if (titles_changed) playlist_text_w_ = -1;
+    if (titles_changed) {
+        playlist_text_w_ = -1;
+        // 只有真的换了清单才重建面板局部导航态；同一清单内换台由
+        // playlist_sel_ 保持用户的键盘高亮，避免被 current 刷新拖回顶部。
+        playlist_sel_ = -1;
+        playlist_scroll_ = 0;
+    }
     if (menu_ == kMenuPlaylist) {
         layoutCanvas();
     }
@@ -401,12 +407,15 @@ void ControlBar::noteSeekTarget(double t, long long now_ms) {
 }
 
 void ControlBar::resetSessionUi() {
-    // 上一片残留的 seek 目标不能顶住新片首帧时间；列表面板局部高亮随新列表重建。
+    // 上一片残留的 seek 目标不能顶住新片首帧时间。
+    // 注意：不能在这里清 playlist_sel_ —— 同一 M3U 内换台复用管线，面板仍开着，
+    // 若把键盘高亮清成 -1，buildMenu() 会用尚未刷新的旧 playlist_.current 填回，
+    // 用户按 Enter 选台后高亮/滚动窗口会被拖回旧当前项（常见于第一行）。
+    // 真正的清单变更由 setPlaylist() 在 titles_changed 时重置导航态。
     pending_valid_ = false;
     pending_time_ = 0.0;
     pending_until_ms_ = 0;
     hover_row_ = -1;
-    playlist_sel_ = -1;
     dirty_ = true;
 }
 
