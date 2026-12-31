@@ -682,6 +682,7 @@ int main(int argc, char* argv[]) {
     int seek_stress = 0;      // 【缺陷修复】--seek-stress：seek 键压测键数（门禁）
     bool cli_verbose = false; // -v/--verbose：本次进程输出 debug 行
     bool performance_mode = false;
+    std::string cli_http_headers, cli_http_referer, cli_http_ua;  // 仅内存覆盖，不写配置
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
@@ -752,7 +753,10 @@ int main(int argc, char* argv[]) {
             printf("  --loop <none|list|single>  Playlist loop mode (default: none)\n");
             printf("  --width <px> --height <px>  Window geometry (default: video size)\n");
             printf("  --history             Print recent playback history and exit\n");
-            printf("  --audio-devices       List selectable audio output endpoints and exit\n");
+            printf("  --audio-devices       List selectable audio output endpoints and exit\n"
+                   "  --http-headers <h>    Custom HTTP headers ('Key: Value', '|' separated)\n"
+                   "  --http-referer <url>  HTTP Referer for network streams\n"
+                   "  --http-user-agent <s> HTTP User-Agent for network streams\n");
             printf("  --resume              Resume from last position this session\n");
             printf("                        (default off; config auto_resume=1 to always)\n");
             printf("  -v, --verbose         Print diagnostic logs (same as MNP_LOG_LEVEL=debug)\n");
@@ -773,6 +777,12 @@ int main(int argc, char* argv[]) {
         } else if (strcmp(argv[i], "--plugin") == 0 && i + 1 < argc) {
             // 强制加载插件（.so/.dll 或目录）；另可经 MNP_PLUGINS 环境变量
             forced_plugins.push_back(argv[++i]);
+        } else if (strcmp(argv[i], "--http-headers") == 0 && i + 1 < argc) {
+            cli_http_headers = argv[++i];
+        } else if (strcmp(argv[i], "--http-referer") == 0 && i + 1 < argc) {
+            cli_http_referer = argv[++i];
+        } else if (strcmp(argv[i], "--http-user-agent") == 0 && i + 1 < argc) {
+            cli_http_ua = argv[++i];
         } else if (strcmp(argv[i], "--seek-stress") == 0 && i + 1 < argc) {
             // 【缺陷修复】seek 键压测（门禁用）：模拟连续敲击左右键 n 次
             seek_stress = atoi(argv[++i]);
@@ -921,6 +931,10 @@ int main(int argc, char* argv[]) {
     // 加载配置文件（~/.jishi_player.conf；CLI 参数优先于配置）
     auto& cfg = jishi::config::ConfigManager::getInstance();
     cfg.load("");
+    // CLI 请求头仅覆盖本次进程内存配置（不写回用户配置文件）
+    if (!cli_http_headers.empty()) cfg.setString("http_headers", cli_http_headers);
+    if (!cli_http_referer.empty()) cfg.setString("http_referer", cli_http_referer);
+    if (!cli_http_ua.empty()) cfg.setString("http_user_agent", cli_http_ua);
     if (!backend && !cfg.getString(CONFIG_KEY_BACKEND, "").empty()) {
         std::string b = cfg.getString(CONFIG_KEY_BACKEND, "gl");
         // 【复检·白名单】配置文件同 --backend 一样只放行白名单值（vk 必须显式写，

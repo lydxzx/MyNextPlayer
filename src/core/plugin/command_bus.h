@@ -19,6 +19,10 @@ struct ParsedCommand {
         SPEED,       // arg = 0.25..4
         SCREENSHOT, FULLSCREEN, VIEW_MODE,
         SUB_TOGGLE, SUB_TRACK, AUDIO_TRACK,
+        SUB_TRACK_SET,     // arg = 外挂字幕下标（-1 = 关闭字幕）
+        AUDIO_TRACK_SET,   // arg = 音轨下标（0..n-1）
+        AUDIO_DELAY,       // arg = 音频延迟绝对秒（-10..10；正=音频延后）
+        AUDIO_DELAY_BY,    // arg = 音频延迟相对增量（-10..10）
         FRAME_STEP, AB_LOOP, NEXT, PREV,
         OSD,               // str = 文本
         AUDIO_DEVICE,      // str = 端点名或 id（具名选择，与启动配置同一语义）

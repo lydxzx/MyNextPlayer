@@ -320,27 +320,31 @@ void AsyncPipeline::handlePausedState() {
             paused_base_missing_.fetch_add(1, std::memory_order_relaxed);
         }
 
+        // "仅视频"截图：暂停路径同样跳过字幕/OSD/控制栏绘制。
+        const bool no_overlay = screenshot_no_overlay_.load(std::memory_order_relaxed);
         double current_time = getCurrentTime();  // 字幕时间轴=绝对媒体时间
-        subtitle_renderer_.render(current_time);
-        renderer_.drawSubtitles(subtitle_renderer_.getAssImageList());
+        if (!no_overlay) {
+            subtitle_renderer_.render(current_time);
+            renderer_.drawSubtitles(subtitle_renderer_.getAssImageList());
 
-        subtitle_renderer_.renderOsdToTexture(nullptr,
-                                              renderer_.getWidth(),
-                                              renderer_.getHeight());
-        if (renderer_.drawOsd(subtitle_renderer_.getOsdBitmapData(),
-                              subtitle_renderer_.getOsdBitmapWidth(),
-                              subtitle_renderer_.getOsdBitmapHeight(),
-                              subtitle_renderer_.isOsdBitmapDirty())) {
-            subtitle_renderer_.clearOsdUploadPending();
-        }
-        // 暂停态控制条（含菜单/拖动预览）：画在截图之前，截图包含 UI
-        if (bar_visible) {
-            int bw = 0, bh = 0;
-            const unsigned char* bmp = control_host_.bar().bitmap(&bw, &bh);
-            if (bmp && renderer_.drawProgress(
-                           const_cast<unsigned char*>(bmp), bw, bh,
-                           control_host_.bar().dirty())) {
-                control_host_.bar().clearDirty();
+            subtitle_renderer_.renderOsdToTexture(nullptr,
+                                                  renderer_.getWidth(),
+                                                  renderer_.getHeight());
+            if (renderer_.drawOsd(subtitle_renderer_.getOsdBitmapData(),
+                                  subtitle_renderer_.getOsdBitmapWidth(),
+                                  subtitle_renderer_.getOsdBitmapHeight(),
+                                  subtitle_renderer_.isOsdBitmapDirty())) {
+                subtitle_renderer_.clearOsdUploadPending();
+            }
+            // 暂停态控制条（含菜单/拖动预览）：画在截图之前，截图包含 UI
+            if (bar_visible) {
+                int bw = 0, bh = 0;
+                const unsigned char* bmp = control_host_.bar().bitmap(&bw, &bh);
+                if (bmp && renderer_.drawProgress(
+                               const_cast<unsigned char*>(bmp), bw, bh,
+                               control_host_.bar().dirty())) {
+                    control_host_.bar().clearDirty();
+                }
             }
         }
         pause_.paused_bar_drawn_ = bar_visible;

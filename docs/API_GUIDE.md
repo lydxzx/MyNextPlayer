@@ -183,13 +183,17 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `seek_by <秒>` | 任意 | 相对跳转，负数为后退；基准 = `max(当前显示位置, 上次请求目标)`——关键帧落点落后目标一个 GOP 时，连按仍能逐段前进 |
 | `volume <0..150>` | 0..150 | 音量，超过 100 为 boost |
 | `speed <0.25..4>` | 0.25..4.0 | 播放速度 |
-| `screenshot` | 无 | 截图到播放器工作目录，文件名 `screenshot_YYYYMMDD_HHMMSS.ppm` |
+| `screenshot` | 可选 `[png\|jpg\|ppm] [video\|window]` | 截图到播放器工作目录，文件名 `screenshot_YYYYMMDD_HHMMSS.<ext>`；无参时按 `MNP_SCREENSHOT_FORMAT` / 配置 `screenshot.format`（默认 `ppm`）与 `MNP_SCREENSHOT_SUBTITLES` / `screenshot.subtitles`（默认含叠加层）执行。`video` 只截视频画面（不含字幕/OSD/控制栏），`window` 含叠加层 |
 | `diag_export` | 无 | 原子导出脱敏诊断报告到播放器工作目录 `diag_report_YYYYMMDD_HHMMSS.json`；IPC 返回 `OK <文件名>` 或 `ERR export`（原生播放器默认键 `D`） |
 | `fullscreen` | 无 | 切换全屏 |
 | `view_mode` | 无 | 循环切换画面模式 |
 | `sub_toggle` | 无 | 字幕开关 |
 | `sub_track` | 无 | 循环切换字幕轨 |
 | `audio_track` | 无 | 循环切换音轨 |
+| `sub_track_set <下标>` | `-1` 或 `0..n-1` | 按索引选择外挂字幕轨；`-1` 关闭字幕；越界拒绝 |
+| `audio_track_set <下标>` | `0..n-1` | 按索引选择音轨；越界拒绝 |
+| `audio_delay <秒>` | `-10..10` | 设置音频相对视频的延迟；正值=音频延后于视频，负值=音频提前 |
+| `audio_delay_by <秒>` | `-10..10` | 在当前音频延迟上增减（如 `audio_delay_by 0.1`）；最终钳在 `[-10, 10]` |
 | `audio_device <名称>` | 设备名原文，可含空格 | 按名称选择音频输出设备；空参数拒绝 |
 | `audio_device_next` | 无 | 循环切换音频输出设备 |
 | `audio_device_default` | 无 | 恢复系统默认音频输出设备 |
@@ -218,6 +222,8 @@ state <key>
 | `paused` | `0`/`1` | 是否暂停（包含片尾 keep-open） |
 | `eof` | `0`/`1` | 是否已到片尾 |
 | `audio_device` | 字符串 | 实际音频设备名；空 = 默认 |
+| `audio_delay` | 秒 | 当前音频延迟补偿（`-10..10`，默认 `0.000`；正=音频延后） |
+| `track_list` | JSON | 音轨与外挂字幕轨清单：`{"audio":[{"index":0,"name":"..."}],"audio_active":0,"subtitle":[{"index":0,"name":"..."}],"subtitle_active":-1}`；`subtitle_active=-1` 表示字幕关闭，名称按要求做 JSON 转义 |
 | `width` | 像素 | 视频源宽；0 = 未知 |
 | `height` | 像素 | 视频源高；0 = 未知 |
 | `renders` | 整数 | 实例生命周期累计实际送显成功帧数（只有渲染器回报成功后 +1；load/换台/stop 不复位；headless 无送显恒为 0；不等同 SYNCDBG 入口计数） |
@@ -540,7 +546,10 @@ Windows 上的 `mnp_render.dll` 依赖 FFmpeg/SDL 等 DLL，运行时把 `build-
 | `mnp_player_seek(seconds)` / `seek_by(delta)` | 跳转 |
 | `mnp_player_set_volume(0..150)` / `set_speed(0.25..4)` | 音量/速度 |
 | `mnp_player_toggle_subtitle` / `next_subtitle_track` / `next_audio_track` | 字幕/音轨 |
-| `mnp_player_ab_loop` / `frame_step` / `screenshot` | 功能 |
+| `mnp_player_ab_loop` / `frame_step` | 功能 |
+| `mnp_player_screenshot` / `mnp_player_screenshot_ex(format, include_overlays)` | 截图（扩展版支持 `ppm\|png\|jpg` 与含/不含叠加层） |
+| `mnp_player_set_subtitle_track(index)` / `set_audio_track(index)` | 按索引选轨（`-1` 关字幕；越界拒绝） |
+| `mnp_player_set_audio_delay(seconds)` / `adjust_audio_delay(delta)` | 音频延迟补偿 |
 | `mnp_player_set_audio_device(name)` / `next_audio_device` | 音频设备 |
 | `mnp_player_quit` | 退出 |
 | `mnp_player_get_state(MnpPlayerState*)` | 即时状态快照 |

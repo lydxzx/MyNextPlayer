@@ -161,6 +161,14 @@ bool PlayerController::executeAction(KeyAction action) {
         case KeyAction::ITEM_PREV:
             return requestMediaNav(-1);
 
+        case KeyAction::AUDIO_DELAY_UP:
+            pipeline_->adjustAudioDelay(0.1);
+            return true;
+
+        case KeyAction::AUDIO_DELAY_DOWN:
+            pipeline_->adjustAudioDelay(-0.1);
+            return true;
+
         case KeyAction::DIAG_EXPORT:
             return exportDiagnosticReport();
 
@@ -621,6 +629,15 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
                 if (pipeline_) pipeline_->adjustSubtitleDelay(-0.5);
                 break;
 
+            case MnpKey::Equals:        // +/=：音频延迟 +0.1s（音频延后）
+            case MnpKey::Plus:          // 小键盘 +
+                if (pipeline_) pipeline_->adjustAudioDelay(0.1);
+                break;
+
+            case MnpKey::Minus:         // -：音频延迟 -0.1s（音频提前）
+                if (pipeline_) pipeline_->adjustAudioDelay(-0.1);
+                break;
+
             case MnpKey::A:             // A：循环切换音频输出设备
                 cycleAudioDevice();
                 break;
@@ -721,12 +738,52 @@ bool PlayerController::executeCommand(const ParsedCommand& pc) {
             pipeline_->setSpeed(clamp(pc.arg, 0.25, 4.0));
             return true;
 
-        case ParsedCommand::Type::SCREENSHOT: return executeAction(KeyAction::SCREENSHOT);
+        case ParsedCommand::Type::SCREENSHOT: {
+            if (pc.str.empty()) return executeAction(KeyAction::SCREENSHOT);
+            const size_t bar = pc.str.find('|');
+            const std::string fmt = pc.str.substr(0, bar);
+            const std::string mode =
+                (bar == std::string::npos) ? std::string() : pc.str.substr(bar + 1);
+            pipeline_->requestScreenshot(fmt, mode != "video");
+            return true;
+        }
         case ParsedCommand::Type::FULLSCREEN: return executeAction(KeyAction::FULLSCREEN);
         case ParsedCommand::Type::VIEW_MODE:  return executeAction(KeyAction::VIEW_MODE);
         case ParsedCommand::Type::SUB_TOGGLE: return executeAction(KeyAction::SUB_TOGGLE);
         case ParsedCommand::Type::SUB_TRACK:  return executeAction(KeyAction::SUB_TRACK);
         case ParsedCommand::Type::AUDIO_TRACK:return executeAction(KeyAction::AUDIO_TRACK);
+
+        case ParsedCommand::Type::SUB_TRACK_SET: {
+            const int idx = static_cast<int>(pc.arg);
+            if (idx >= 0 && static_cast<size_t>(idx) >= pipeline_->getSubtitleTrackCount()) {
+                showOsd("字幕轨越界", 1500, 1);
+                return false;
+            }
+            pipeline_->switchSubtitle(idx);
+            showOsd(idx < 0 ? "字幕: 关"
+                            : ("字幕: " + pipeline_->getSubtitleTrackName(idx)),
+                    1500, 1);
+            return true;
+        }
+        case ParsedCommand::Type::AUDIO_TRACK_SET: {
+            const int idx = static_cast<int>(pc.arg);
+            if (idx < 0 || idx >= pipeline_->getAudioTrackCount()) {
+                showOsd("音轨越界", 1500, 1);
+                return false;
+            }
+            if (!pipeline_->switchAudioTrack(idx)) {
+                showOsd("音轨切换失败", 1500, 1);
+                return false;
+            }
+            showOsd("音轨: " + pipeline_->getAudioTrackName(idx), 1500, 1);
+            return true;
+        }
+        case ParsedCommand::Type::AUDIO_DELAY:
+            pipeline_->setAudioDelay(pc.arg);
+            return true;
+        case ParsedCommand::Type::AUDIO_DELAY_BY:
+            pipeline_->adjustAudioDelay(pc.arg);
+            return true;
         case ParsedCommand::Type::FRAME_STEP: return executeAction(KeyAction::FRAME_STEP);
         case ParsedCommand::Type::AB_LOOP:    return executeAction(KeyAction::AB_LOOP);
         case ParsedCommand::Type::NEXT:       return executeAction(KeyAction::ITEM_NEXT);
@@ -790,6 +847,13 @@ std::string PlayerController::queryState(const std::string& key) {
     // 【内核 API v1】片尾状态（keep-open/自然 EOF）；供任意语言前端读
     if (key == "eof") return pipeline_->eofReached() ? "1" : "0";
     if (key == "audio_device") return pipeline_->currentAudioDevice();
+    if (key == "audio_delay") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", pipeline_->getAudioDelay());
+        return std::string(buf);
+    }
+    // 音轨/外挂字幕清单（按索引选轨命令的配套查询；单行 JSON）
+    if (key == "track_list") return pipeline_->trackListJson();
     // 【嵌入式前端·窗口自适应】视频原始尺寸导出
     //（QueryState 键集见 render_loop_driver.cpp 的 kStateKeys，两处需同步；
     //  IPC 经 AsyncPipeline::stateProviderThunk 直连本函数）

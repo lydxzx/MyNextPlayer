@@ -3,6 +3,8 @@
 // =====================================================================
 
 #include "hls_abr.h"
+#include "common/http_options.h"
+#include "core/config/config.h"
 
 #include <cctype>
 #include <cstdlib>
@@ -305,6 +307,14 @@ bool fetchHlsUrl(const std::string& url, std::string& body, int timeout_ms) {
     // 显式协议白名单（与 mnp_open_policy.h 的网络源策略对齐）：HTTP 自带的重定向
     // 默认白名单已拦 file:/concat:，这里再禁 data: 等非网络协议。
     av_dict_set(&opts, "protocol_whitelist", "http,https,tcp,tls,httpproxy", 0);
+    // 与 demuxer 同一份请求头策略：master playlist 预解析也要带鉴权头/Referer。
+    jishi::config::ConfigManager& cfg = jishi::config::ConfigManager::getInstance();
+    const auto hopts = jishi::media::mnpResolveHttpOptions(
+        [&](const char* key) { return cfg.getString(key, ""); });
+    if (!hopts.headers.empty()) av_dict_set(&opts, "headers", hopts.headers.c_str(), 0);
+    if (!hopts.user_agent.empty()) {
+        av_dict_set(&opts, "user_agent", hopts.user_agent.c_str(), 0);
+    }
 
     AVIOContext* pb = nullptr;
     int ret = avio_open2(&pb, url.c_str(), AVIO_FLAG_READ, &cb, &opts);

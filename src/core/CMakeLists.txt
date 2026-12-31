@@ -170,6 +170,7 @@ add_library(player_core
     ../pipeline/frame_scheduler.cpp      # 【架构债抽取】帧调度决策（纯逻辑）
     ../pipeline/diag_ring.cpp            # 【常开自诊断】seek/音频/门控环记录，停摆落盘
     ../render/renderer.cpp
+    ../render/image_encode.cpp   # 截图 PPM → PNG/JPEG 编码（复用 FFmpeg）
     ../render/subtitle_renderer.cpp
     ../render/subtitle_renderer_osd.cpp   # OSD/频谱/文本渲染（自 subtitle_renderer.cpp 迁出）
     ../render/subtitle_renderer_render.cpp # ASS 帧渲染/位图合成/资源释放（自 subtitle_renderer.cpp 迁出）

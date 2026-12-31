@@ -157,11 +157,11 @@ public:
     // 外挂字幕文件接口（字幕注册表 subtitle_files_，不含封装内嵌字幕轨）。
     // switchSubtitle(i) 按外挂字幕下标激活，i<0 关闭字幕；失败保留原轨道。
     bool loadSubtitle(const std::string& filepath);
-    void switchSubtitle(int track_index);
+    void switchSubtitle(int track_index) override;
     void toggleSubtitle(bool show);
     bool subtitlesVisible() const override { return subtitle_renderer_.subtitlesVisible(); }
     int getCurrentTrackIndex() const { return subtitle_renderer_.activeSubtitleIndex(); }
-    size_t getSubtitleTrackCount() const { return subtitle_renderer_.subtitleFileCount(); }
+    size_t getSubtitleTrackCount() const override { return subtitle_renderer_.subtitleFileCount(); }
 
     // ========== 状态查询 ==========
     bool isRunning() const { return running_; }
@@ -366,7 +366,8 @@ public:
     // 无键鼠操作超时或控制栏不可见 ⇒ 隐藏；任意输入/控制栏可见 ⇒ 立即显示。
     void updateCursorVisibility();
     void cycleViewMode();                     // 窗口缩放模式：适应→填充→拉伸
-    void requestScreenshot();                 // 截图（下一帧 swap 前落盘）
+    void requestScreenshot();                 // 截图（下一帧 swap 前落盘；读配置/环境）
+    void requestScreenshot(const std::string& format, bool include_overlays) override;
     void toggleAbLoop();                      // A-B 循环：设A→设B→清除
     void frameStep();                         // 帧步进（暂停时前进一帧）
     void switchAudioTrack() override;         // 循环切换音轨
@@ -375,7 +376,13 @@ public:
     int getCurrentAudioTrack() const override;
     std::string getAudioTrackName(int index) const override;
     bool switchAudioTrack(int index) override;
+    std::string trackListJson() override;     // 音轨/外挂字幕清单（IPC/C ABI 状态查询）
+    std::string getSubtitleTrackName(int index) const override;
+    int getActiveSubtitleIndex() const override;
     void adjustSubtitleDelay(double delta);   // 字幕延迟 ±0.5s
+    void setAudioDelay(double sec) override;
+    void adjustAudioDelay(double delta) override;
+    double getAudioDelay() const override;
     void nextSubtitleTrack() override;        // 循环切换外挂字幕
     bool addSubtitle(const std::string& filepath) override;  // 注册外挂字幕
 
@@ -1293,6 +1300,7 @@ private:
     // 瞬态。原 `demux_pace_speed_` 原子镜像（解冻结-3）随本修复删除，同一真值
     // 不再保留两份。
     std::atomic<double> speed_{1.0};    // 倍速（媒体时间 = 墙钟音频时钟 × speed）
+    std::atomic<double> audio_delay_sec_{0.0};  // 音频延迟补偿（秒；正=音频延后）
     // display-tempo：音频实际重采样倍率（媒体时间还要再乘它）。
     // 只有音频在播时才有意义；无音频/未开启时为 1.0，墙钟回退分支不乘。
     // 换轨后的实际 tempo 由音频线程写入、渲染线程读取
@@ -1320,6 +1328,8 @@ private:
     bool window_fullscreen_actual_ = false;
     long long window_fullscreen_poll_ms_ = 0;
     std::atomic<bool> screenshot_pending_{false};   // 截图请求（swap 前消费）
+    std::atomic<int> screenshot_fmt_{0};            // 0=ppm 1=png 2=jpg
+    std::atomic<bool> screenshot_no_overlay_{false}; // true=仅视频，不含字幕/OSD/控制栏
     bool ab_active_ = false;            // A-B 已设 A 点
     bool ab_has_b_ = false;             // A-B 已设 B 点（循环中）
     double ab_a_ = 0.0;

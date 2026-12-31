@@ -32,6 +32,8 @@ enum class KeyAction {
     ITEM_NEXT,
     ITEM_PREV,
     AUDIO_DEVICE,   // 循环切换音频输出设备
+    AUDIO_DELAY_UP,   // 音频延后 +0.1s
+    AUDIO_DELAY_DOWN, // 音频提前 -0.1s
     DIAG_EXPORT     // 导出脱敏诊断报告 JSON（等价 D 键 / diag_export 命令）
 };
 

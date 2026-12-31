@@ -71,6 +71,10 @@ ParsedCommand CommandBus::parse(const std::string& line) {
         {"sub_toggle",  ParsedCommand::Type::SUB_TOGGLE,  false},
         {"sub_track",   ParsedCommand::Type::SUB_TRACK,   false},
         {"audio_track", ParsedCommand::Type::AUDIO_TRACK, false},
+        {"sub_track_set",   ParsedCommand::Type::SUB_TRACK_SET,   true },
+        {"audio_track_set", ParsedCommand::Type::AUDIO_TRACK_SET, true },
+        {"audio_delay",     ParsedCommand::Type::AUDIO_DELAY,     true },
+        {"audio_delay_by",  ParsedCommand::Type::AUDIO_DELAY_BY,  true },
         {"frame_step",  ParsedCommand::Type::FRAME_STEP,  false},
         {"ab_loop",     ParsedCommand::Type::AB_LOOP,     false},
         {"next",        ParsedCommand::Type::NEXT,        false},
@@ -112,6 +116,25 @@ ParsedCommand CommandBus::parse(const std::string& line) {
             if (pc.arg < 0.25 || pc.arg > 4.0) return pc;    // 0.25..4
         } else if (e.type == ParsedCommand::Type::SEEK) {
             if (pc.arg < 0.0) return pc;                     // 绝对秒不可为负
+        } else if (e.type == ParsedCommand::Type::SUB_TRACK_SET ||
+                   e.type == ParsedCommand::Type::AUDIO_TRACK_SET) {
+            // 选择下标必须是整数；字幕 -1 表示关闭，音轨不得为负。
+            const double min_idx = (e.type == ParsedCommand::Type::SUB_TRACK_SET) ? -1.0 : 0.0;
+            if (pc.arg < min_idx || pc.arg > 10000.0 ||
+                pc.arg != std::floor(pc.arg)) return pc;
+        } else if (e.type == ParsedCommand::Type::AUDIO_DELAY ||
+                   e.type == ParsedCommand::Type::AUDIO_DELAY_BY) {
+            if (pc.arg < -10.0 || pc.arg > 10.0) return pc;
+        }
+        // screenshot 可选参数："[png|jpg|ppm] [video|window]"
+        // 存进 pc.str 供执行层解析；无参时保持空串（读配置/环境默认）。
+        if (e.type == ParsedCommand::Type::SCREENSHOT && !rest.empty()) {
+            std::string mode_rest, extra;
+            const std::string fmt = takeToken(rest, &mode_rest);
+            if (fmt != "ppm" && fmt != "png" && fmt != "jpg" && fmt != "jpeg") return pc;
+            const std::string mode = takeToken(mode_rest, &extra);
+            if (!mode.empty() && mode != "video" && mode != "window") return pc;
+            pc.str = fmt + "|" + mode;
         }
         pc.ok = true;
         return pc;

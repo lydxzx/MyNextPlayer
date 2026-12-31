@@ -17,6 +17,7 @@ extern "C" int mnp_startup_c_enabled(void) { return mnpStartupProbeEnabled() ? 1
 #include "control/player_controller.h"
 #include "control/mnp_control.h"   // C ABI 控制接口（宿主侧）
 #include "control/mnp_control_internal.h"
+#include "control/track_list.h"
 #include "core/plugin/plugin_manager.h"
 #include "core/config/config.h"
 
@@ -47,6 +48,7 @@ extern "C" {
 // 管线因此能直接拿 GL 私件当 ctx 调用。声明已收进 include/render/gl_overlay.h，
 // 而**调用**改走 IRenderer（见 gpuPathActive/drawOsd 等），本文件不再需要那些原型。
 #include "render/gl_overlay.h"
+#include "render/image_encode.h"
 #include "render/render_backend.h"   // "哪个后端在合成"的唯一判
 #include "video/out/present_sync.h" // 提交↔vblank 显示时刻误差
 #include "pipeline/firstframe_shape.h"  // 首帧停摆的形状判据（抽成纯函数，可单元测试）据
@@ -879,7 +881,13 @@ double AsyncPipeline::mediaClock() const {
     // 1 秒对应的**媒体**秒数也是 tempo。只有音频在播的两条分支乘它；无音频时
     // 墙钟回退分支不乘（没有重采样，媒体仍按 1× 走）。
     if (audio_output_.audioClockValid()) {
-        const double rel = audio_output_.audioClockSeconds() * speed_ * display_tempo_.load();
+        // 音频延迟补偿：正值=音频延后于视频 ⇒ 同一设备样本位置对应更靠后的
+        // 视频媒体时间，视频帧因此晚 d 秒上屏，与音频错开 d 秒。
+        // 负值时相反（提前）。同步判定、进度条与字幕时间轴都取本函数，
+        // 一处补偿即可保持三者与画面一致。
+        const double rel = (audio_output_.audioClockSeconds() +
+                            audio_delay_sec_.load(std::memory_order_relaxed)) *
+                           speed_ * display_tempo_.load();
         // 停走守卫：设备位置 200ms 不推进 ⇒ 当欠载/起播滞后处理，
         // 以上次推进时刻为原点按墙钟外推，直到设备真的再交付样本（rel 前进）
         // 或纪元重置（rel 后退 = seek/换轨/变速重锚）时立刻回设备时钟。
@@ -887,7 +895,9 @@ double AsyncPipeline::mediaClock() const {
         return audioClockWithStallGuard(rel);
     }
     if (synchronizer_.isAudioStarted()) {
-        return synchronizer_.getAudioClock() * speed_ * display_tempo_.load();
+        return (synchronizer_.getAudioClock() +
+                audio_delay_sec_.load(std::memory_order_relaxed)) *
+               speed_ * display_tempo_.load();
     }
     return wallMediaClock() * speed_;
 }
@@ -1040,8 +1050,33 @@ void AsyncPipeline::cycleViewMode() {
     showOsd(std::string("缩放: ") + names[mode], 1200, 1);
 }
 
+namespace {
+int screenshotFormatCode(const std::string& raw) {
+    const std::string ext = jishi::render::mnpScreenshotExt(raw);
+    if (ext == "png") return 1;
+    if (ext == "jpg") return 2;
+    return 0;
+}
+}
+
 void AsyncPipeline::requestScreenshot() {
+    // 默认格式/叠加层策略：CLI/env 优先于配置；未设置时保持旧行为 PPM + 含 UI。
+    jishi::config::ConfigManager& cfg = jishi::config::ConfigManager::getInstance();
+    std::string fmt;
+    const char* ev = std::getenv("MNP_SCREENSHOT_FORMAT");
+    if (ev && *ev) fmt = ev;
+    else fmt = cfg.getString("screenshot.format", "ppm");
+    const char* ev_sub = std::getenv("MNP_SCREENSHOT_SUBTITLES");
+    bool include_overlays = true;
+    if (ev_sub && *ev_sub) include_overlays = (std::atoi(ev_sub) != 0);
+    else include_overlays = cfg.getInt("screenshot.subtitles", 1) != 0;
+    requestScreenshot(fmt, include_overlays);
+}
+
+void AsyncPipeline::requestScreenshot(const std::string& format, bool include_overlays) {
     // 在下一帧 swap 前落盘（后备缓冲内容有效）
+    screenshot_fmt_.store(screenshotFormatCode(format), std::memory_order_relaxed);
+    screenshot_no_overlay_.store(!include_overlays, std::memory_order_relaxed);
     screenshot_pending_ = true;
 }
 
@@ -1091,6 +1126,30 @@ int AsyncPipeline::getCurrentAudioTrack() const {
 
 std::string AsyncPipeline::getAudioTrackName(int index) const {
     return demuxer_.getAudioTrackInfo(index);
+}
+
+std::string AsyncPipeline::getSubtitleTrackName(int index) const {
+    if (index < 0) return std::string();
+    return subtitle_renderer_.subtitleFileName(static_cast<size_t>(index));
+}
+
+int AsyncPipeline::getActiveSubtitleIndex() const {
+    return subtitle_renderer_.activeSubtitleIndex();
+}
+
+std::string AsyncPipeline::trackListJson() {
+    std::vector<std::string> audio_names;
+    const int audio_count = getAudioTrackCount();
+    for (int i = 0; i < audio_count; ++i) {
+        audio_names.push_back(getAudioTrackName(i));
+    }
+    std::vector<std::string> sub_names;
+    const size_t sub_count = getSubtitleTrackCount();
+    for (size_t i = 0; i < sub_count; ++i) {
+        sub_names.push_back(getSubtitleTrackName(static_cast<int>(i)));
+    }
+    return jishi::control::trackListJson(audio_names, getCurrentAudioTrack(),
+                                         sub_names, getActiveSubtitleIndex());
 }
 
 void AsyncPipeline::switchAudioTrack() {
@@ -1155,6 +1214,26 @@ void AsyncPipeline::adjustSubtitleDelay(double delta) {
     char buf[48];
     snprintf(buf, sizeof(buf), "字幕延迟: %+.1fs", d);
     showOsd(buf, 1500, 1);
+}
+
+void AsyncPipeline::setAudioDelay(double sec) {
+    if (!std::isfinite(sec)) return;
+    double d = sec;
+    if (d < -10.0) d = -10.0;
+    if (d > 10.0) d = 10.0;
+    audio_delay_sec_.store(d, std::memory_order_relaxed);
+    char buf[48];
+    snprintf(buf, sizeof(buf), "音频延迟: %+.2fs", d);
+    showOsd(buf, 1500, 1);
+}
+
+void AsyncPipeline::adjustAudioDelay(double delta) {
+    if (!std::isfinite(delta)) return;
+    setAudioDelay(audio_delay_sec_.load(std::memory_order_relaxed) + delta);
+}
+
+double AsyncPipeline::getAudioDelay() const {
+    return audio_delay_sec_.load(std::memory_order_relaxed);
 }
 
 // ===================================================================
@@ -2265,17 +2344,33 @@ void AsyncPipeline::networkWatchdogTick() {
 void AsyncPipeline::consumePendingScreenshot() {
     if (!screenshot_pending_) return;
     screenshot_pending_ = false;
+    const int fmt_code = screenshot_fmt_.exchange(0, std::memory_order_relaxed);
+    screenshot_no_overlay_.store(false, std::memory_order_relaxed);
+    const char* ext = (fmt_code == 1) ? "png" : (fmt_code == 2) ? "jpg" : "ppm";
     time_t tt = time(nullptr);
     struct tm tmv;
     localtime_r(&tt, &tmv);
     char name[128];
-    strftime(name, sizeof(name), "screenshot_%Y%m%d_%H%M%S.ppm", &tmv);
-    if (renderer_.saveScreenshot(name)) {
-        showOsd(std::string("已截图: ") + name, 2000, 1);
-        MNP_LOGI_STREAM_OUT("Input", "screenshot saved: " << name);
+    strftime(name, sizeof(name), "screenshot_%Y%m%d_%H%M%S", &tmv);
+    const std::string ppm_name = std::string(name) + ".ppm";
+    const std::string final_name = std::string(name) + "." + ext;
+    const std::string render_path = (fmt_code == 0) ? final_name : ppm_name;
+    if (renderer_.saveScreenshot(render_path)) {
+        bool ok = true;
+        if (fmt_code != 0) {
+            ok = jishi::render::mnpEncodePpmToImage(render_path, final_name, ext);
+            jishi::util::removeFileUtf8(render_path);
+        }
+        if (ok) {
+            showOsd(std::string("已截图: ") + final_name, 2000, 1);
+            MNP_LOGI_STREAM_OUT("Input", "screenshot saved: " << final_name);
+        } else {
+            showOsd("截图编码失败", 1500, 1);
+            MNP_LOGE_STREAM_ERR("Input", "screenshot FAILED: " << final_name);
+        }
     } else {
         showOsd("截图失败", 1500, 1);
-        MNP_LOGE_STREAM_ERR("Input", "screenshot FAILED: " << name);
+        MNP_LOGE_STREAM_ERR("Input", "screenshot FAILED: " << render_path);
     }
 }
 
@@ -3212,18 +3307,23 @@ void AsyncPipeline::composeGpuOverlayLayers(AVFrame* queued_frame, RenderSegment
     // 整圈耗时口径，绝不因"测不到"而永不介入。改走接口，不再摸 GL 私件。
     render_tuner_.noteVideoPassMs(renderer_.gpuVideoPassMs());   // 快照迁 RenderTuner
     {
-        if (!lowlat_passthrough_ &&
+        // "仅视频"截图（screenshot ... video）：本帧跳过字幕/OSD/控制栏/频谱合成，
+        // 使 swap 前读回的后备缓冲只有视频画面；标志由 consumePendingScreenshot 清除。
+        const bool no_overlay = screenshot_no_overlay_.load(std::memory_order_relaxed);
+        if (!lowlat_passthrough_ && !no_overlay &&
             renderer_.drawSubtitles(subtitle_renderer_.getAssImageList())) {
             {   static bool t = false;   // 【启动分段计时】字幕 GL 合成首帧
                 if (!t) { t = true; mnpStartupProbeTick("first_sub_gl"); }
             }
         }
 
-        composeOsdLayer();
+        if (!no_overlay) {
+            composeOsdLayer();
 
-        const bool bar_showing = composeControlBarLayer();
+            const bool bar_showing = composeControlBarLayer();
 
-        composeSpectrumLayer(bar_showing);
+            composeSpectrumLayer(bar_showing);
+        }
 
         // 帧转储（MNP_DUMP_FRAME=N，比色验证用；未设置时零开销）
         // pts 一并落日志：门禁按"渲染圈数"取帧，两路圈数相同不代表媒体帧相同

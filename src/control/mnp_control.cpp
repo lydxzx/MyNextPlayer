@@ -121,7 +121,8 @@ bool isReservedStateKey(const char* key) {
     if (jishi::pipeline::isDiagnosticStateKey(key)) return true;
     static const char* const kReserved[] = {
         "pos", "dur", "volume", "speed", "paused",
-        "eof", "width", "height", "audio_device", "error"};
+        "eof", "width", "height", "audio_device", "error", "track_list",
+        "audio_delay"};
     for (const char* r : kReserved) {
         if (std::strcmp(key, r) == 0) return true;
     }

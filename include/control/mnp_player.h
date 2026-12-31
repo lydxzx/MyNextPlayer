@@ -75,9 +75,17 @@ int mnp_player_set_speed(MnpPlayer* p, double speed);    /* 0.25..4.0 */
 int mnp_player_toggle_subtitle(MnpPlayer* p);
 int mnp_player_next_subtitle_track(MnpPlayer* p);
 int mnp_player_next_audio_track(MnpPlayer* p);
+/* 按索引选轨：字幕 -1=关闭，0..n-1=外挂字幕；音轨 0..n-1；越界拒绝。 */
+int mnp_player_set_subtitle_track(MnpPlayer* p, int index);
+int mnp_player_set_audio_track(MnpPlayer* p, int index);
+/* 音频延迟补偿（秒，-10..10；正=音频延后于视频） */
+int mnp_player_set_audio_delay(MnpPlayer* p, double seconds);
+int mnp_player_adjust_audio_delay(MnpPlayer* p, double delta);
 int mnp_player_ab_loop(MnpPlayer* p);
 int mnp_player_frame_step(MnpPlayer* p);
 int mnp_player_screenshot(MnpPlayer* p);
+/* 截图扩展：format=ppm|png|jpg；include_overlays=0 时仅视频（不含字幕/OSD/控制栏） */
+int mnp_player_screenshot_ex(MnpPlayer* p, const char* format, int include_overlays);
 int mnp_player_set_audio_device(MnpPlayer* p, const char* name); /* 空串=默认 */
 int mnp_player_next_audio_device(MnpPlayer* p);
 int mnp_player_quit(MnpPlayer* p);

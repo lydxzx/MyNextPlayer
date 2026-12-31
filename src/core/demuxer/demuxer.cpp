@@ -3,6 +3,9 @@
 #include "url_parse.h"                // 严格端口后缀解析（空/非数字/越界判非法）
 #include "audio_track_select.h"       // 多音轨自动选择（纯逻辑可单测）
 #include "common/mnp_open_policy.h"   // 协议白名单唯一出处（顶层 + 嵌套）
+#include "common/http_options.h"      // 自定义 HTTP headers/UA/Referer
+#include "core/config/config.h"       // 配置兜底（env 优先）
+#include "core/config/mnp_env.h"
 #include "util/log.h"
 
 #include <cstdio>
@@ -411,6 +414,17 @@ bool Demuxer::open(const std::string& path) {
                         MNP_LOGI_OUT("Demuxer", "open.cancelled path=%s stage=probe", path.c_str());
                         return false;
                     }
+                }
+            }
+            {
+                // 自定义 HTTP 请求头（env 优先于配置）：鉴权流/IPTV 常要求
+                // Referer/Origin/Authorization/Cookie。仅网络源注入，本地文件不沾。
+                jishi::config::ConfigManager& cfg = jishi::config::ConfigManager::getInstance();
+                const auto hopts = jishi::media::mnpResolveHttpOptions(
+                    [&](const char* key) { return cfg.getString(key, ""); });
+                if (!hopts.headers.empty()) av_dict_set(&opts, "headers", hopts.headers.c_str(), 0);
+                if (!hopts.user_agent.empty()) {
+                    av_dict_set(&opts, "user_agent", hopts.user_agent.c_str(), 0);
                 }
             }
             av_dict_set(&opts, "rw_timeout", "5000000", 0);  // µs

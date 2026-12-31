@@ -110,6 +110,11 @@
 | `MNP_SUB_COLOR` | 颜色值（如 `&H00FFFFFF`） | 字幕主色覆盖（配置 `subtitle.color`） |
 | `MNP_SUB_FONTSCALE` | `0.1..5.0`（越界忽略）；默认按配置 | 字幕字号缩放（配置 `subtitle.font_scale`） |
 | `MNP_SUB_OUTLINE` | 像素宽度 | 字幕描边宽度（配置 `subtitle.outline`） |
+| `MNP_SCREENSHOT_FORMAT` | `ppm` / `png` / `jpg`（别名 `jpeg`）；默认 `ppm` | 截图格式（配置 `screenshot.format`；env 优先）。`png`/`jpg` 由后端统一写 PPM 后用 FFmpeg 编码，输出 `screenshot_YYYYMMDD_HHMMSS.<ext>`；IPC/命令 `screenshot png video` 可单次覆盖 |
+| `MNP_SCREENSHOT_SUBTITLES` | `0` / `1`；默认 `1` | 截图是否包含字幕/OSD/控制栏（配置 `screenshot.subtitles`；env 优先）。`0` 时该帧跳过叠加层合成，仅截视频画面 |
+| `MNP_HTTP_HEADERS` | `Key: Value\|Key2: Value2`（也支持换行分隔） | 网络源自定义 HTTP 请求头（配置 `http_headers`；env 优先），用于鉴权流/IPTV；仅放行 `[A-Za-z0-9-]` 头名，拒绝 CR/LF 注入，总长上限 8192 字节；透传至 `avformat_open_input` 与 HLS ABR 预解析 |
+| `MNP_HTTP_REFERER` | URL | 网络源 `Referer` 头（配置 `http_referer`；env 优先）；`MNP_HTTP_HEADERS` 已显式给出 `Referer` 时不重复追加 |
+| `MNP_HTTP_USER_AGENT` | 字符串 | 网络源 `User-Agent`（配置 `http_user_agent`；env 优先），覆盖 FFmpeg 默认 |
 
 > 字幕字号缩放的规范键是配置 `subtitle.font_scale`（字号级，等价于 mpv 的字号倍率 /
 > VLC 的 `--sub-text-scale`）。旧键 `subtitle_scale` 已弃用，仅作兼容别名：只在
@@ -181,6 +186,7 @@
 | `--subtitle <file>` / `--plugin <path>` | 字幕/插件 |
 | `--loop <none\|list\|single>` / `--resume` | 播放列表循环/续播 |
 | `--audio-devices` / `--history` | 枚举音频端点 / 打印历史 |
+| `--http-headers <h>` / `--http-referer <url>` / `--http-user-agent <s>` | 本次进程的自定义 HTTP 请求头（仅内存覆盖，不写回配置文件） |
 | `--gpu-adapter <#idx\|0xvendor\|name>` | 选卡（诊断/多卡） |
 | `--list-gpu-adapters` | 列 DXGI 适配器 |
 | `-v` / `--verbose` | 本次进程打印 debug（等价 `MNP_LOG_LEVEL=debug`） |
@@ -220,7 +226,8 @@ Windows CMD 读中文先 `chcp 65001`，或直接看 `MNP_LOG_FILE`。
 `backend`、`volume`、`loop`、`audio-device`、`scale`、`sharpen`、
 `window-width`、`window-height`、`auto_resume`、`view_mode`、`speed`、
 `osd_duration`、`spectrum`、`subtitle.font`、`subtitle.color`、`subtitle.outline`、
-`subtitle.font_scale`、`history_0..9`。优先级通常是 **CLI > env > 配置**（具体键见
+`subtitle.font_scale`、`screenshot.format`、`screenshot.subtitles`、
+`http_headers`、`http_referer`、`http_user_agent`、`history_0..9`。优先级通常是 **CLI > env > 配置**（具体键见
 `src/core/config/config.cpp` 与启动代码）。历史/续播文件独立在 `~/.mnp_media_history`。
 
 `subtitle_scale` 是已弃用的兼容别名（仅当 `subtitle.font_scale` 缺省时生效，命中告警），

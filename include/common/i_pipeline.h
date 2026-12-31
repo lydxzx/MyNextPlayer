@@ -1,6 +1,7 @@
 #ifndef I_PIPELINE_H
 #define I_PIPELINE_H
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -92,6 +93,11 @@ public:
     virtual void toggleFullscreen() {}
     virtual void cycleViewMode() {}
     virtual void requestScreenshot() {}
+    virtual void requestScreenshot(const std::string& format, bool include_overlays) {
+        (void)format;
+        (void)include_overlays;
+        requestScreenshot();
+    }
     virtual void toggleAbLoop() {}
     virtual void frameStep() {}
 
@@ -102,8 +108,24 @@ public:
     virtual std::string getAudioTrackName(int index) const { (void)index; return std::string(); }
     virtual bool switchAudioTrack(int index) { (void)index; return false; }
     virtual void adjustSubtitleDelay(double delta) { (void)delta; }
+    // 音频延迟补偿（秒；正值=音频延后于视频，负值=音频提前；默认 0）。
+    virtual void setAudioDelay(double sec) { (void)sec; }
+    virtual void adjustAudioDelay(double delta) { (void)delta; }
+    virtual double getAudioDelay() const { return 0.0; }
     virtual void nextSubtitleTrack() {}  // 循环切换外挂字幕
     virtual bool addSubtitle(const std::string& path) { (void)path; return false; }
+    // 外挂字幕按索引选择（-1=关闭）与轨道清单查询（IPC/C ABI 暴露）。
+    // 这些名字与 ControlBarHost::Host 的同名方法区分开，避免多重继承歧义。
+    virtual void switchSubtitle(int index) { (void)index; }
+    virtual size_t getSubtitleTrackCount() const { return 0; }
+    virtual std::string getSubtitleTrackName(int index) const {
+        (void)index;
+        return std::string();
+    }
+    virtual int getActiveSubtitleIndex() const { return -1; }
+    virtual std::string trackListJson() {
+        return "{\"audio\":[],\"audio_active\":-1,\"subtitle\":[],\"subtitle_active\":-1}";
+    }
 
     // ---- 音频设备选择（默认空实现：无音频设备的实现返回空列表） ----
     virtual std::vector<std::string> listAudioDevices() { return {}; }

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -94,9 +95,38 @@ int mnp_player_set_speed(MnpPlayer* p, double speed) {
 int mnp_player_toggle_subtitle(MnpPlayer* p) { return submit(p, "sub_toggle"); }
 int mnp_player_next_subtitle_track(MnpPlayer* p) { return submit(p, "sub_track"); }
 int mnp_player_next_audio_track(MnpPlayer* p) { return submit(p, "audio_track"); }
+int mnp_player_set_subtitle_track(MnpPlayer* p, int index) {
+    if (!p || index < -1 || index > 10000) return MNP_PLAYER_ERR_REJECTED;
+    return submit(p, "sub_track_set %d", index);
+}
+int mnp_player_set_audio_track(MnpPlayer* p, int index) {
+    if (!p || index < 0 || index > 10000) return MNP_PLAYER_ERR_REJECTED;
+    return submit(p, "audio_track_set %d", index);
+}
+int mnp_player_set_audio_delay(MnpPlayer* p, double seconds) {
+    if (!p || !std::isfinite(seconds) || seconds < -10.0 || seconds > 10.0) {
+        return MNP_PLAYER_ERR_REJECTED;
+    }
+    return submit(p, "audio_delay %.3f", seconds);
+}
+int mnp_player_adjust_audio_delay(MnpPlayer* p, double delta) {
+    if (!p || !std::isfinite(delta) || delta < -10.0 || delta > 10.0) {
+        return MNP_PLAYER_ERR_REJECTED;
+    }
+    return submit(p, "audio_delay_by %.3f", delta);
+}
 int mnp_player_ab_loop(MnpPlayer* p) { return submit(p, "ab_loop"); }
 int mnp_player_frame_step(MnpPlayer* p) { return submit(p, "frame_step"); }
 int mnp_player_screenshot(MnpPlayer* p) { return submit(p, "screenshot"); }
+int mnp_player_screenshot_ex(MnpPlayer* p, const char* format, int include_overlays) {
+    if (!p || !format || !*format) return MNP_PLAYER_ERR_INVALID;
+    const std::string f(format);
+    if (f != "ppm" && f != "png" && f != "jpg" && f != "jpeg") {
+        return MNP_PLAYER_ERR_REJECTED;
+    }
+    return submit(p, "screenshot %s %s", f.c_str(),
+                  include_overlays ? "window" : "video");
+}
 int mnp_player_next_audio_device(MnpPlayer* p) {
     return submit(p, "audio_device_next");
 }

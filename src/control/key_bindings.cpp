@@ -75,6 +75,8 @@ const CmdEntry kCommands[] = {
     {"item_prev", KeyAction::ITEM_PREV},
     {"audio_device", KeyAction::AUDIO_DEVICE},      // 
     {"audio_device_next", KeyAction::AUDIO_DEVICE},
+    {"audio_delay_up", KeyAction::AUDIO_DELAY_UP},
+    {"audio_delay_down", KeyAction::AUDIO_DELAY_DOWN},
     {"diag_export", KeyAction::DIAG_EXPORT},
     {"diag_report", KeyAction::DIAG_EXPORT}
 };

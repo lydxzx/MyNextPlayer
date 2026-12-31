@@ -743,12 +743,13 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dash_open_smoke.cpp"
     mnp_test_env(test_dash_open_smoke "SDL_AUDIODRIVER=dummy")
 endif()
 mnp_add_test(test_hls_abr   logic  tests/test_hls_abr.cpp
-    src/pipeline/hls_abr.cpp)
+    src/pipeline/hls_abr.cpp src/core/config/config.cpp)
 # 音画同步纯决策（sync_decision.h + FrameScheduler::classify 组合）
 mnp_add_test(test_sync_decision logic tests/test_sync_decision.cpp
     src/pipeline/frame_scheduler.cpp)
 mnp_add_test(test_dash_abr  logic  tests/test_dash_abr.cpp
-    src/pipeline/dash_abr.cpp src/pipeline/hls_abr.cpp)
+    src/pipeline/dash_abr.cpp src/pipeline/hls_abr.cpp
+    src/core/config/config.cpp)
 mnp_add_test(test_plugin_bus logic tests/test_plugin_bus.cpp
     src/core/plugin/command_bus.cpp src/core/plugin/telemetry.cpp)
 # 媒体层 C ABI 稳定性：纯 C 编译消费者（头文件/符号/错误码/回调）
@@ -941,6 +942,30 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diag_report.cpp")
     if(WIN32)
         target_link_libraries(test_diag_report ws2_32)
     endif()
+endif()
+# 轨道清单 JSON + 按索引选轨命令解析（纯头 control/track_list.h + command_bus；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_track_list.cpp")
+    mnp_add_test(test_track_list logic tests/test_track_list.cpp
+        src/core/plugin/command_bus.cpp)
+endif()
+# 自定义 HTTP headers/UA/Referer 规范化（纯头 common/http_options.h；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_http_options.cpp")
+    mnp_add_test(test_http_options logic tests/test_http_options.cpp)
+endif()
+# 音频延迟补偿命令解析 + C ABI 校验（logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_delay.cpp")
+    mnp_add_test(test_audio_delay logic tests/test_audio_delay.cpp
+        src/control/mnp_player.cpp src/control/mnp_control.cpp
+        src/core/plugin/command_bus.cpp)
+    if(WIN32)
+        target_link_libraries(test_audio_delay ws2_32)
+    endif()
+endif()
+# 截图格式 PNG/JPG + 仅视频选项（PPM 解析/真实编码 + 命令解析；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_screenshot_options.cpp")
+    mnp_add_test(test_screenshot_options engine tests/test_screenshot_options.cpp
+        src/control/mnp_player.cpp src/control/mnp_control.cpp
+        src/core/plugin/command_bus.cpp)
 endif()
 
 # PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）
