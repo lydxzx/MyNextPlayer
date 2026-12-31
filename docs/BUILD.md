@@ -125,6 +125,11 @@ Windows 侧**不绕开 vcpkg 自己源码编**：vcpkg 的端口已经覆盖这�
 要额外维护 20+ 个补丁与 ABI 组合，收益不成正比。唯一例外是 OpenSSL：本机 vcpkg
 已装 3.6.5，属于既有安装（只读），不主动升级；**不做 4.x 主版本跳跃**。
 
+Windows 侧 Vulkan Video 硬解依赖 `ffmpeg[vulkan]` feature（H.264/H.265/VP9）；漏掉时解码器选型会打
+`backend.skip reason=codec_unsupported backend=vulkan` 并退回 D3D11VA/软解。用 `vcpkg list` 确认
+`ffmpeg[vulkan]`，或检查 `libavcodec` 的 `CONFIG_H264_VULKAN_HWACCEL` 构建元数据；不要只看
+`test_vkprobe` 的扩展探测结果（那只反映显卡驱动能力，不代表 FFmpeg 已编入 Vulkan 解码器）。
+
 | 包 | 本机实测版本 | 上游最新稳定版 | 差异 |
 |---|---|---|---|
 | ffmpeg（features：`avcodec,avformat,swresample,swscale,openssl,version3,vulkan,xml2`） | 9.0.2 | 9.0.2 | 一致 |
@@ -242,9 +247,8 @@ Linux 侧支持版本（当前产物实测）：
 | FFmpeg | `--enable-libdav1d` | AV1 软解用 dav1d（上游默认选择），比 FFmpeg 原生 `av1` 解码器快；原生解码器同时保留 |
 | FFmpeg | `--enable-bzlib --enable-zlib --enable-lzma` | bzlib=Matroska 的 bzip2 压缩轨道；zlib=PNG/APNG 与 Matroska 的 zlib 压缩轨道；lzma=TIFF 内的 LZMA 压缩（实测仅 `libavcodec/tiff.c` 引用）。见下方"静默降级拦截" |
 | FFmpeg | `--enable-openssl` | lavf 的 `https`（HLS/ABR）需要 TLS 后端，Windows 侧同样启用了 `ffmpeg[openssl]` |
-| FFmpeg | `vulkan`（`--enable-vulkan`） | Windows 侧 Vulkan Video 硬件解码（H.264/H.265/VP9）依赖 FFmpeg 的 `*_vulkan_hwaccel`；vcpkg 的默认 `ffmpeg` 特性不含 `vulkan`，漏掉时解码器选型会打 `backend.skip reason=codec_unsupported backend=vulkan` 并退回 D3D11VA/软解。用 `vcpkg list` 确认 `ffmpeg[vulkan]`，或检查 `libavcodec` 的 `CONFIG_H264_VULKAN_HWACCEL`（构建元数据），不要只看 `test_vkprobe` 的扩展探测结果。 |
 | FFmpeg | `xml2`（libxml2） | Windows 侧静态 FFmpeg 必须启用 `ffmpeg[xml2]`：`dashdec`（DASH demuxer）硬依赖 libxml2，vcpkg 漏掉该 feature 会编过但 DASH 静默不可用（`ff_dash_demuxer` 缺失）；CMake 静态分支会做构建期硬门禁，Linux 侧 configure 断言 `LIBXML2/DASH_DEMUXER` 为 1 |
-| FFmpeg | `vulkan` | 启用 FFmpeg 内置 Vulkan Video 解码器（`--enable-vulkan`），GTX 1050 + 新版 NVIDIA 驱动实测支持 H.264/H.265/VP9；仅当显卡暴露 `VK_KHR_video_decode_*` 且 FFmpeg 带该 feature 时 `--hwdec vulkan` 才会激活。CUDA Maxine 超分不在该 feature 范围内，需 RTX Tensor Core + CUDA/cuDNN，当前机器不满足。 |
+| FFmpeg | `vulkan`（`--enable-vulkan`） | 启用 FFmpeg 内置 Vulkan Video 解码器（`--enable-vulkan`），GTX 1050 + 新版 NVIDIA 驱动实测支持 H.264/H.265/VP9；仅当显卡暴露 `VK_KHR_video_decode_*` 且 FFmpeg 带该 feature 时 `--hwdec vulkan` 才会激活。CUDA Maxine 超分不在该 feature 范围内，需 RTX Tensor Core + CUDA/cuDNN，当前机器不满足。 |
 | FFmpeg | `--enable-vaapi` | Intel/AMD 硬解（VAAPI）。缺 libva-dev 时 configure 会把它静默关成 0，产物只能软解且运行时不报错，因此脚本对它同样做探测与断言 |
 | FFmpeg | `--enable-ffnvcodec --enable-nvdec` | NVIDIA 硬解（NVDEC）。只需要 nv-codec-headers 头文件，运行时 dlopen `libcuda.so.1`，不链接也不分发 CUDA toolkit |
 | OpenSSL | 只构建 3.5 LTS | 4.x 刚发主版本，FFmpeg 9 兼容性未验证 |

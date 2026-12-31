@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -58,13 +59,11 @@ bool has_ext(const std::vector<VkExtensionProperties>& exts, const char* name) {
 }  // namespace
 
 VkVideoCaps probeVkVideo(bool verbose) {
+    // 探测结果按进程缓存；解码初始化与 hwAdapterName() 可在不同线程首次并发调用，
+    // 用 call_once 保证 cached 写完前不会被另一线程读到半成品。
+    static std::once_flag probe_once;
     static VkVideoCaps cached;
-    static bool probed = false;
-    if (probed) {
-        return cached;
-    }
-    probed = true;
-
+    std::call_once(probe_once, [&] {
     VkApi api;
 #ifdef _WIN32
     api.lib = mnp_dlopen("vulkan-1.dll");
@@ -78,7 +77,7 @@ VkVideoCaps probeVkVideo(bool verbose) {
         cached.error = "libvulkan 不可加载";
         if (verbose) MNP_LOGD_ERR("VK", "probe.failed reason=%s action=fallback_cuda_sw",
                                   cached.error.c_str());
-        return cached;
+        return;
     }
 
     api.CreateInstance =
@@ -98,7 +97,7 @@ VkVideoCaps probeVkVideo(bool verbose) {
         mnp_dlclose(api.lib);
         if (verbose) MNP_LOGD_ERR("VK", "probe.failed reason=%s action=fallback",
                                   cached.error.c_str());
-        return cached;
+        return;
     }
 
     VkInstanceCreateInfo ici{};
@@ -110,7 +109,7 @@ VkVideoCaps probeVkVideo(bool verbose) {
         mnp_dlclose(api.lib);
         if (verbose) MNP_LOGD_ERR("VK", "probe.failed reason=%s action=fallback",
                                   cached.error.c_str());
-        return cached;
+        return;
     }
     cached.vulkan_loaded = true;
 
@@ -127,7 +126,7 @@ VkVideoCaps probeVkVideo(bool verbose) {
                                   cached.error.c_str());
         api.DestroyInstance(inst, nullptr);
         mnp_dlclose(api.lib);
-        return cached;
+        return;
     }
     cached.has_device = true;
     cached.device_count = (int)devs.size();
@@ -190,6 +189,7 @@ VkVideoCaps probeVkVideo(bool verbose) {
 
     api.DestroyInstance(inst, nullptr);
     mnp_dlclose(api.lib);
+    });
     return cached;
 }
 
