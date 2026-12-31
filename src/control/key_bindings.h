@@ -3,6 +3,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "platform/mnp_event.h"  // MnpKey（SDL_Keycode 不再进入本层）
 
@@ -39,6 +40,11 @@ enum class KeyAction {
 
 // 轻量 input.conf：每行 "KEY command"（# 开头为注释，空白忽略）。
 // 仅覆盖出现的键，其余沿用内建默认键位。
+// 支持两类扩展（2027-01 P1）：
+//   1. 命令原文：command 可以是命令总线任意合法命令（如 `seek_by 30`、
+//      `audio_delay_by 0.5`、`screenshot png video`），不再限于动作名表；
+//   2. 多命令链：command 用 ';' 分隔多条，按序执行（`KEY q quit; screenshot`）。
+// 单键同一时刻要么是动作（map_）要么是命令链（chains_），last-wins 覆盖。
 class KeyBindings {
 public:
     // 加载绑定文件；失败/不存在 → 空映射（保留默认键位）
@@ -50,7 +56,10 @@ public:
     // 查绑定（未绑定返回 NONE）
     KeyAction actionFor(jishi::platform::MnpKey key) const;
 
-    size_t size() const { return map_.size(); }
+    // 命令链（未绑定返回 nullptr；返回指针指向内部存储，仅同步读取）
+    const std::vector<std::string>* chainFor(jishi::platform::MnpKey key) const;
+
+    size_t size() const { return map_.size() + chains_.size(); }
     const std::string& path() const { return path_; }
 
     // 名称解析（供测试/诊断）
@@ -59,6 +68,7 @@ public:
 
 private:
     std::unordered_map<jishi::platform::MnpKey, KeyAction> map_;
+    std::unordered_map<jishi::platform::MnpKey, std::vector<std::string>> chains_;
     std::string path_;
 };
 

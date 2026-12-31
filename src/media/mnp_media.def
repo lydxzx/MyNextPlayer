@@ -6,6 +6,7 @@ EXPORTS
     mnp_media_add
     mnp_media_add_titled
     mnp_media_insert
+    mnp_media_insert_titled
     mnp_media_remove
     mnp_media_clear
     mnp_media_count
@@ -30,6 +31,9 @@ EXPORTS
     mnp_media_history_create
     mnp_media_history_destroy
     mnp_media_history_get
+    mnp_media_history_position_get
+    mnp_media_history_position_remove
+    mnp_media_history_position_set
     mnp_media_history_set
     mnp_media_history_clear
     mnp_media_coordinator_create

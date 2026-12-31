@@ -202,6 +202,18 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `next` | 无 | 请求下一曲（转发给宿主；宿主没注册 handler 时被忽略） |
 | `prev` | 无 | 请求上一曲（同上） |
 | `loadfile <路径>` | 路径原文，可含空格 | 由宿主播放列表接住；不打断当前播放 |
+| `playlist_add <url>\|<标题>` | 原文，可含空格 | 追加到播放列表末尾；`|` 后为可选标题；清单文件按批量展开追加；返回 `OK` 但列表归属宿主，需宿主注入播放列表 sink 才生效 |
+| `playlist_insert <下标> <url>\|<标题>` | 下标 0..n | 插入到指定位置 |
+| `playlist_remove <下标>` | 0..n-1 | 移除指定项 |
+| `playlist_play <下标>` | 0..n-1 | 切到指定项并播放 |
+| `playlist_clear` | 无 | 清空播放列表 |
+| `playlist_shuffle [种子]` | 非负整数；缺省按时间 | 随机打乱列表 |
+| `playlist_repeat [off\|list\|one]` | 缺省=循环切换 | 设置/切换循环模式 |
+| `playlist_save [路径]` | 缺省 `~/.mnp_media_list` | 保存列表 + 当前项 + 位置 |
+| `playlist_load <路径>` | 路径原文 | 清空现有列表后载入 |
+| `chapter_next` | 无 | 跳到下一章节开头（无章节时拒绝） |
+| `chapter_prev` | 无 | 跳到上一章节开头（当前章节开头 2.5s 内再按回上一章） |
+| `chapter_seek <下标>` | 0..n-1 | 跳到指定章节开头 |
 | `osd <文本>` | 任意文本 | 在 OSD 显示 2 秒 |
 | `quit` | 无 | 请求结束播放会话（原生播放器会退出进程；嵌入宿主自行决定窗口去留） |
 
@@ -224,6 +236,9 @@ state <key>
 | `audio_device` | 字符串 | 实际音频设备名；空 = 默认 |
 | `audio_delay` | 秒 | 当前音频延迟补偿（`-10..10`，默认 `0.000`；正=音频延后） |
 | `track_list` | JSON | 音轨与外挂字幕轨清单：`{"audio":[{"index":0,"name":"..."}],"audio_active":0,"subtitle":[{"index":0,"name":"..."}],"subtitle_active":-1}`；`subtitle_active=-1` 表示字幕关闭，名称按要求做 JSON 转义 |
+| `playlist` | JSON | 播放列表运行时状态：`{"count":n,"current":i,"repeat":"off\|list\|one","items":[{"index":0,"title":"...","url":"..."}]}`；`url` 为原文（本机可信通道，不脱敏，勿写日志）；宿主未注入列表 sink 时恒为空列表 |
+| `chapters` | JSON | 容器章节：`[{"index":0,"start":0.000,"end":12.500,"title":"..."}]`；无章节返回 `[]` |
+| `meta` | JSON | 容器元数据键值：`{"title":"...","artist":"..."}`；键值按 JSON 转义；无元数据返回 `{}` |
 | `width` | 像素 | 视频源宽；0 = 未知 |
 | `height` | 像素 | 视频源高；0 = 未知 |
 | `renders` | 整数 | 实例生命周期累计实际送显成功帧数（只有渲染器回报成功后 +1；load/换台/stop 不复位；headless 无送显恒为 0；不等同 SYNCDBG 入口计数） |
@@ -554,6 +569,10 @@ Windows 上的 `mnp_render.dll` 依赖 FFmpeg/SDL 等 DLL，运行时把 `build-
 | `mnp_player_quit` | 退出 |
 | `mnp_player_get_state(MnpPlayerState*)` | 即时状态快照 |
 | `mnp_player_poll_event(...)` | 非阻塞事件 |
+
+> 播放列表管理（`playlist_*`）与章节跳转（`chapter_*`）暂无逐条类型化包装：
+> 经 `mnp_player_command(p, "playlist_add http://... \|标题")` 文本命令口调用，
+> 参数校验与语义与 IPC 完全一致；状态用 `mnp_ctl_get_state(mnp_ctl_default(), "playlist"/"chapters"/"meta", ...)` 读取。
 
 ### 5.4 最小 C 示例
 

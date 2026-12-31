@@ -18,6 +18,7 @@ extern "C" int mnp_startup_c_enabled(void) { return mnpStartupProbeEnabled() ? 1
 #include "control/mnp_control.h"   // C ABI 控制接口（宿主侧）
 #include "control/mnp_control_internal.h"
 #include "control/track_list.h"
+#include "control/media_meta.h"
 #include "core/plugin/plugin_manager.h"
 #include "core/config/config.h"
 
@@ -1150,6 +1151,72 @@ std::string AsyncPipeline::trackListJson() {
     }
     return jishi::control::trackListJson(audio_names, getCurrentAudioTrack(),
                                          sub_names, getActiveSubtitleIndex());
+}
+
+// ---- 播放列表运行时管理：纯转发到宿主操作槽（media_list 归 main 所有） ----
+bool AsyncPipeline::playlistAdd(const std::string& url, const std::string& title) {
+    return playlist_ops_.add ? playlist_ops_.add(url, title) : false;
+}
+bool AsyncPipeline::playlistInsert(int index, const std::string& url,
+                                   const std::string& title) {
+    return playlist_ops_.insert ? playlist_ops_.insert(index, url, title) : false;
+}
+bool AsyncPipeline::playlistRemove(int index) {
+    return playlist_ops_.remove ? playlist_ops_.remove(index) : false;
+}
+bool AsyncPipeline::playlistClear() {
+    return playlist_ops_.clear ? playlist_ops_.clear() : false;
+}
+bool AsyncPipeline::playlistShuffle(unsigned seed) {
+    return playlist_ops_.shuffle ? playlist_ops_.shuffle(seed) : false;
+}
+bool AsyncPipeline::playlistSetRepeat(int mode) {
+    return playlist_ops_.set_repeat ? playlist_ops_.set_repeat(mode) : false;
+}
+bool AsyncPipeline::playlistSave(const std::string& path) {
+    return playlist_ops_.save ? playlist_ops_.save(path) : false;
+}
+bool AsyncPipeline::playlistLoad(const std::string& path) {
+    return playlist_ops_.load ? playlist_ops_.load(path) : false;
+}
+bool AsyncPipeline::playlistPlayIndex(int index) {
+    return playlist_ops_.play_index ? playlist_ops_.play_index(index) : false;
+}
+std::string AsyncPipeline::playlistJson() {
+    return playlist_ops_.json ? playlist_ops_.json()
+                              : "{\"count\":0,\"current\":-1,\"repeat\":\"off\",\"items\":[]}";
+}
+
+// ---- 容器章节与元数据（demuxer 锁内快照 → JSON 组装） ----
+int AsyncPipeline::chapterCount() const {
+    return static_cast<int>(demuxer_.getChapters().size());
+}
+
+double AsyncPipeline::chapterStartTime(int index) const {
+    if (index < 0) return -1.0;
+    const auto chapters = demuxer_.getChapters();
+    if (static_cast<size_t>(index) >= chapters.size()) return -1.0;
+    return chapters[static_cast<size_t>(index)].start;
+}
+
+std::string AsyncPipeline::chaptersJson() {
+    std::vector<jishi::control::MediaChapter> out;
+    for (const auto& c : demuxer_.getChapters()) {
+        jishi::control::MediaChapter m;
+        m.start = c.start;
+        m.end = c.end;
+        m.title = c.title;
+        out.push_back(std::move(m));
+    }
+    return jishi::control::chaptersJson(out);
+}
+
+std::string AsyncPipeline::mediaMetaJson() {
+    std::vector<jishi::control::MediaMetaPair> out;
+    for (auto& kv : demuxer_.getMetadata()) {
+        out.push_back({std::move(kv.first), std::move(kv.second)});
+    }
+    return jishi::control::metadataJson(out);
 }
 
 void AsyncPipeline::switchAudioTrack() {

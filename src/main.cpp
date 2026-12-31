@@ -13,6 +13,7 @@
 #include "media/mnp_media.h"          // 【媒体层】历史/续播在内核外
 #include "util/log.h"                  // 日志分级/环形缓冲/出错落盘
 #include "util/mnp_home.h"             // 家目录唯一入口
+#include "control/playlist_state.h"    // 播放列表状态 JSON 组装（宿主 sink 用）
 #include "util/utf8_file.h"            // UTF-8 路径打开（字幕自动探测）
 #include "util/subtitle_autodetect.h"  // 同名外挂字幕候选探测
 
@@ -1317,6 +1318,93 @@ int main(int argc, char* argv[]) {
                 nav_req.store(2);   // 2=已指定当前项，main 不再自动推进
                 raw->requestStopPlayback();
             });
+            // 播放列表运行时管理（IPC/命令总线 → 媒体层闭环）：media_list
+            // 归 main 所有，这里把宿主操作注入管线，内核只转发不持有列表。
+            {
+                jishi::pipeline::AsyncPipeline::PlaylistCommandOps pops;
+                pops.add = [media_list](const std::string& url,
+                                        const std::string& title) -> bool {
+                    if (url.empty()) return false;
+                    // 清单文件当批量展开追加（与拖放语义一致），否则单条目。
+                    if (mnp_media_is_playlist_file(url.c_str())) {
+                        return mnp_media_load_playlist_at(
+                                   media_list, mnp_media_count(media_list),
+                                   url.c_str()) > 0;
+                    }
+                    const int rc = title.empty()
+                                       ? mnp_media_add(media_list, url.c_str())
+                                       : mnp_media_add_titled(media_list,
+                                                              url.c_str(),
+                                                              title.c_str());
+                    return rc >= 0;
+                };
+                pops.insert = [media_list](int index, const std::string& url,
+                                           const std::string& title) -> bool {
+                    if (url.empty() || index < 0) return false;
+                    return mnp_media_insert_titled(media_list, index,
+                                                   url.c_str(),
+                                                   title.c_str()) >= 0;
+                };
+                pops.remove = [media_list](int index) -> bool {
+                    return mnp_media_remove(media_list, index) == MNP_MEDIA_OK;
+                };
+                pops.clear = [media_list]() -> bool {
+                    return mnp_media_clear(media_list) == MNP_MEDIA_OK;
+                };
+                pops.shuffle = [media_list](unsigned seed) -> bool {
+                    const unsigned s =
+                        seed != 0 ? seed : (unsigned)std::time(nullptr);
+                    return mnp_media_shuffle(media_list, s) == MNP_MEDIA_OK;
+                };
+                pops.set_repeat = [media_list](int mode) -> bool {
+                    if (mode < -1 || mode > 2) return false;
+                    int m = mode;
+                    if (m < 0) m = (mnp_media_get_repeat(media_list) + 1) % 3;
+                    return mnp_media_set_repeat(media_list, m) == MNP_MEDIA_OK;
+                };
+                pops.save = [media_list](const std::string& path) -> bool {
+                    const std::string p = path.empty()
+                        ? (jishi::util::homeDirUtf8() + "/.mnp_media_list")
+                        : path;
+                    return mnp_media_save(media_list, p.c_str()) == MNP_MEDIA_OK;
+                };
+                pops.load = [media_list](const std::string& path) -> bool {
+                    if (path.empty()) return false;
+                    return mnp_media_load(media_list, path.c_str()) == MNP_MEDIA_OK;
+                };
+                pops.play_index = [raw, media_list, &nav_req](int index) -> bool {
+                    if (mnp_media_set_current(media_list, index) != MNP_MEDIA_OK) {
+                        return false;
+                    }
+                    nav_req.store(2);   // 已指定当前项，main 不再自动推进
+                    raw->requestStopPlayback();
+                    return true;
+                };
+                pops.json = [media_list]() -> std::string {
+                    std::vector<jishi::control::PlaylistEntryView> items;
+                    const int n = mnp_media_count(media_list);
+                    items.reserve((size_t)std::max(n, 0));
+                    for (int i = 0; i < n; ++i) {
+                        jishi::control::PlaylistEntryView e;
+                        e.index = i;
+                        char t[512] = {0};
+                        if (mnp_media_get_title(media_list, i, t, sizeof(t)) > 0) {
+                            e.title = t;
+                        }
+                        char u[2048] = {0};
+                        if (mnp_media_get(media_list, i, u, sizeof(u)) > 0) {
+                            e.url = u;
+                        }
+                        items.push_back(std::move(e));
+                    }
+                    static const char* kRepeatNames[] = {"off", "list", "one"};
+                    const int rep = mnp_media_get_repeat(media_list);
+                    return jishi::control::playlistJson(
+                        n, mnp_media_current(media_list),
+                        kRepeatNames[rep >= 0 && rep <= 2 ? rep : 0], items);
+                };
+                raw->setPlaylistCommands(std::move(pops));
+            }
             if (seek_stress > 0) {
                 raw->setSeekStress(seek_stress);  // 【缺陷修复】seek 键压测（门禁）
             }
@@ -1448,14 +1536,28 @@ int main(int argc, char* argv[]) {
         snprintf(g_current_file, sizeof(g_current_file), "%s", item_path.c_str());
         g_current_file_len = strlen(g_current_file);
         // 【媒体层】续播策略在这里：URL 匹配 + 位置窗口，再把起点交给内核。
+        // 优先按文件位置表（每条 URL 独立记忆，列表内逐项生效），
+        // 无表项时回退旧"最后一条"匹配口径。
         const bool allow_resume = cli_resume || crash_resume || auto_resume_cfg;
-        if (media_hist && allow_resume && !hist_url.empty() &&
-            hist_url == item_path) {
+        double resume_pos = 0.0;
+        bool has_resume = false;
+        if (media_hist && allow_resume) {
+            double ppos = 0.0;
+            if (mnp_media_history_position_get(media_hist, item_path.c_str(),
+                                               &ppos) == 1) {
+                resume_pos = ppos;
+                has_resume = true;
+            } else if (!hist_url.empty() && hist_url == item_path) {
+                resume_pos = hist_pos;
+                has_resume = true;
+            }
+        }
+        if (has_resume) {
             const double dur = pipeline.getDuration();
-            if (hist_pos > 5.0 && dur > 10.0 && hist_pos < dur - 5.0) {
-                pipeline.setStartPosition(hist_pos);
+            if (resume_pos > 5.0 && dur > 10.0 && resume_pos < dur - 5.0) {
+                pipeline.setStartPosition(resume_pos);
                 fprintf(stderr, "[Media] resume %s at %.1fs\n",
-                        item_path.c_str(), hist_pos);
+                        item_path.c_str(), resume_pos);
             }
         }
         if (!crash_notice.empty()) {
@@ -1570,11 +1672,12 @@ int main(int argc, char* argv[]) {
         quit_watch_stop.store(true, std::memory_order_relaxed);
         if (quit_watch.joinable()) quit_watch.join();
         const int req = nav_req.exchange(0);
-        // 自然播完清历史；用户退出/切曲/停摆/故障/OOM 保留现场。
+        // 自然播完清当前条目的续播记忆（其余文件的记忆保留）；用户退出/切曲/
+        // 停摆/故障/OOM 保留现场。
         if (media_hist && req == 0 && !pipeline.userQuitRequested() &&
             g_quit_sig == 0 && pipeline.renderFaultReason().empty() &&
             !pipeline.firstFrameStalled() && !pipeline.startAllocFailed()) {
-            mnp_media_history_clear(media_hist);
+            mnp_media_history_position_remove(media_hist, item_path.c_str());
             MNP_LOGD_ERR("Media", "history cleared (natural EOF)");
         }
 

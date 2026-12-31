@@ -127,6 +127,32 @@ public:
         return "{\"audio\":[],\"audio_active\":-1,\"subtitle\":[],\"subtitle_active\":-1}";
     }
 
+    // ---- 播放列表运行时管理（宿主注入 sink；默认拒绝=宿主未接列表） ----
+    virtual bool playlistAdd(const std::string& url, const std::string& title) {
+        (void)url; (void)title;
+        return false;
+    }
+    virtual bool playlistInsert(int index, const std::string& url, const std::string& title) {
+        (void)index; (void)url; (void)title;
+        return false;
+    }
+    virtual bool playlistRemove(int index) { (void)index; return false; }
+    virtual bool playlistClear() { return false; }
+    virtual bool playlistShuffle(unsigned seed) { (void)seed; return false; }
+    // mode: -1=循环切换 0=off 1=list 2=one
+    virtual bool playlistSetRepeat(int mode) { (void)mode; return false; }
+    virtual bool playlistSave(const std::string& path) { (void)path; return false; }
+    virtual bool playlistLoad(const std::string& path) { (void)path; return false; }
+    virtual bool playlistPlayIndex(int index) { (void)index; return false; }
+    virtual std::string playlistJson() { return "{\"count\":0,\"current\":-1,\"repeat\":\"off\",\"items\":[]}"; }
+
+    // ---- 容器章节与元数据（默认无章节） ----
+    virtual int chapterCount() const { return 0; }
+    // 章节起始秒；越界返回 -1
+    virtual double chapterStartTime(int index) const { (void)index; return -1.0; }
+    virtual std::string chaptersJson() { return "[]"; }
+    virtual std::string mediaMetaJson() { return "{}"; }
+
     // ---- 音频设备选择（默认空实现：无音频设备的实现返回空列表） ----
     virtual std::vector<std::string> listAudioDevices() { return {}; }
     virtual bool setAudioDevice(const std::string& name) { (void)name; return false; }

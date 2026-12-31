@@ -882,7 +882,7 @@ endif()
 # M1-S3：键位绑定规则（重复绑定 last-wins；未知键/命令忽略）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_keybind_rules.cpp")
     mnp_add_test(test_keybind_rules logic tests/test_keybind_rules.cpp
-        src/control/key_bindings.cpp)
+        src/control/key_bindings.cpp src/core/plugin/command_bus.cpp)
 endif()
 
 # INI 配置写入→回读→逐字节相等（= ; # 空格 \n 中文 4KB）
@@ -966,6 +966,26 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_screenshot_options.cpp")
     mnp_add_test(test_screenshot_options engine tests/test_screenshot_options.cpp
         src/control/mnp_player.cpp src/control/mnp_control.cpp
         src/core/plugin/command_bus.cpp)
+endif()
+# 播放列表运行时管理：命令解析 + JSON 组装（纯头 control/playlist_state.h；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_playlist_commands.cpp")
+    mnp_add_test(test_playlist_commands logic tests/test_playlist_commands.cpp
+        src/core/plugin/command_bus.cpp)
+endif()
+# 章节与元数据 JSON 组装 + 章节命令解析（纯头 control/media_meta.h；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_meta.cpp")
+    mnp_add_test(test_media_meta logic tests/test_media_meta.cpp
+        src/core/plugin/command_bus.cpp)
+endif()
+# 按文件续播记忆（MnpMediaHistory V2 位置表：写读/迁移/LRU/单条清除；logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media_history_map.cpp")
+    mnp_add_test(test_media_history_map logic tests/test_media_history_map.cpp
+        src/media/mnp_media.cpp)
+endif()
+# input.conf 多命令链与原文命令解析（logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_chains.cpp")
+    mnp_add_test(test_key_chains logic tests/test_key_chains.cpp
+        src/control/key_bindings.cpp src/core/plugin/command_bus.cpp)
 endif()
 
 # PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）

@@ -23,6 +23,18 @@ struct ParsedCommand {
         AUDIO_TRACK_SET,   // arg = 音轨下标（0..n-1）
         AUDIO_DELAY,       // arg = 音频延迟绝对秒（-10..10；正=音频延后）
         AUDIO_DELAY_BY,    // arg = 音频延迟相对增量（-10..10）
+        PLAYLIST_ADD,      // str = "url[|title]"（追加）
+        PLAYLIST_INSERT,   // arg = 下标；str = "url[|title]"（插入）
+        PLAYLIST_REMOVE,   // arg = 下标（移除）
+        PLAYLIST_PLAY,     // arg = 下标（切到该项并播放）
+        PLAYLIST_CLEAR,    // 清空
+        PLAYLIST_SHUFFLE,  // arg = 随机种子（0=按时间）
+        PLAYLIST_REPEAT,   // arg = -1 循环切换 / 0 off / 1 list / 2 one
+        PLAYLIST_SAVE,     // str = 路径（空 = 默认 ~/.mnp_media_list）
+        PLAYLIST_LOAD,     // str = 路径（清空现有列表后载入）
+        CHAPTER_NEXT,      // 跳到下一章节开头
+        CHAPTER_PREV,      // 跳到上一章节开头（当前章节开头 2.5s 内再按回上一章）
+        CHAPTER_SEEK,      // arg = 章节下标（0..n-1）
         FRAME_STEP, AB_LOOP, NEXT, PREV,
         OSD,               // str = 文本
         AUDIO_DEVICE,      // str = 端点名或 id（具名选择，与启动配置同一语义）

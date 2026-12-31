@@ -21,6 +21,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -384,6 +385,14 @@ struct MnpMediaHistoryImpl {
     std::string path;         // 创建后不变
     std::string url;
     double pos = 0.0;
+    // 【V2 按文件位置表】url → (位置秒, 最近触碰序号)；LRU 上限淘汰最旧条目。
+    // 与 latest（"最后一条"）并存：set 同时写两处，position_* 只动表。
+    struct PosEntry {
+        double pos = 0.0;
+        long long touch = 0;
+    };
+    std::map<std::string, PosEntry> positions;
+    static constexpr size_t kMaxPositions = 512;
     uint64_t seq = 0;         // 每次 set/clear 递增；用于判断 I/O 期间是否有更新快照
     bool disk_dirty = false;  // 内存快照尚未提交到磁盘
     bool pending_remove = false;  // 最新待落盘动作是删除历史文件（clear）
@@ -401,6 +410,7 @@ int persistHistoryLatest(MnpMediaHistoryImpl* im) {
         double snap_pos = 0.0;
         uint64_t snap_seq = 0;
         bool snap_remove = false;
+        std::map<std::string, MnpMediaHistoryImpl::PosEntry> snap_positions;
         {
             std::lock_guard<std::mutex> lk(im->mu);
             if (!im->disk_dirty) {
@@ -411,6 +421,7 @@ int persistHistoryLatest(MnpMediaHistoryImpl* im) {
             snap_seq = im->seq;
             snap_remove = im->pending_remove;
             snap_path = im->path;
+            snap_positions = im->positions;
         }
 
         bool ok = false;
@@ -432,11 +443,19 @@ int persistHistoryLatest(MnpMediaHistoryImpl* im) {
             }
         } else {
             ok = writeFileAtomically(snap_path, [&](std::ostream& f) {
-                f << "MNP_HISTORY_V1\n";
+                // 前三行与 V1 同构（position= / latest_url），第 4 行起是
+                // positions=N 与 N 对 "url\npos\n"，create 读取共用 V1 解析前缀。
+                f << "MNP_HISTORY_V2\n";
                 char pbuf[64];
                 std::snprintf(pbuf, sizeof(pbuf), "%.6f", snap_pos);
-                f << pbuf << "\n";
+                f << "position=" << pbuf << "\n";
                 f << snap_url << "\n";
+                f << "positions=" << snap_positions.size() << "\n";
+                for (const auto& kv : snap_positions) {
+                    f << kv.first << "\n";
+                    std::snprintf(pbuf, sizeof(pbuf), "%.6f", kv.second.pos);
+                    f << pbuf << "\n";
+                }
                 return static_cast<bool>(f);
             });
         }
@@ -621,6 +640,34 @@ int mnp_media_load_playlist_at(MnpMediaList* list, int index, const char* path) 
             im->current += n;   // 保持当前项身份
         }
         return n;
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
+}
+
+// 带标题插入（运行时管理命令用）：与 insert 同位置语义，标题可空。
+int mnp_media_insert_titled(MnpMediaList* list, int index, const char* url,
+                            const char* title) {
+    try {
+        if (!list || !valid_url(url)) return MNP_MEDIA_ERR_INVALID;
+        const std::string u = url;
+        const std::string t = title ? std::string(title) : std::string();
+        if (u.find('\n') != std::string::npos || u.find('\r') != std::string::npos ||
+            t.find('\n') != std::string::npos || t.find('\r') != std::string::npos) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        auto* im = impl_of(list);
+        std::lock_guard<std::mutex> lk(im->mu);
+        if (index < 0 || index > static_cast<int>(im->items.size())) {
+            return MNP_MEDIA_ERR_RANGE;
+        }
+        if (im->items.size() >= kPlaylistMaxEntries) return MNP_MEDIA_ERR_STATE;
+        im->items.insert(im->items.begin() + index, MediaEntry{u, t});
+        if (im->current >= 0 && index <= im->current) {
+            ++im->current;
+        }
+        return index;
 
     } catch (...) {
         return MNP_MEDIA_ERR_NOMEM;
@@ -1059,9 +1106,10 @@ MnpMediaHistory* mnp_media_history_create(const char* path) {
     if (f) {
         std::string header, pos_line, url;
         std::getline(f, header);
+        header = trim_cr(header);
+        const bool v2 = (header == "MNP_HISTORY_V2");
         std::getline(f, pos_line);
         std::getline(f, url);
-        header = trim_cr(header);
         pos_line = trim_cr(pos_line);
         url = trim_cr(url);
         // V1 线格式兼容两种位置行：带 `position=` 前缀（新写法）与裸数字（旧文件）；
@@ -1069,10 +1117,40 @@ MnpMediaHistory* mnp_media_history_create(const char* path) {
         std::string body = pos_line;
         if (pos_line.rfind("position=", 0) == 0) body = pos_line.substr(9);
         double pos = 0.0;
-        if (header == "MNP_HISTORY_V1" && !url.empty() &&
-            parse_history_position(body, pos)) {
+        const bool v1_ok = ((header == "MNP_HISTORY_V1" || v2) && !url.empty() &&
+                            parse_history_position(body, pos));
+        if (v1_ok) {
             h->pos = pos > 0.0 ? pos : 0.0;
             h->url = url;
+            if (v2) {
+                // V2 前三行与 V1 同构（position= / latest_url），第 4 行起是
+                // positions=N 与 N 对 "url\npos\n"；latest 也登记进位置表。
+                h->positions[url] = {h->pos, 1};
+                std::string count_line;
+                if (std::getline(f, count_line)) {
+                    count_line = trim_cr(count_line);
+                    int n = 0;
+                    if (count_line.rfind("positions=", 0) == 0 &&
+                        parse_int_full(count_line.substr(10), n) && n > 0 &&
+                        n <= (long long)MnpMediaHistoryImpl::kMaxPositions) {
+                        std::string u2, p2;
+                        for (long long i = 0; i < n && std::getline(f, u2) &&
+                                             std::getline(f, p2); ++i) {
+                            u2 = trim_cr(u2);
+                            p2 = trim_cr(p2);
+                            double pp = 0.0;
+                            if (u2.empty() || !parse_history_position(p2, pp)) {
+                                continue;
+                            }
+                            h->positions[u2] = {pp > 0.0 ? pp : 0.0,
+                                                (long long)(i + 2)};
+                        }
+                    }
+                }
+            } else if (h->pos > 0.0) {
+                // V1 迁移：最后一条带有效位置 ⇒ 进位置表，旧文件升级不丢续播。
+                h->positions[url] = {h->pos, 1};
+            }
         }
     }
     return reinterpret_cast<MnpMediaHistory*>(h);
@@ -1102,6 +1180,16 @@ int mnp_media_history_set(MnpMediaHistory* h, const char* url,
             std::lock_guard<std::mutex> lk(im->mu);
             im->url = u;
             im->pos = pos;
+            // 按文件位置表同步登记（LRU 淘汰超限最旧条目）
+            im->positions[u] = {pos, (long long)(++im->seq)};
+            while (im->positions.size() > MnpMediaHistoryImpl::kMaxPositions) {
+                auto oldest = im->positions.begin();
+                for (auto it = im->positions.begin();
+                     it != im->positions.end(); ++it) {
+                    if (it->second.touch < oldest->second.touch) oldest = it;
+                }
+                im->positions.erase(oldest);
+            }
             im->pending_remove = false;
             im->disk_dirty = true;
             ++im->seq;
@@ -1138,6 +1226,7 @@ int mnp_media_history_clear(MnpMediaHistory* h) {
             std::lock_guard<std::mutex> lk(im->mu);
             im->url.clear();
             im->pos = 0.0;
+            im->positions.clear();   // clear = 清空全部按文件记忆
             im->pending_remove = true;
             im->disk_dirty = true;
             ++im->seq;
@@ -1146,6 +1235,79 @@ int mnp_media_history_clear(MnpMediaHistory* h) {
         // 内存态已更新（get 归空、seq 前进防旧 set 复活），这里只跳过落盘。
         if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
         // clear 也走 io_mu 串行落盘队列：不会被并发旧 set 快照“复活”到磁盘。
+        return persistHistoryLatest(im);
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
+}
+
+// ── 按文件位置表（V2）：每条 URL 独立记忆续播位置 ──
+
+int mnp_media_history_position_set(MnpMediaHistory* h, const char* url,
+                                   double seconds) {
+    try {
+        if (!h || !url || !url[0] || !std::isfinite(seconds)) {
+            return MNP_MEDIA_ERR_INVALID;
+        }
+        const std::string u = url;
+        if (u.find('\n') != std::string::npos ||
+            u.find('\r') != std::string::npos) {
+            return MNP_MEDIA_ERR_STATE;
+        }
+        auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
+        const double pos = seconds > 0.0 ? seconds : 0.0;
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            im->positions[u] = {pos, (long long)(++im->seq)};
+            while (im->positions.size() > MnpMediaHistoryImpl::kMaxPositions) {
+                auto oldest = im->positions.begin();
+                for (auto it = im->positions.begin();
+                     it != im->positions.end(); ++it) {
+                    if (it->second.touch < oldest->second.touch) oldest = it;
+                }
+                im->positions.erase(oldest);
+            }
+            im->disk_dirty = true;
+            ++im->seq;
+        }
+        if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
+        return persistHistoryLatest(im);
+
+    } catch (...) {
+        return MNP_MEDIA_ERR_NOMEM;
+    }
+}
+
+int mnp_media_history_position_get(MnpMediaHistory* h, const char* url,
+                                   double* seconds) {
+    if (!h || !url || !url[0] || !seconds) return MNP_MEDIA_ERR_INVALID;
+    auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
+    std::lock_guard<std::mutex> lk(im->mu);
+    auto it = im->positions.find(url);
+    if (it == im->positions.end()) return 0;
+    *seconds = it->second.pos;
+    return 1;
+}
+
+int mnp_media_history_position_remove(MnpMediaHistory* h, const char* url) {
+    try {
+        if (!h || !url || !url[0]) return MNP_MEDIA_ERR_INVALID;
+        auto* im = reinterpret_cast<MnpMediaHistoryImpl*>(h);
+        {
+            std::lock_guard<std::mutex> lk(im->mu);
+            im->positions.erase(url);
+            // 看完的若是"最后一条"，latest 一并清掉（旧语义：自然播完不续播）
+            if (im->url == url) {
+                im->url.clear();
+                im->pos = 0.0;
+            }
+            // 表与 latest 都空 ⇒ 文件已无信息，按删除处理
+            im->pending_remove = im->positions.empty() && im->url.empty();
+            im->disk_dirty = true;
+            ++im->seq;
+        }
+        if (mnp_env("MNP_NO_CONFIG_SAVE")) return MNP_MEDIA_OK;
         return persistHistoryLatest(im);
 
     } catch (...) {

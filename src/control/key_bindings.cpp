@@ -1,5 +1,6 @@
 #include "control/key_bindings.h"
 #include "core/config/mnp_env.h"
+#include "core/plugin/command_bus.h"
 #include "util/log.h"
 #include "util/mnp_home.h"
 #include "util/utf8_file.h"
@@ -169,26 +170,73 @@ bool KeyBindings::load(const std::string& path) {
             continue;
         }
         std::istringstream iss(s);
-        std::string key_name, cmd;
-        if (!(iss >> key_name >> cmd)) {
+        std::string key_name;
+        if (!(iss >> key_name)) {
             continue;
         }
+        std::string rest;
+        std::getline(iss, rest);
+        // 命令原文保留参数与空格（`seek_by 30`、`screenshot png video`）
+        rest = trim(rest);
         jishi::platform::MnpKey key = parseKeyName(key_name);
-        KeyAction act = parseCommand(cmd);
-        if (key == jishi::platform::MnpKey::Unknown || act == KeyAction::NONE) {
+        if (key == jishi::platform::MnpKey::Unknown || rest.empty()) {
             MNP_LOGW_ERR("Input", "binding.ignored key=%s cmd=%s",
-                         key_name.c_str(), cmd.c_str());
+                         key_name.c_str(), rest.c_str());
             continue;
         }
-        // 重复绑定：保留既有 last-wins 语义（不反转优先级，避免破坏有意重绑），
-        // 但同一键已绑到不同命令时打一条可见冲突告警（走既有 Input 日志通道）。
-        auto it = map_.find(key);
-        if (it != map_.end() && it->second != act) {
-            MNP_LOGW_ERR("Input", "binding.conflict key=%s old_cmd=%d new_cmd=%d",
-                         key_name.c_str(), static_cast<int>(it->second),
-                         static_cast<int>(act));
+
+        KeyAction act = KeyAction::NONE;
+        std::vector<std::string> segs;
+        const bool is_chain = rest.find(';') != std::string::npos;
+        if (!is_chain) act = parseCommand(rest);
+        if (act != KeyAction::NONE) {
+            // 旧路径：单动作绑定
+            auto it = map_.find(key);
+            if (it != map_.end() && it->second != act) {
+                MNP_LOGW_ERR("Input", "binding.conflict key=%s old_cmd=%d new_cmd=%d",
+                             key_name.c_str(), static_cast<int>(it->second),
+                             static_cast<int>(act));
+            }
+            map_[key] = act;
+            chains_.erase(key);   // last-wins：动作覆盖旧命令链
+            bound++;
+            continue;
         }
-        map_[key] = act;
+        // 命令链（';' 分隔）或带参数的单条命令：每段须为动作名或命令总线合法命令
+        if (is_chain) {
+            std::stringstream ss(rest);
+            std::string seg;
+            while (std::getline(ss, seg, ';')) {
+                seg = trim(seg);
+                if (!seg.empty()) segs.push_back(seg);
+            }
+        } else {
+            segs.push_back(rest);
+        }
+        if (segs.empty()) {
+            MNP_LOGW_ERR("Input", "binding.ignored key=%s reason=empty_chain",
+                         key_name.c_str());
+            continue;
+        }
+        bool all_ok = true;
+        for (const auto& seg : segs) {
+            if (parseCommand(seg) != KeyAction::NONE) continue;
+            if (!CommandBus::parse(seg).ok) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) {
+            MNP_LOGW_ERR("Input", "binding.ignored key=%s reason=invalid_command cmd=%s",
+                         key_name.c_str(), rest.c_str());
+            continue;
+        }
+        if (map_.count(key) || chains_.count(key)) {
+            MNP_LOGW_ERR("Input", "binding.conflict key=%s old=bound new_cmd=%s",
+                         key_name.c_str(), rest.c_str());
+        }
+        chains_[key] = std::move(segs);
+        map_.erase(key);      // last-wins：命令链覆盖旧动作
         bound++;
     }
     path_ = p;
@@ -204,6 +252,12 @@ KeyAction KeyBindings::actionFor(jishi::platform::MnpKey key) const {
     }
     auto it = map_.find(key);
     return (it == map_.end()) ? KeyAction::NONE : it->second;
+}
+
+const std::vector<std::string>* KeyBindings::chainFor(
+    jishi::platform::MnpKey key) const {
+    auto it = chains_.find(key);
+    return (it == chains_.end()) ? nullptr : &it->second;
 }
 
 }  // namespace control

@@ -6,6 +6,7 @@
 #include "pipeline/seek_coordinator.h"   // 【seek 时序台账】seektrace
 #include "pipeline/metrics_state.h"      // 只读诊断指标单一实现（IPC/嵌入共用）
 #include "control/diag_report.h"          // 脱敏诊断报告组装/落盘（单一实现）
+#include "control/playlist_state.h"       // "url|title" 拆分（播放列表命令）
 #include "util/log.h"
 #include <iostream>
 #include <sstream>
@@ -502,6 +503,25 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
             if (act != KeyAction::NONE && executeAction(act)) {
                 return false;
             }
+            if (act == KeyAction::NONE) {
+                // 命令链/原文命令（';' 分隔多条按序执行；单条可为任意命令总线命令）
+                const std::vector<std::string>* chain =
+                    bindings_.chainFor(event.key);
+                if (chain) {
+                    bool consumed = false;
+                    for (const auto& seg : *chain) {
+                        const KeyAction seg_act = KeyBindings::parseCommand(seg);
+                        if (seg_act != KeyAction::NONE) {
+                            consumed = executeAction(seg_act) || consumed;
+                            continue;
+                        }
+                        consumed = executeCommandText(seg) || consumed;
+                    }
+                    if (consumed) {
+                        return false;
+                    }
+                }
+            }
         }
 
         switch (event.key) {
@@ -813,6 +833,122 @@ bool PlayerController::executeCommand(const ParsedCommand& pc) {
         case ParsedCommand::Type::DIAG_EXPORT:
             return exportDiagnosticReport();
 
+        case ParsedCommand::Type::PLAYLIST_ADD: {
+            std::string url, title;
+            jishi::control::splitUrlTitle(pc.str, &url, &title);
+            if (!pipeline_->playlistAdd(url, title)) {
+                showOsd("加入列表失败", 1500, 1);
+                return false;
+            }
+            showOsd("已加入列表", 1500, 1);
+            return true;
+        }
+        case ParsedCommand::Type::PLAYLIST_INSERT: {
+            std::string url, title;
+            jishi::control::splitUrlTitle(pc.str, &url, &title);
+            if (!pipeline_->playlistInsert(static_cast<int>(pc.arg), url, title)) {
+                showOsd("插入列表失败", 1500, 1);
+                return false;
+            }
+            showOsd("已插入列表", 1500, 1);
+            return true;
+        }
+        case ParsedCommand::Type::PLAYLIST_REMOVE:
+            if (!pipeline_->playlistRemove(static_cast<int>(pc.arg))) {
+                showOsd("移除失败", 1500, 1);
+                return false;
+            }
+            showOsd("已移除", 1500, 1);
+            return true;
+        case ParsedCommand::Type::PLAYLIST_PLAY:
+            if (!pipeline_->playlistPlayIndex(static_cast<int>(pc.arg))) {
+                showOsd("下标越界", 1500, 1);
+                return false;
+            }
+            return true;
+        case ParsedCommand::Type::PLAYLIST_CLEAR:
+            if (!pipeline_->playlistClear()) {
+                showOsd("清空失败", 1500, 1);
+                return false;
+            }
+            showOsd("列表已清空", 1500, 1);
+            return true;
+        case ParsedCommand::Type::PLAYLIST_SHUFFLE:
+            if (!pipeline_->playlistShuffle(static_cast<unsigned>(pc.arg))) {
+                showOsd("随机播放失败", 1500, 1);
+                return false;
+            }
+            showOsd("列表已随机", 1500, 1);
+            return true;
+        case ParsedCommand::Type::PLAYLIST_REPEAT: {
+            static const char* names[] = {"循环: 关", "循环: 列表", "循环: 单曲"};
+            const int mode = static_cast<int>(pc.arg);
+            if (!pipeline_->playlistSetRepeat(mode)) {
+                showOsd("切换循环失败", 1500, 1);
+                return false;
+            }
+            showOsd(mode < 0 ? "循环模式已切换"
+                             : names[mode >= 0 && mode <= 2 ? mode : 0], 1500, 1);
+            return true;
+        }
+        case ParsedCommand::Type::PLAYLIST_SAVE:
+            if (!pipeline_->playlistSave(pc.str)) {
+                showOsd("列表保存失败", 1500, 1);
+                return false;
+            }
+            showOsd(pc.str.empty() ? "列表已保存" : ("已保存: " + pc.str), 1500, 1);
+            return true;
+        case ParsedCommand::Type::PLAYLIST_LOAD:
+            if (!pipeline_->playlistLoad(pc.str)) {
+                showOsd("列表载入失败", 1500, 1);
+                return false;
+            }
+            showOsd("列表已载入", 1500, 1);
+            return true;
+
+        case ParsedCommand::Type::CHAPTER_NEXT: {
+            const double now = pipeline_->getCurrentTime();
+            const int n = pipeline_->chapterCount();
+            for (int i = 0; i < n; ++i) {
+                const double s = pipeline_->chapterStartTime(i);
+                if (s > now + 0.25) {
+                    pipeline_->seek(s);
+                    showOsd("章节 " + std::to_string(i + 1) + "/" +
+                            std::to_string(n), 1500, 1);
+                    return true;
+                }
+            }
+            showOsd("无下一章节", 1500, 1);
+            return false;
+        }
+        case ParsedCommand::Type::CHAPTER_PREV: {
+            const double now = pipeline_->getCurrentTime();
+            const int n = pipeline_->chapterCount();
+            // 与 mpv 同语义：当前章节开头 2.5s 内再按回上一章，否则回本章开头
+            for (int i = n - 1; i >= 0; --i) {
+                const double s = pipeline_->chapterStartTime(i);
+                if (s < now - 2.5) {
+                    pipeline_->seek(s);
+                    showOsd("章节 " + std::to_string(i + 1) + "/" +
+                            std::to_string(n), 1500, 1);
+                    return true;
+                }
+            }
+            showOsd("无上一章节", 1500, 1);
+            return false;
+        }
+        case ParsedCommand::Type::CHAPTER_SEEK: {
+            const int idx = static_cast<int>(pc.arg);
+            const double s = pipeline_->chapterStartTime(idx);
+            if (idx < 0 || s < 0.0) {
+                showOsd("章节越界", 1500, 1);
+                return false;
+            }
+            pipeline_->seek(s);
+            showOsd("章节 " + std::to_string(idx + 1), 1500, 1);
+            return true;
+        }
+
         default:
             return false;
     }
@@ -854,6 +990,11 @@ std::string PlayerController::queryState(const std::string& key) {
     }
     // 音轨/外挂字幕清单（按索引选轨命令的配套查询；单行 JSON）
     if (key == "track_list") return pipeline_->trackListJson();
+    // 播放列表运行时状态（宿主注入 sink；单行 JSON，含 URL，仅本机可信通道）
+    if (key == "playlist") return pipeline_->playlistJson();
+    // 容器章节与元数据（单行 JSON；媒体文件自带的展示信息，仅本机可信通道）
+    if (key == "chapters") return pipeline_->chaptersJson();
+    if (key == "meta") return pipeline_->mediaMetaJson();
     // 【嵌入式前端·窗口自适应】视频原始尺寸导出
     //（QueryState 键集见 render_loop_driver.cpp 的 kStateKeys，两处需同步；
     //  IPC 经 AsyncPipeline::stateProviderThunk 直连本函数）

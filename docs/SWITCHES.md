@@ -218,7 +218,7 @@ C ABI；日志只用于排障和门禁。默认输出是 6~7 行/10 秒；需要
 需要事后取证用 `MNP_LOG_FILE`，ERROR 会自动落 `%TEMP%/mnp_diag_*.log` 并打印 `[DIAG]` 路径。
 Windows CMD 读中文先 `chcp 65001`，或直接看 `MNP_LOG_FILE`。
 
-> 说明：`MNP_MEDIA_V1` / `MNP_MEDIA_V2` / `MNP_HISTORY_V1` 是持久化文件格式标记，不是运行时开关。
+> 说明：`MNP_MEDIA_V1` / `MNP_MEDIA_V2` / `MNP_HISTORY_V1` / `MNP_HISTORY_V2` 是持久化文件格式标记，不是运行时开关。
 
 ## 5. 配置文件（不是环境变量）
 
@@ -232,3 +232,8 @@ Windows CMD 读中文先 `chcp 65001`，或直接看 `MNP_LOG_FILE`。
 
 `subtitle_scale` 是已弃用的兼容别名（仅当 `subtitle.font_scale` 缺省时生效，命中告警），
 新配置请只写 `subtitle.font_scale`。
+
+续播记忆文件 `~/.mnp_media_history` 从 V1（最后一条 URL + 位置）升级为 V2
+（每条 URL 独立位置表，LRU 上限 512 条，自然播完的条目被清除）；V1 旧文件
+首次读取时自动迁移，无需手工转换。播放列表持久化默认路径 `~/.mnp_media_list`
+（IPC `playlist_save` 无参时的落点）。

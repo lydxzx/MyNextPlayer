@@ -33,8 +33,12 @@ EXPORTS
     mnp_media_history_create
     mnp_media_history_destroy
     mnp_media_history_get
+    mnp_media_history_position_get
+    mnp_media_history_position_remove
+    mnp_media_history_position_set
     mnp_media_history_set
     mnp_media_insert
+    mnp_media_insert_titled
     mnp_media_is_playlist_file
     mnp_media_load
     mnp_media_load_m3u

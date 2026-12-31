@@ -62,6 +62,9 @@ int mnp_media_version(void);
 /* CRUD。add/insert 返回新元素下标；其余成功返回 MNP_MEDIA_OK。 */
 int mnp_media_add(MnpMediaList* list, const char* url);              /* 追加 */
 int mnp_media_insert(MnpMediaList* list, int index, const char* url);
+/* 带标题插入（标题可 NULL/空；运行时管理命令用）。返回插入下标或负错误码。 */
+int mnp_media_insert_titled(MnpMediaList* list, int index, const char* url,
+                            const char* title);
 /* 带标题追加（title 可为 NULL/空；展示时回退 URL 的 basename）。 */
 int mnp_media_add_titled(MnpMediaList* list, const char* url,
                          const char* title);
@@ -125,6 +128,16 @@ int mnp_media_history_set(MnpMediaHistory* h, const char* url, double seconds);
 int mnp_media_history_get(MnpMediaHistory* h, char* url, size_t cap,
                           double* seconds);
 int mnp_media_history_clear(MnpMediaHistory* h);
+/* 【V2 按文件位置表】每条 URL 独立记忆续播位置（LRU 上限 512 条）。
+ * set 同时更新"最后一条"与位置表；position_set 只动位置表。 */
+int mnp_media_history_position_set(MnpMediaHistory* h, const char* url,
+                                   double seconds);
+/* 返回 1=有记忆；0=无；负数=参数错。 */
+int mnp_media_history_position_get(MnpMediaHistory* h, const char* url,
+                                   double* seconds);
+/* 清除单条记忆（自然播完调用）；若它同时是"最后一条"则一并清除。
+ * 全部记忆为空时删除历史文件。 */
+int mnp_media_history_position_remove(MnpMediaHistory* h, const char* url);
 
 #ifdef __cplusplus
 } /* extern "C" */

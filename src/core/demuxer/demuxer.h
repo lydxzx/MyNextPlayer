@@ -13,6 +13,12 @@ extern "C" {
 }
 
 namespace jishi { namespace core {
+    // 容器章节（来自 AVFormatContext::chapters；时间已换算为秒）
+    struct MediaChapterView {
+        double start = 0.0;
+        double end = 0.0;
+        std::string title;
+    };
     class Demuxer {
     public:
         Demuxer();
@@ -64,6 +70,10 @@ namespace jishi { namespace core {
 
         // 容器总码率（Mbps；容器未提供时按文件大小/时长估算，均无则 0）
         double getBitRateMbps() const;
+
+        // 容器章节与元数据（IPC state chapters/meta；锁内快照拷贝）
+        std::vector<MediaChapterView> getChapters() const;
+        std::vector<std::pair<std::string, std::string>> getMetadata() const;
 
         // 网络韧性：关闭当前输入（重连 reopen 前置；流索引复位）
         void close();

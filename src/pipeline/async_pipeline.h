@@ -379,6 +379,38 @@ public:
     std::string trackListJson() override;     // 音轨/外挂字幕清单（IPC/C ABI 状态查询）
     std::string getSubtitleTrackName(int index) const override;
     int getActiveSubtitleIndex() const override;
+
+    // 播放列表运行时管理（宿主注入 sink；未注入时一律拒绝）
+    bool playlistAdd(const std::string& url, const std::string& title) override;
+    bool playlistInsert(int index, const std::string& url, const std::string& title) override;
+    bool playlistRemove(int index) override;
+    bool playlistClear() override;
+    bool playlistShuffle(unsigned seed) override;
+    bool playlistSetRepeat(int mode) override;
+    bool playlistSave(const std::string& path) override;
+    bool playlistLoad(const std::string& path) override;
+    bool playlistPlayIndex(int index) override;
+    std::string playlistJson() override;
+    // 宿主注入播放列表操作槽（media_list 归 main 所有，内核不持有列表）
+    struct PlaylistCommandOps {
+        std::function<bool(const std::string&, const std::string&)> add;
+        std::function<bool(int, const std::string&, const std::string&)> insert;
+        std::function<bool(int)> remove;
+        std::function<bool()> clear;
+        std::function<bool(unsigned)> shuffle;
+        std::function<bool(int)> set_repeat;
+        std::function<bool(const std::string&)> save;
+        std::function<bool(const std::string&)> load;
+        std::function<bool(int)> play_index;
+        std::function<std::string()> json;
+    };
+    void setPlaylistCommands(PlaylistCommandOps ops) { playlist_ops_ = std::move(ops); }
+
+    // 容器章节与元数据（IPC state chapters/meta + chapter 命令）
+    int chapterCount() const override;
+    double chapterStartTime(int index) const override;
+    std::string chaptersJson() override;
+    std::string mediaMetaJson() override;
     void adjustSubtitleDelay(double delta);   // 字幕延迟 ±0.5s
     void setAudioDelay(double sec) override;
     void adjustAudioDelay(double delta) override;
@@ -1330,6 +1362,7 @@ private:
     std::atomic<bool> screenshot_pending_{false};   // 截图请求（swap 前消费）
     std::atomic<int> screenshot_fmt_{0};            // 0=ppm 1=png 2=jpg
     std::atomic<bool> screenshot_no_overlay_{false}; // true=仅视频，不含字幕/OSD/控制栏
+    PlaylistCommandOps playlist_ops_;   // 播放列表运行时操作槽（main 注入；构造后设置一次）
     bool ab_active_ = false;            // A-B 已设 A 点
     bool ab_has_b_ = false;             // A-B 已设 B 点（循环中）
     double ab_a_ = 0.0;

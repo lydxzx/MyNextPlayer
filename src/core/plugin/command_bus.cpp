@@ -90,6 +90,19 @@ ParsedCommand CommandBus::parse(const std::string& line) {
         // 播放列表时，两条路径必须共用同一个 sink，否则只有 GUI 能用）。
         {"loadfile",           ParsedCommand::Type::LOADFILE,          true },
         {"diag_export",        ParsedCommand::Type::DIAG_EXPORT,        false },
+        // 播放列表运行时管理（媒体层闭环；宿主注入 sink 后生效）
+        {"playlist_add",       ParsedCommand::Type::PLAYLIST_ADD,      true },
+        {"playlist_insert",    ParsedCommand::Type::PLAYLIST_INSERT,   true },
+        {"playlist_remove",    ParsedCommand::Type::PLAYLIST_REMOVE,   true },
+        {"playlist_play",      ParsedCommand::Type::PLAYLIST_PLAY,     true },
+        {"playlist_clear",     ParsedCommand::Type::PLAYLIST_CLEAR,    false},
+        {"playlist_shuffle",   ParsedCommand::Type::PLAYLIST_SHUFFLE,  false},
+        {"playlist_repeat",    ParsedCommand::Type::PLAYLIST_REPEAT,   false},
+        {"playlist_save",      ParsedCommand::Type::PLAYLIST_SAVE,     false},
+        {"playlist_load",      ParsedCommand::Type::PLAYLIST_LOAD,     true },
+        {"chapter_next",       ParsedCommand::Type::CHAPTER_NEXT,      false},
+        {"chapter_prev",       ParsedCommand::Type::CHAPTER_PREV,      false},
+        {"chapter_seek",       ParsedCommand::Type::CHAPTER_SEEK,      true },
     };
 
     for (const Entry& e : kTable) {
@@ -98,7 +111,10 @@ ParsedCommand CommandBus::parse(const std::string& line) {
         if (e.needs_arg) {
             if (e.type == ParsedCommand::Type::OSD ||
                 e.type == ParsedCommand::Type::AUDIO_DEVICE ||
-                e.type == ParsedCommand::Type::LOADFILE) {
+                e.type == ParsedCommand::Type::LOADFILE ||
+                e.type == ParsedCommand::Type::PLAYLIST_ADD ||
+                e.type == ParsedCommand::Type::PLAYLIST_LOAD ||
+                e.type == ParsedCommand::Type::PLAYLIST_INSERT) {
                 // 这几条的参数是**原文**（文本/设备名/文件路径可能含空格与 `{}:` 等符号），
                 // 不能走数字解析；空参数一律拒。设备名与路径要精确匹配 ⇒ 去尾空白。
                 if (rest.empty()) return pc;
@@ -135,6 +151,45 @@ ParsedCommand CommandBus::parse(const std::string& line) {
             const std::string mode = takeToken(mode_rest, &extra);
             if (!mode.empty() && mode != "video" && mode != "window") return pc;
             pc.str = fmt + "|" + mode;
+        }
+        // 播放列表命令参数语义（媒体层闭环）：
+        //   add/insert: str = "url[|title]"（insert 首参为下标）；原文保留空格。
+        //   remove/play: arg = 下标（整数）。shuffle: arg = 种子（0=按时间）。
+        //   repeat: 无参 arg=-1（循环切换）；off/list/one → 0/1/2。
+        //   save: 无参 str 为空（默认 ~/.mnp_media_list）；load: str 必填。
+        if (e.type == ParsedCommand::Type::PLAYLIST_INSERT) {
+            std::string url_rest;
+            const std::string idx_tok = takeToken(rest, &url_rest);
+            double idx = 0.0;
+            if (!parseDouble(idx_tok, &idx) || idx < 0.0 || idx > 1000000.0 ||
+                idx != std::floor(idx)) return pc;
+            pc.arg = idx;
+            pc.str = trim(url_rest);
+            if (pc.str.empty()) return pc;
+        } else if (e.type == ParsedCommand::Type::PLAYLIST_REMOVE ||
+                   e.type == ParsedCommand::Type::PLAYLIST_PLAY) {
+            if (pc.arg < 0.0 || pc.arg > 1000000.0 || pc.arg != std::floor(pc.arg)) return pc;
+        } else if (e.type == ParsedCommand::Type::PLAYLIST_SHUFFLE) {
+            if (!rest.empty()) {
+                double seed = 0.0;
+                if (!parseDouble(trim(rest), &seed) || seed < 0.0 ||
+                    seed > 4294967295.0 || seed != std::floor(seed)) return pc;
+                pc.arg = seed;
+            }
+        } else if (e.type == ParsedCommand::Type::PLAYLIST_REPEAT) {
+            if (rest.empty()) {
+                pc.arg = -1.0;
+            } else {
+                const std::string m = trim(rest);
+                if (m == "off") pc.arg = 0.0;
+                else if (m == "list") pc.arg = 1.0;
+                else if (m == "one") pc.arg = 2.0;
+                else return pc;
+            }
+        } else if (e.type == ParsedCommand::Type::PLAYLIST_SAVE && !rest.empty()) {
+            pc.str = trim(rest);
+        } else if (e.type == ParsedCommand::Type::CHAPTER_SEEK) {
+            if (pc.arg < 0.0 || pc.arg > 100000.0 || pc.arg != std::floor(pc.arg)) return pc;
         }
         pc.ok = true;
         return pc;

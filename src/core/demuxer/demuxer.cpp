@@ -690,6 +690,42 @@ double Demuxer::getBitRateMbps() const {
     return 0.0;
 }
 
+std::vector<MediaChapterView> Demuxer::getChapters() const {
+    // 章节是 AVFormatContext 的静态结构（open 后不再变化）：持锁快照拷贝，
+    // 量级通常 <100 条，开销可忽略。
+    std::lock_guard<std::mutex> lk(input_mu_);
+    std::vector<MediaChapterView> out;
+    if (!ready_ || !format_ctx_) return out;
+    out.reserve(format_ctx_->nb_chapters);
+    for (unsigned i = 0; i < format_ctx_->nb_chapters; ++i) {
+        const AVChapter* ch = format_ctx_->chapters[i];
+        if (!ch) continue;
+        MediaChapterView c;
+        c.start = (double)ch->start * av_q2d(ch->time_base);
+        c.end = (double)ch->end * av_q2d(ch->time_base);
+        if (const AVDictionaryEntry* t =
+                av_dict_get(ch->metadata, "title", nullptr, 0)) {
+            c.title = t->value;
+        }
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::vector<std::pair<std::string, std::string>> Demuxer::getMetadata() const {
+    std::lock_guard<std::mutex> lk(input_mu_);
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!ready_ || !format_ctx_) return out;
+    // av_dict_get(key="") + AV_DICT_IGNORE_SUFFIX 遍历全部键值（兼容 5.1，
+    // av_dict_iterate 是 5.4+ 新 API，不能用）。
+    const AVDictionaryEntry* e = nullptr;
+    while ((e = av_dict_get(format_ctx_->metadata, "", e,
+                            AV_DICT_IGNORE_SUFFIX)) != nullptr) {
+        out.emplace_back(e->key, e->value);
+    }
+    return out;
+}
+
 Demuxer::SessionView Demuxer::lockSession() const {
     std::lock_guard<std::mutex> lk(input_mu_);
     SessionView v;
