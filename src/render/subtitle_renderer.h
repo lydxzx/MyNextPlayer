@@ -113,6 +113,11 @@ public:
     // 【字幕缩放收敛】字号缩放按字幕轨道样式覆盖（subtitle.font_scale）实现，
     // 不再暴露渲染器级 setFontScale（见 applyStyleOverrides）。
 
+    // 运行时样式覆盖（IPC/命令总线），优先级高于 env/config；
+    // key ∈ font|font_scale|color|outline；value 为空或 "reset" 清除该项回落默认。
+    // 值变化时若已有激活外挂字幕轨，会在锁外重建轨道以重新应用样式。
+    bool setRuntimeStyle(const std::string& key, const std::string& value);
+
     // 外挂多字幕：addSubtitleFile 仅注册（不激活）；loadSubtitleFile
     // 注册并激活；nextSubtitleTrack 循环切换（T 键，OSD 显示文件名）
     bool addSubtitleFile(const std::string& filepath);
@@ -285,6 +290,15 @@ private:
 
     // 字幕延迟（秒）：正=字幕延后，负=提前（z/x 键 ±0.5s）
     double subtitle_delay_ = 0.0;
+
+    // 运行时样式覆盖（受 sub_mu_ 保护；负倍率/空串表示未覆盖）
+    struct RuntimeSubtitleStyle {
+        std::string font;
+        std::string color;
+        double font_scale = -1.0;
+        double outline = -1.0;
+    };
+    RuntimeSubtitleStyle runtime_style_;
 
     // 外挂多字幕文件列表与当前激活项
     std::vector<std::string> subtitle_files_;

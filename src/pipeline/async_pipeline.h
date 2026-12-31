@@ -387,6 +387,7 @@ public:
     bool playlistRemove(int index) override;
     bool playlistClear() override;
     bool playlistShuffle(unsigned seed) override;
+    bool playlistSort() override;
     bool playlistSetRepeat(int mode) override;
     bool playlistSave(const std::string& path) override;
     bool playlistLoad(const std::string& path) override;
@@ -399,6 +400,7 @@ public:
         std::function<bool(int)> remove;
         std::function<bool()> clear;
         std::function<bool(unsigned)> shuffle;
+        std::function<bool()> sort;
         std::function<bool(int)> set_repeat;
         std::function<bool(const std::string&)> save;
         std::function<bool(const std::string&)> load;
@@ -414,6 +416,10 @@ public:
     std::string mediaMetaJson() override;
     std::string streamsJson() override;
     void adjustSubtitleDelay(double delta);   // 字幕延迟 ±0.5s
+    void setSubtitleDelay(double sec) override;
+    double getSubtitleDelay() const override;
+    bool setSubtitleStyle(const std::string& key,
+                          const std::string& value) override;
     void setAudioDelay(double sec) override;
     void adjustAudioDelay(double delta) override;
     double getAudioDelay() const override;

@@ -1356,6 +1356,9 @@ int main(int argc, char* argv[]) {
                         seed != 0 ? seed : (unsigned)std::time(nullptr);
                     return mnp_media_shuffle(media_list, s) == MNP_MEDIA_OK;
                 };
+                pops.sort = [media_list]() -> bool {
+                    return mnp_media_sort(media_list) == MNP_MEDIA_OK;
+                };
                 pops.set_repeat = [media_list](int mode) -> bool {
                     if (mode < -1 || mode > 2) return false;
                     int m = mode;
@@ -1505,7 +1508,7 @@ int main(int argc, char* argv[]) {
         consecutive_load_failures = 0;
 
         // 字幕（多外挂）：--subtitle 可重复指定；否则按视频文件名
-        // 自动探测全部候选（同基名 .srt/.ass/.ssa/.sub）。
+        // 自动探测全部候选（同基名 .srt/.ass/.ssa/.sub/.vtt）。
         // 第一个加载并激活，其余注册待切换（T 键循环）。
         std::vector<std::string> subtitle_files = forced_subtitles;
         if (subtitle_files.empty()) {

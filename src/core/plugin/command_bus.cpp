@@ -75,6 +75,12 @@ ParsedCommand CommandBus::parse(const std::string& line) {
         {"audio_track_set", ParsedCommand::Type::AUDIO_TRACK_SET, true },
         {"audio_delay",     ParsedCommand::Type::AUDIO_DELAY,     true },
         {"audio_delay_by",  ParsedCommand::Type::AUDIO_DELAY_BY,  true },
+        {"sub_delay",       ParsedCommand::Type::SUB_DELAY,       true },
+        {"sub_delay_by",    ParsedCommand::Type::SUB_DELAY_BY,    true },
+        {"sub_scale",       ParsedCommand::Type::SUB_SCALE,       true },
+        {"sub_outline",     ParsedCommand::Type::SUB_OUTLINE,     true },
+        {"sub_color",       ParsedCommand::Type::SUB_COLOR,       true },
+        {"sub_font",        ParsedCommand::Type::SUB_FONT,        true },
         {"frame_step",  ParsedCommand::Type::FRAME_STEP,  false},
         {"ab_loop",     ParsedCommand::Type::AB_LOOP,     false},
         {"next",        ParsedCommand::Type::NEXT,        false},
@@ -97,6 +103,7 @@ ParsedCommand CommandBus::parse(const std::string& line) {
         {"playlist_play",      ParsedCommand::Type::PLAYLIST_PLAY,     true },
         {"playlist_clear",     ParsedCommand::Type::PLAYLIST_CLEAR,    false},
         {"playlist_shuffle",   ParsedCommand::Type::PLAYLIST_SHUFFLE,  false},
+        {"playlist_sort",      ParsedCommand::Type::PLAYLIST_SORT,     false},
         {"playlist_repeat",    ParsedCommand::Type::PLAYLIST_REPEAT,   false},
         {"playlist_save",      ParsedCommand::Type::PLAYLIST_SAVE,     false},
         {"playlist_load",      ParsedCommand::Type::PLAYLIST_LOAD,     true },
@@ -114,7 +121,11 @@ ParsedCommand CommandBus::parse(const std::string& line) {
                 e.type == ParsedCommand::Type::LOADFILE ||
                 e.type == ParsedCommand::Type::PLAYLIST_ADD ||
                 e.type == ParsedCommand::Type::PLAYLIST_LOAD ||
-                e.type == ParsedCommand::Type::PLAYLIST_INSERT) {
+                e.type == ParsedCommand::Type::PLAYLIST_INSERT ||
+                e.type == ParsedCommand::Type::SUB_SCALE ||
+                e.type == ParsedCommand::Type::SUB_OUTLINE ||
+                e.type == ParsedCommand::Type::SUB_COLOR ||
+                e.type == ParsedCommand::Type::SUB_FONT) {
                 // 这几条的参数是**原文**（文本/设备名/文件路径可能含空格与 `{}:` 等符号），
                 // 不能走数字解析；空参数一律拒。设备名与路径要精确匹配 ⇒ 去尾空白。
                 if (rest.empty()) return pc;
@@ -139,8 +150,44 @@ ParsedCommand CommandBus::parse(const std::string& line) {
             if (pc.arg < min_idx || pc.arg > 10000.0 ||
                 pc.arg != std::floor(pc.arg)) return pc;
         } else if (e.type == ParsedCommand::Type::AUDIO_DELAY ||
-                   e.type == ParsedCommand::Type::AUDIO_DELAY_BY) {
+                   e.type == ParsedCommand::Type::AUDIO_DELAY_BY ||
+                   e.type == ParsedCommand::Type::SUB_DELAY ||
+                   e.type == ParsedCommand::Type::SUB_DELAY_BY) {
             if (pc.arg < -10.0 || pc.arg > 10.0) return pc;
+        } else if (e.type == ParsedCommand::Type::SUB_SCALE ||
+                   e.type == ParsedCommand::Type::SUB_OUTLINE) {
+            // 支持 reset/default 回落 env/config；其余在解析层完成范围校验。
+            if (pc.str == "reset" || pc.str == "default") {
+                pc.str.clear();
+            } else {
+                if (!parseDouble(pc.str, &pc.arg)) return pc;
+                if (e.type == ParsedCommand::Type::SUB_SCALE &&
+                    (pc.arg < 0.1 || pc.arg > 5.0)) return pc;
+                if (e.type == ParsedCommand::Type::SUB_OUTLINE &&
+                    (pc.arg < 0.0 || pc.arg > 10.0)) return pc;
+            }
+        } else if (e.type == ParsedCommand::Type::SUB_COLOR) {
+            auto isHex = [](const std::string& s) {
+                for (char c : s) {
+                    if (!std::isxdigit((unsigned char)c)) return false;
+                }
+                return true;
+            };
+            if (pc.str == "reset" || pc.str == "default") {
+                pc.str.clear();
+            } else if (!((pc.str.size() == 6 && isHex(pc.str)) ||
+                         (pc.str.size() >= 8 && pc.str.size() <= 10 &&
+                          pc.str[0] == '&' && (pc.str[1] == 'H' || pc.str[1] == 'h') &&
+                          (pc.str.size() - 2 == 6 || pc.str.size() - 2 == 8) &&
+                          isHex(pc.str.substr(2))))) {
+                return pc;
+            }
+        } else if (e.type == ParsedCommand::Type::SUB_FONT) {
+            if (pc.str == "reset" || pc.str == "default") {
+                pc.str.clear();
+            } else if (pc.str.empty() || pc.str.size() > 256) {
+                return pc;
+            }
         }
         // screenshot 可选参数："[png|jpg|ppm] [video|window]"
         // 存进 pc.str 供执行层解析；无参时保持空串（读配置/环境默认）。
@@ -176,6 +223,10 @@ ParsedCommand CommandBus::parse(const std::string& line) {
                     seed > 4294967295.0 || seed != std::floor(seed)) return pc;
                 pc.arg = seed;
             }
+        } else if (e.type == ParsedCommand::Type::PLAYLIST_SORT) {
+            // 当前媒体层按 URL 升序；允许显式 "url" 便于未来扩展时保持协议兼容。
+            const std::string m = trim(rest);
+            if (!m.empty() && m != "url") return pc;
         } else if (e.type == ParsedCommand::Type::PLAYLIST_REPEAT) {
             if (rest.empty()) {
                 pc.arg = -1.0;

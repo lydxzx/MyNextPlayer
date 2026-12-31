@@ -893,8 +893,8 @@ void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
         return std::string();
     };
 
-    const std::string font = envOrCfgStr("MNP_SUB_FONT", "subtitle.font");
-    const std::string color = envOrCfgStr("MNP_SUB_COLOR", "subtitle.color");
+    std::string font = envOrCfgStr("MNP_SUB_FONT", "subtitle.font");
+    std::string color = envOrCfgStr("MNP_SUB_COLOR", "subtitle.color");
     // 【字幕缩放收敛】规范键 = subtitle.font_scale（字号级，与 mpv 的字号倍率 /
     // VLC 的 --sub-text-scale 同语义：只放大文字，不连带缩放版式边距）。
     // 旧的 subtitle_scale 曾走 libass 渲染器级 ass_set_font_scale（会把边距/描边
@@ -973,6 +973,18 @@ void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
         }
     }
 
+    // 运行时覆盖（IPC/命令总线）优先于 env/config；已在 setRuntimeStyle 校验过范围。
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        if (!runtime_style_.font.empty()) font = runtime_style_.font;
+        if (!runtime_style_.color.empty()) color = runtime_style_.color;
+        if (runtime_style_.font_scale > 0.0) font_scale = runtime_style_.font_scale;
+        if (runtime_style_.outline >= 0.0) {
+            outline = runtime_style_.outline;
+            has_outline = true;
+        }
+    }
+
     uint32_t color_ass = 0;
     const bool has_font = !font.empty();
     const bool has_color = !color.empty() && parseSubtitleColor(color, color_ass);
@@ -1015,6 +1027,66 @@ void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
     if (has_outline && n > 0 && n < (int)sizeof(line))
         n += snprintf(line + n, sizeof(line) - (size_t)n, " outline=%f", outline);
     if (n > 0) MNP_LOGI_ERR("Subtitle", "%s", line);
+}
+
+// 运行时样式覆盖：值非法直接拒绝（保持旧样式不变）；空串/"reset" 清除该项覆盖。
+bool SubtitleRenderer::setRuntimeStyle(const std::string& key,
+                                       const std::string& value) {
+    const std::string v = (value == "reset") ? std::string() : value;
+    bool changed = false;
+    size_t active_index = 0;
+    bool has_active = false;
+    bool was_visible = true;
+
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        if (key == "font") {
+            if (v.size() > 256) return false;
+            if (runtime_style_.font != v) {
+                runtime_style_.font = v;
+                changed = true;
+            }
+        } else if (key == "color") {
+            if (!v.empty()) {
+                uint32_t c = 0;
+                if (!parseSubtitleColor(v, c)) return false;
+            }
+            if (runtime_style_.color != v) {
+                runtime_style_.color = v;
+                changed = true;
+            }
+        } else if (key == "font_scale" || key == "outline") {
+            double d = -1.0;
+            if (!v.empty()) {
+                char* end = nullptr;
+                d = std::strtod(v.c_str(), &end);
+                if (end == v.c_str() || *end != '\0' || !std::isfinite(d)) return false;
+                if (key == "font_scale" && (d < 0.1 || d > 5.0)) return false;
+                if (key == "outline" && (d < 0.0 || d > 10.0)) return false;
+            }
+            double& field = (key == "font_scale") ? runtime_style_.font_scale
+                                                  : runtime_style_.outline;
+            if (field != d) {
+                field = d;
+                changed = true;
+            }
+        } else {
+            return false;
+        }
+        if (changed && subtitle_active_valid_) {
+            active_index = subtitle_active_;
+            was_visible = subtitles_visible_;
+            has_active = true;
+        }
+    }
+
+    // 锁外重建激活轨道：避免对已乘过 font_scale 的旧样式二次累乘，
+    // 同时复用 activateSubtitleFile 的读盘/转码/请求代号作废机制。
+    if (has_active) {
+        activateSubtitleFile(active_index);
+        if (!was_visible) setSubtitlesVisible(false);
+    }
+    return true;
 }
 
 // 激活指定索引的外挂字幕（重建 ASS 轨道）

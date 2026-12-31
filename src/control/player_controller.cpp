@@ -818,6 +818,33 @@ bool PlayerController::executeCommand(const ParsedCommand& pc) {
         case ParsedCommand::Type::AUDIO_DELAY_BY:
             pipeline_->adjustAudioDelay(pc.arg);
             return true;
+        case ParsedCommand::Type::SUB_DELAY:
+            pipeline_->setSubtitleDelay(pc.arg);
+            return true;
+        case ParsedCommand::Type::SUB_DELAY_BY:
+            pipeline_->adjustSubtitleDelay(pc.arg);
+            return true;
+        case ParsedCommand::Type::SUB_SCALE:
+        case ParsedCommand::Type::SUB_OUTLINE:
+        case ParsedCommand::Type::SUB_COLOR:
+        case ParsedCommand::Type::SUB_FONT: {
+            const char* key = nullptr;
+            const char* label = nullptr;
+            switch (pc.type) {
+                case ParsedCommand::Type::SUB_SCALE:   key = "font_scale"; label = "字幕字号"; break;
+                case ParsedCommand::Type::SUB_OUTLINE: key = "outline";    label = "字幕描边"; break;
+                case ParsedCommand::Type::SUB_COLOR:   key = "color";      label = "字幕颜色"; break;
+                default:                               key = "font";       label = "字幕字体"; break;
+            }
+            if (!pipeline_->setSubtitleStyle(key, pc.str)) {
+                showOsd("字幕样式设置失败", 1500, 1);
+                return false;
+            }
+            showOsd(pc.str.empty() ? (std::string(label) + ": 默认")
+                                   : (std::string(label) + ": " + pc.str),
+                    1500, 1);
+            return true;
+        }
         case ParsedCommand::Type::FRAME_STEP: return executeAction(KeyAction::FRAME_STEP);
         case ParsedCommand::Type::AB_LOOP:    return executeAction(KeyAction::AB_LOOP);
         case ParsedCommand::Type::NEXT:       return executeAction(KeyAction::ITEM_NEXT);
@@ -893,6 +920,13 @@ bool PlayerController::executeCommand(const ParsedCommand& pc) {
                 return false;
             }
             showOsd("列表已随机", 1500, 1);
+            return true;
+        case ParsedCommand::Type::PLAYLIST_SORT:
+            if (!pipeline_->playlistSort()) {
+                showOsd("排序失败", 1500, 1);
+                return false;
+            }
+            showOsd("列表已按路径排序", 1500, 1);
             return true;
         case ParsedCommand::Type::PLAYLIST_REPEAT: {
             static const char* names[] = {"循环: 关", "循环: 列表", "循环: 单曲"};
@@ -1000,6 +1034,11 @@ std::string PlayerController::queryState(const std::string& key) {
     if (key == "audio_delay") {
         char buf[32];
         snprintf(buf, sizeof(buf), "%.3f", pipeline_->getAudioDelay());
+        return std::string(buf);
+    }
+    if (key == "sub_delay") {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", pipeline_->getSubtitleDelay());
         return std::string(buf);
     }
     // 音轨/外挂字幕清单（按索引选轨命令的配套查询；单行 JSON）

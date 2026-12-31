@@ -23,12 +23,19 @@ struct ParsedCommand {
         AUDIO_TRACK_SET,   // arg = 音轨下标（0..n-1）
         AUDIO_DELAY,       // arg = 音频延迟绝对秒（-10..10；正=音频延后）
         AUDIO_DELAY_BY,    // arg = 音频延迟相对增量（-10..10）
+        SUB_DELAY,         // arg = 字幕延迟绝对秒（-10..10；正=字幕延后）
+        SUB_DELAY_BY,      // arg = 字幕延迟相对增量（-10..10）
+        SUB_SCALE,         // str = 字号倍率 0.1..5.0，空 = 回落 env/config
+        SUB_OUTLINE,       // str = 描边 0..10，空 = 回落 env/config
+        SUB_COLOR,         // str = "RRGGBB" / "&HAABBGGRR"，空 = 回落默认
+        SUB_FONT,          // str = 字体名，空 = 回落默认
         PLAYLIST_ADD,      // str = "url[|title]"（追加）
         PLAYLIST_INSERT,   // arg = 下标；str = "url[|title]"（插入）
         PLAYLIST_REMOVE,   // arg = 下标（移除）
         PLAYLIST_PLAY,     // arg = 下标（切到该项并播放）
         PLAYLIST_CLEAR,    // 清空
         PLAYLIST_SHUFFLE,  // arg = 随机种子（0=按时间）
+        PLAYLIST_SORT,     // 按 URL 升序排序（保留当前项指向）
         PLAYLIST_REPEAT,   // arg = -1 循环切换 / 0 off / 1 list / 2 one
         PLAYLIST_SAVE,     // str = 路径（空 = 默认 ~/.mnp_media_list）
         PLAYLIST_LOAD,     // str = 路径（清空现有列表后载入）

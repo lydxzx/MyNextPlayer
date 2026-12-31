@@ -1253,6 +1253,9 @@ bool AsyncPipeline::playlistClear() {
 bool AsyncPipeline::playlistShuffle(unsigned seed) {
     return playlist_ops_.shuffle ? playlist_ops_.shuffle(seed) : false;
 }
+bool AsyncPipeline::playlistSort() {
+    return playlist_ops_.sort ? playlist_ops_.sort() : false;
+}
 bool AsyncPipeline::playlistSetRepeat(int mode) {
     return playlist_ops_.set_repeat ? playlist_ops_.set_repeat(mode) : false;
 }
@@ -1359,6 +1362,21 @@ bool AsyncPipeline::switchAudioTrack(int index) {
     return true;
 }
 
+void AsyncPipeline::setSubtitleDelay(double sec) {
+    if (!std::isfinite(sec)) return;
+    double d = sec;
+    if (d < -10.0) d = -10.0;
+    if (d > 10.0) d = 10.0;
+    subtitle_renderer_.setSubtitleDelay(d);
+    char buf[48];
+    snprintf(buf, sizeof(buf), "字幕延迟: %+.2fs", d);
+    showOsd(buf, 1500, 1);
+}
+
+double AsyncPipeline::getSubtitleDelay() const {
+    return subtitle_renderer_.getSubtitleDelay();
+}
+
 void AsyncPipeline::adjustSubtitleDelay(double delta) {
     // 字幕延迟 ±：正=延后（x），负=提前（z），范围 [-10, 10]s
     double d = subtitle_renderer_.getSubtitleDelay() + delta;
@@ -1368,6 +1386,11 @@ void AsyncPipeline::adjustSubtitleDelay(double delta) {
     char buf[48];
     snprintf(buf, sizeof(buf), "字幕延迟: %+.1fs", d);
     showOsd(buf, 1500, 1);
+}
+
+bool AsyncPipeline::setSubtitleStyle(const std::string& key,
+                                     const std::string& value) {
+    return subtitle_renderer_.setRuntimeStyle(key, value);
 }
 
 void AsyncPipeline::setAudioDelay(double sec) {

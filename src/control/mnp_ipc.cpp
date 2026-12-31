@@ -408,6 +408,30 @@ std::string IpcServer::handleLine(const std::string& line) {
         if (sp == std::string::npos) return "ERR arg";
         std::string key = line.substr(4, sp - 4);
         std::string val = line.substr(sp + 1);
+        // 播放参数属性写入（白名单 → 命令总线执行，与 mpv set_property 对齐）。
+        // 必须走命令总线而非 set_state：后者只写状态缓存，会伪造 pos/volume 等快照。
+        struct PropCmd { const char* prop; const char* cmd; bool allow_reset; };
+        static const PropCmd kProps[] = {
+            {"audio-delay", "audio_delay", false},
+            {"sub-delay",   "sub_delay",   false},
+            {"sub-scale",   "sub_scale",   true},
+            {"sub-outline", "sub_outline", true},
+            {"sub-color",   "sub_color",   true},
+            {"sub-font",    "sub_font",    true},
+            {"volume",      "volume",      false},
+            {"speed",       "speed",       false},
+        };
+        for (const auto& p : kProps) {
+            if (key != p.prop) continue;
+            if (val.empty() || val.size() > 256) return "ERR arg";
+            for (unsigned char ch : val) {
+                if (ch < 0x20 || ch == 0x7f) return "ERR arg";
+            }
+            if (!p.allow_reset && (val == "reset" || val == "default")) return "ERR arg";
+            const std::string cmd = std::string(p.cmd) + " " + val;
+            const int rc = mnp_ctl_command(mnp_ctl_default(), cmd.c_str());
+            return rc == 0 ? "OK" : (rc == -3 ? "ERR full" : "ERR arg");
+        }
         // 内核状态快照字段只允许宿主本地写入；外部 IPC 客户端写这些键会伪造
         // 无 provider 回退时的 pos/dur/volume 等状态。自定义键仍按原协议开放。
         if (jishi::control::isReservedStateKey(key.c_str())) {

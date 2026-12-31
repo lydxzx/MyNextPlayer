@@ -108,6 +108,15 @@ public:
     virtual std::string getAudioTrackName(int index) const { (void)index; return std::string(); }
     virtual bool switchAudioTrack(int index) { (void)index; return false; }
     virtual void adjustSubtitleDelay(double delta) { (void)delta; }
+    // 字幕延迟绝对值与查询（秒）；IPC/命令总线与键位共用同一状态。
+    virtual void setSubtitleDelay(double sec) { (void)sec; }
+    virtual double getSubtitleDelay() const { return 0.0; }
+    // 运行时字幕样式覆盖：key ∈ font|font_scale|color|outline；
+    // value 为空或 "reset" 清除该项覆盖、回落 env/config 默认。
+    virtual bool setSubtitleStyle(const std::string& key,
+                                  const std::string& value) {
+        (void)key; (void)value; return false;
+    }
     // 音频延迟补偿（秒；正值=音频延后于视频，负值=音频提前；默认 0）。
     virtual void setAudioDelay(double sec) { (void)sec; }
     virtual void adjustAudioDelay(double delta) { (void)delta; }
@@ -139,6 +148,7 @@ public:
     virtual bool playlistRemove(int index) { (void)index; return false; }
     virtual bool playlistClear() { return false; }
     virtual bool playlistShuffle(unsigned seed) { (void)seed; return false; }
+    virtual bool playlistSort() { return false; }
     // mode: -1=循环切换 0=off 1=list 2=one
     virtual bool playlistSetRepeat(int mode) { (void)mode; return false; }
     virtual bool playlistSave(const std::string& path) { (void)path; return false; }
