@@ -878,6 +878,113 @@ std::string vttToSrtText(const std::string& vtt) {
     return out;
 }
 
+// MicroDVD（.sub，`{起始帧}{结束帧}文本`）→ SRT 文本。
+// 帧号按 fps 换算毫秒；`|` 转换行；`{Y:b|i|u}` 开、`{y:b|i|u}` 关映射为
+// <b>/<i>/<u>（交给 srtToAssText 的统一清洗），其余 {..} 指令丢弃。
+std::string microdvdToSrtText(const std::string& text, double fps) {
+    if (!(fps > 0.0) || !std::isfinite(fps) || fps > 240.0) fps = 25.0;
+    auto frameToMs = [fps](long long frame) -> long long {
+        if (frame < 0) frame = 0;
+        return static_cast<long long>(std::llround(frame * 1000.0 / fps));
+    };
+    struct Cue {
+        long long start = 0;
+        long long end = 0;
+        std::string body;
+    };
+    std::vector<Cue> cues;
+    std::istringstream ss(text);
+    std::string line;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t b = line.find_first_not_of(" \t");
+        if (b == std::string::npos) continue;
+        if (line[b] != '{') continue;
+        const size_t e1 = line.find('}', b + 1);
+        if (e1 == std::string::npos || e1 == b + 1) continue;
+        const std::string sf = line.substr(b + 1, e1 - (b + 1));
+        bool digits = true;
+        for (char c : sf) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) { digits = false; break; }
+        }
+        if (!digits) continue;
+        if (e1 + 1 >= line.size() || line[e1 + 1] != '{') continue;
+        const size_t e2 = line.find('}', e1 + 2);
+        if (e2 == std::string::npos) continue;
+        const std::string ef = line.substr(e1 + 2, e2 - (e1 + 2));
+        bool end_digits = true;
+        for (char c : ef) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) { end_digits = false; break; }
+        }
+        if (!ef.empty() && !end_digits) continue;
+        const long long f1 = std::strtoll(sf.c_str(), nullptr, 10);
+        const long long f2 = ef.empty()
+                                 ? (f1 + static_cast<long long>(std::lround(fps * 2.0)))
+                                 : std::strtoll(ef.c_str(), nullptr, 10);
+        const long long start_ms = frameToMs(f1);
+        long long end_ms = frameToMs(f2);
+        if (end_ms <= start_ms) end_ms = start_ms + 1000;
+
+        std::string styled;
+        bool b_on = false, i_on = false, u_on = false;
+        const std::string raw = line.substr(e2 + 1);
+        for (size_t i = 0; i < raw.size();) {
+            if (raw[i] == '{') {
+                const size_t close = raw.find('}', i + 1);
+                if (close != std::string::npos) {
+                    const std::string tag = raw.substr(i + 1, close - i - 1);
+                    if (tag.size() >= 3 && (tag[0] == 'Y' || tag[0] == 'y') &&
+                        tag[1] == ':') {
+                        const bool on = (tag[0] == 'Y');
+                        const char ch = static_cast<char>(
+                            std::tolower(static_cast<unsigned char>(tag[2])));
+                        if (ch == 'b' || ch == 'i' || ch == 'u') {
+                            bool& flag = (ch == 'b') ? b_on
+                                                      : (ch == 'i') ? i_on : u_on;
+                            if (flag != on) {
+                                flag = on;
+                                if (on) styled += std::string("<") + ch + ">";
+                                else styled += std::string("</") + ch + ">";
+                            }
+                        }
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+            styled.push_back(raw[i]);
+            ++i;
+        }
+        if (u_on) styled += "</u>";
+        if (i_on) styled += "</i>";
+        if (b_on) styled += "</b>";
+
+        std::string body;
+        std::string seg;
+        for (char c : styled) {
+            if (c == '|') {
+                const std::string t = trimLine(seg);
+                if (!t.empty()) body += (body.empty() ? "" : "\n") + t;
+                seg.clear();
+            } else {
+                seg.push_back(c);
+            }
+        }
+        const std::string tail = trimLine(seg);
+        if (!tail.empty()) body += (body.empty() ? "" : "\n") + tail;
+        if (body.empty()) continue;
+        cues.push_back({start_ms, end_ms, std::move(body)});
+    }
+    if (cues.empty()) return std::string();
+    std::string srt;
+    srt.reserve(cues.size() * 64);
+    for (size_t i = 0; i < cues.size(); ++i) {
+        srt += std::to_string(i + 1) + "\n" + vttMsToSrtTime(cues[i].start) + " --> " +
+               vttMsToSrtTime(cues[i].end) + "\n" + cues[i].body + "\n\n";
+    }
+    return srt;
+}
+
 // 字幕样式覆盖（成员；env 优先，config 兜底——对齐 频谱接线模式）
 void SubtitleRenderer::applyStyleOverrides(ASS_Track* track) {
     if (!track || track->n_styles <= 0) return;
@@ -1151,10 +1258,43 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
             }
         }
     }
+    // MicroDVD（.sub）：首个非空行须形如 `{帧号}{帧号或空}`；二进制 VobSub
+    // （MPEG-PS）不会命中，仍按原路径尝试文本解析（失败由调用方兜底）。
+    bool looks_microdvd = false;
+    {
+        std::istringstream ss(content);
+        std::string l;
+        while (std::getline(ss, l)) {
+            if (!l.empty() && l.back() == '\r') l.pop_back();
+            const size_t b = l.find_first_not_of(" \t");
+            if (b == std::string::npos) continue;
+            if (l[b] == '{') {
+                const size_t e1 = l.find('}', b + 1);
+                if (e1 != std::string::npos && e1 > b + 1) {
+                    bool ok = true;
+                    for (size_t i = b + 1; i < e1; ++i) {
+                        if (!std::isdigit((unsigned char)l[i])) { ok = false; break; }
+                    }
+                    looks_microdvd = ok;
+                }
+            }
+            break;
+        }
+    }
     std::string converted;
     if (content.rfind("WEBVTT", 0) == 0) {
         // WebVTT：先归一成 SRT 再走同一条 srtToAss 转换（内联标签由其清洗）
         converted = srtToAssText(vttToSrtText(content));
+    } else if (looks_microdvd) {
+        // 帧率优先级：配置 subtitle.fps（>0）> 视频帧率（pipeline 注入）> 25fps
+        double fps = video_fps_;
+        auto& cfg = jishi::config::ConfigManager::getInstance();
+        if (cfg.isLoaded()) {
+            const double cf = cfg.getDouble("subtitle.fps", 0.0);
+            if (cf > 0.0 && cf <= 240.0) fps = cf;
+        }
+        const std::string srt = microdvdToSrtText(content, fps);
+        if (!srt.empty()) converted = srtToAssText(srt);
     } else if (!looks_ass) {
         converted = srtToAssText(content);
     }

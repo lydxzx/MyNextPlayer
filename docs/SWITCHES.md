@@ -106,7 +106,7 @@
 | `MNP_TELEMETRY` | `0` / `1`；默认 `0` | JSONL 遥测 |
 | `MNP_TELEMETRY_PATH` | 文件路径；默认 `$HOME/.jishi_player_telemetry.jsonl` | 遥测输出路径 |
 | `MNP_PLUGINS` | 插件路径（可多个） | 启动时加载插件；`--plugin` 追加 |
-| `MNP_INPUT_CONF` | 文件路径；默认 `~/.jishi_player_input.conf` | 键位绑定文件覆盖。行格式 `KEY command`：键名可带修饰前缀（`Ctrl+Left` / `Shift+Home` / `Alt+Q`，'+' 连接，修饰位须与事件精确匹配）；command 为动作名（如 `pause`）、任意命令总线命令（如 `seek_by 30` / `screenshot png video`）或 `;` 分隔的多命令链（按序执行）；同一键 last-wins 覆盖，动作与命令链互斥。外挂字幕自动探测扩展名含 `.vtt`（WebVTT 归一成 SRT 后复用同一转换路径） |
+| `MNP_INPUT_CONF` | 文件路径；默认 `~/.jishi_player_input.conf` | 键位绑定文件覆盖。行格式 `KEY command`：键名可带修饰前缀（`Ctrl+Left` / `Shift+Home` / `Alt+Q`，'+' 连接，修饰位须与事件精确匹配）；command 为动作名（如 `pause`）、任意命令总线命令（如 `seek_by 30` / `screenshot png video`）或 `;` 分隔的多命令链（按序执行）；同一键 last-wins 覆盖，动作与命令链互斥。**多键序列**：键侧用 `>` 连接多段（最多 4 段，如 `g>g seek 0`、`Ctrl+K>Ctrl+C pause`），前缀等待 1.2s 超时丢弃，序列前缀优先于同键单键绑定。**鼠标手势**：`GESTURE_UP/DOWN/LEFT/RIGHT command`（如 `GESTURE_RIGHT seek_by 10`）覆盖视频区右键拖动方向动作，未配置时内置默认（左右 ±10s，上下音量 ±5）。外挂字幕自动探测扩展名含 `.vtt`（WebVTT 归一成 SRT 后复用同一转换路径）、`.sub`（MicroDVD 文本转 SRT；与同名 `.idx` 共存时按 VobSub 处理）与 `.idx`（VobSub `.idx/.sub` 位图字幕） |
 | `MNP_OSD_ICON_FONT` | 字体文件路径 | 仅调试用：覆盖**内嵌**的 DejaVu Serif OSD 图标字体（默认只用二进制内嵌字节，不读盘；这是唯一允许的外部字体文件入口，且不参与兜底判断） |
 | `MNP_SUB_FONT` | 字体族名 | 字幕字体覆盖（配置 `subtitle.font` 的 env 优先） |
 | `MNP_SUB_COLOR` | 颜色值（如 `&H00FFFFFF`） | 字幕主色覆盖（配置 `subtitle.color`） |
@@ -228,9 +228,11 @@ Windows CMD 读中文先 `chcp 65001`，或直接看 `MNP_LOG_FILE`。
 `backend`、`volume`、`loop`、`audio-device`、`scale`、`sharpen`、
 `window-width`、`window-height`、`auto_resume`、`view_mode`、`speed`、
 `osd_duration`、`spectrum`、`subtitle.font`、`subtitle.color`、`subtitle.outline`、
-`subtitle.font_scale`、`screenshot.format`、`screenshot.subtitles`、
+`subtitle.font_scale`、`subtitle.language`、`subtitle.fps`、`screenshot.format`、`screenshot.subtitles`、
 `http_headers`、`http_referer`、`http_user_agent`、`history_0..9`。优先级通常是 **CLI > env > 配置**（具体键见
 `src/core/config/config.cpp` 与启动代码）。历史/续播文件独立在 `~/.mnp_media_history`。
+
+`subtitle.language`：内嵌位图字幕流（PGS/VobSub-dvdsub/DVB 等）的语言优先级列表，逗号/空格分隔（如 `zh,en` 或 `zh-Hans,en`，匹配规则同音轨语言匹配并支持地区子标签）；未配置用系统语言，无命中时 `disposition.default` 优先、最后回落第一个位图字幕流。`subtitle.fps`：MicroDVD（`.sub` 帧号字幕）时间换算帧率（0/缺省 = 用视频帧率，视频帧率未知时 25fps）。
 
 `subtitle_scale` 是已弃用的兼容别名（仅当 `subtitle.font_scale` 缺省时生效，命中告警），
 新配置请只写 `subtitle.font_scale`。

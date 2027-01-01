@@ -80,6 +80,13 @@ namespace jishi { namespace core {
         std::vector<jishi::control::StreamInfoView> getStreamInfos() const;
         // 查找第一个内嵌位图字幕流（PGS / dvdsub / dvb 等）；没有返回 -1
         int findBitmapSubtitleStream() const;
+        // 按首选语言列表（如 {"zh","en"}）选择内嵌位图字幕流：先按语言顺序匹配
+        // 容器 language 标签（lang_match.h 规则），无命中则 disposition.default
+        // 优先，最后回落第一个位图字幕流。列表为空时用系统语言。没有返回 -1。
+        int findPreferredBitmapSubtitleStream(
+            const std::vector<std::string>& preferred_langs) const;
+        // 视频流帧率（avg_frame_rate 优先，回落 av_guess_frame_rate）；无/非法返回 0
+        double getVideoFps() const;
 
         // 网络韧性：关闭当前输入（重连 reopen 前置；流索引复位）
         void close();

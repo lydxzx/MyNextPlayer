@@ -914,6 +914,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_controller_null_pipeline.cpp")
         src/subtitle/osd_manager.cpp)
     target_link_libraries(test_controller_null_pipeline ${MNP_SUBTITLE_DEPS})
 endif()
+# 多键序列与鼠标手势（PlayerController 状态机；engine）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_key_sequences.cpp")
+    mnp_add_test(test_key_sequences engine tests/test_key_sequences.cpp
+        src/subtitle/osd_manager.cpp)
+    target_link_libraries(test_key_sequences ${MNP_SUBTITLE_DEPS})
+endif()
 
 # 只读诊断指标状态键（renders/drops/sync_diff_ms/queue/fps/后端/耗时/JSON；engine 链 player_core）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_metrics_state.cpp")
@@ -1010,6 +1016,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bitmap_dvdsub_roundtrip.cpp")
     mnp_add_test(test_bitmap_dvdsub_roundtrip engine
         tests/test_bitmap_dvdsub_roundtrip.cpp)
+endif()
+# 外挂 VobSub（.idx/.sub）解码往返（engine 链 FFmpeg）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vobsub_file.cpp")
+    mnp_add_test(test_vobsub_file engine tests/test_vobsub_file.cpp)
 endif()
 
 # PluginManager 命令队列封顶（OBS-PLUGIN-CMDQUEUE；engine 链 player_core）

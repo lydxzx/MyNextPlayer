@@ -745,6 +745,76 @@ int Demuxer::findBitmapSubtitleStream() const {
     return -1;
 }
 
+double Demuxer::getVideoFps() const {
+    std::lock_guard<std::mutex> lk(input_mu_);
+    if (!ready_ || !format_ctx_) return 0.0;
+    for (unsigned i = 0; i < format_ctx_->nb_streams; ++i) {
+        const AVStream* st = format_ctx_->streams[i];
+        if (!st || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) continue;
+        AVRational fr = st->avg_frame_rate;
+        if (fr.den <= 0 || fr.num <= 0) {
+            fr = av_guess_frame_rate(format_ctx_, const_cast<AVStream*>(st), nullptr);
+        }
+        if (fr.den > 0 && fr.num > 0) {
+            const double fps = static_cast<double>(fr.num) / static_cast<double>(fr.den);
+            if (fps > 0.0 && fps <= 240.0) return fps;
+        }
+        return 0.0;
+    }
+    return 0.0;
+}
+
+// 首选语言列表单项与容器语言标签比较：支持 "zh" / "chi" / "zh-Hans" / "zh_CN"。
+static bool langMatchesPreferred(const std::string& pref, const char* raw_tag) {
+    return mnp_demux::langPrefMatches(pref, raw_tag);
+}
+
+int Demuxer::findPreferredBitmapSubtitleStream(
+    const std::vector<std::string>& preferred_langs) const {
+    std::lock_guard<std::mutex> lk(input_mu_);
+    if (!ready_ || !format_ctx_) return -1;
+    auto is_bitmap_sub = [](const AVStream* st) {
+        if (!st || st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) return false;
+        switch (st->codecpar->codec_id) {
+            case AV_CODEC_ID_HDMV_PGS_SUBTITLE:
+            case AV_CODEC_ID_DVD_SUBTITLE:
+            case AV_CODEC_ID_DVB_SUBTITLE:
+            case AV_CODEC_ID_XSUB:
+                return true;
+            default:
+                return false;
+        }
+    };
+    std::vector<std::string> prefs = preferred_langs;
+    if (prefs.empty()) {
+        const std::string sys = getSystemLanguageCode();
+        if (!sys.empty()) prefs.push_back(sys);
+    }
+    // 按首选语言顺序：第一个语言有命中即选（同语言多流取先出现的）
+    for (const auto& pref : prefs) {
+        for (unsigned i = 0; i < format_ctx_->nb_streams; ++i) {
+            const AVStream* st = format_ctx_->streams[i];
+            if (!is_bitmap_sub(st)) continue;
+            const AVDictionaryEntry* lang =
+                av_dict_get(st->metadata, "language", nullptr, 0);
+            if (langMatchesPreferred(pref, lang ? lang->value : nullptr)) {
+                return static_cast<int>(i);
+            }
+        }
+    }
+    // 无语言命中：disposition.default 优先，否则按流顺序第一个位图字幕流
+    int first = -1;
+    for (unsigned i = 0; i < format_ctx_->nb_streams; ++i) {
+        const AVStream* st = format_ctx_->streams[i];
+        if (!is_bitmap_sub(st)) continue;
+        if (first < 0) first = static_cast<int>(i);
+        if ((st->disposition & AV_DISPOSITION_DEFAULT) != 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return first;
+}
+
 std::vector<jishi::control::StreamInfoView> Demuxer::getStreamInfos() const {
     std::lock_guard<std::mutex> lk(input_mu_);
     std::vector<jishi::control::StreamInfoView> out;

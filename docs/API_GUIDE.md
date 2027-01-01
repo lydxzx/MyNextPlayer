@@ -258,6 +258,11 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `audio_track_set <下标>` | `0..n-1` | 按索引选择音轨；越界拒绝 |
 | `audio_delay <秒>` | `-10..10` | 设置音频相对视频的延迟；正值=音频延后于视频，负值=音频提前 |
 | `audio_delay_by <秒>` | `-10..10` | 在当前音频延迟上增减（如 `audio_delay_by 0.1`）；最终钳在 `[-10, 10]` |
+| `sub_delay <秒>` / `sub_delay_by <秒>` | `-10..10` | 字幕延迟绝对设置 / 相对增减；正值=字幕延后 |
+| `sub_scale <倍率\|reset>` | `0.1..5.0` 或 `reset` | 运行时字幕字号倍率；`reset` 回落 env/config 默认 |
+| `sub_outline <宽度\|reset>` | `0..10` 或 `reset` | 运行时字幕描边宽度；`reset` 回落默认 |
+| `sub_color <RRGGBB\|&HAABBGGRR\|reset>` | 颜色串或 `reset` | 运行时字幕主色；`reset` 回落默认 |
+| `sub_font <字体名\|reset>` | 字体名（≤256 字节）或 `reset` | 运行时字幕字体；`reset` 回落默认 |
 | `audio_device <名称>` | 设备名原文，可含空格 | 按名称选择音频输出设备；空参数拒绝 |
 | `audio_device_next` | 无 | 循环切换音频输出设备 |
 | `audio_device_default` | 无 | 恢复系统默认音频输出设备 |
@@ -272,6 +277,7 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `playlist_play <下标>` | 0..n-1 | 切到指定项并播放 |
 | `playlist_clear` | 无 | 清空播放列表 |
 | `playlist_shuffle [种子]` | 非负整数；缺省按时间 | 随机打乱列表 |
+| `playlist_sort [url]` | 无或 `url` | 按 URL 升序排序（保留当前项指向） |
 | `playlist_repeat [off\|list\|one]` | 缺省=循环切换 | 设置/切换循环模式 |
 | `playlist_save [路径]` | 缺省 `~/.mnp_media_list` | 保存列表 + 当前项 + 位置 |
 | `playlist_load <路径>` | 路径原文 | 清空现有列表后载入 |

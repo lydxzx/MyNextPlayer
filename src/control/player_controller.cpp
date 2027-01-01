@@ -497,6 +497,44 @@ bool PlayerController::handleInput(const jishi::platform::MnpEvent& event) {
 
     // 键盘事件处理
     if (event.type == MnpEventType::KeyDown) {
+        // 多键序列（input.conf `g>g seek 0`）：前缀等待、命中执行、失配回退
+        // 普通单键处理。序列前缀优先于同键的单键绑定（文档已注明）。
+        if (bindings_.seqCount() > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!key_seq_.empty() && now > key_seq_deadline_) {
+                key_seq_.clear();   // 超时丢弃未完成前缀
+            }
+            std::vector<unsigned> next = key_seq_;
+            next.push_back(KeyBindings::bindingIdFor(event.key, event.mods));
+            if (const KeyBindings::SeqBinding* sb = bindings_.seqFor(next)) {
+                key_seq_.clear();
+                if (sb->action != KeyAction::NONE) {
+                    if (executeAction(sb->action) &&
+                        (sb->action == KeyAction::SEEK_BACK ||
+                         sb->action == KeyAction::SEEK_FWD)) {
+                        seek_key_held_ = true;
+                        seek_key_ = event.key;
+                        seek_key_mods_ = event.mods;
+                    }
+                } else {
+                    for (const auto& seg : sb->chain) {
+                        const KeyAction seg_act = KeyBindings::parseCommand(seg);
+                        if (seg_act != KeyAction::NONE) {
+                            executeAction(seg_act);
+                        } else {
+                            executeCommandText(seg);
+                        }
+                    }
+                }
+                return false;
+            }
+            if (bindings_.isSeqPrefix(next)) {
+                key_seq_ = std::move(next);
+                key_seq_deadline_ = now + std::chrono::milliseconds(1200);
+                return false;
+            }
+            key_seq_.clear();   // 不匹配：丢弃前缀，按普通单键继续处理本次按键
+        }
         // 自定义键位优先（input.conf）；未绑定则落到下方默认键位
         {
             KeyAction act = bindings_.actionFor(event.key, event.mods);
@@ -729,6 +767,37 @@ bool PlayerController::executeCommandText(const std::string& cmd) {
         return false;
     }
     return executeCommand(pc);
+}
+
+bool PlayerController::executeGesture(const std::string& dir) {
+    std::string d = dir;
+    for (char& c : d) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    const KeyBindings::SeqBinding* gb = bindings_.gestureFor(d);
+    if (gb) {
+        if (gb->action != KeyAction::NONE) return executeAction(gb->action);
+        bool any = false;
+        for (const auto& seg : gb->chain) {
+            const KeyAction a = KeyBindings::parseCommand(seg);
+            if (a != KeyAction::NONE) any = executeAction(a) || any;
+            else any = executeCommandText(seg) || any;
+        }
+        return any;
+    }
+    if (d.empty()) return false;
+    if (d == "UP") {
+        setVolume(getVolume() + 5);
+        return true;
+    }
+    if (d == "DOWN") {
+        setVolume(getVolume() - 5);
+        return true;
+    }
+    if (!pipeline_) return false;
+    if (d == "LEFT") return executeCommandText("seek_by -10");
+    if (d == "RIGHT") return executeCommandText("seek_by 10");
+    return false;
 }
 
 bool PlayerController::executeCommand(const ParsedCommand& pc) {

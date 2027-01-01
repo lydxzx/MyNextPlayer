@@ -1254,7 +1254,8 @@ int main(int argc, char* argv[]) {
                     for (char& c : ext) c = (char)tolower((unsigned char)c);
                 }
                 const bool subtitle = (ext == "srt" || ext == "ass" ||
-                                       ext == "ssa" || ext == "vtt");
+                                       ext == "ssa" || ext == "vtt" ||
+                                       ext == "sub" || ext == "idx");
                 if (cur >= 0 && play_at >= 0 && !subtitle &&
                     mnp_media_set_current(media_list, play_at) == 0) {
                     nav_req.store(2);   // 2=已指定当前项，main 不再自动推进

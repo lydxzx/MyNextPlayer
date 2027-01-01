@@ -103,6 +103,57 @@ std::string toLower(std::string s) {
     return s;
 }
 
+// 命令侧解析：单动作 / 命令链（';' 分隔）或带参数的单条命令。
+// 成功返回 true；act 非 NONE 时表示单动作绑定，否则 chain 为待执行命令段。
+bool parseBindingRest(const std::string& rest, KeyAction* out_act,
+                      std::vector<std::string>* out_chain) {
+    *out_act = KeyAction::NONE;
+    out_chain->clear();
+    const bool is_chain = rest.find(';') != std::string::npos;
+    if (!is_chain) {
+        *out_act = KeyBindings::parseCommand(rest);
+        if (*out_act != KeyAction::NONE) return true;
+    }
+    if (is_chain) {
+        std::stringstream ss(rest);
+        std::string seg;
+        while (std::getline(ss, seg, ';')) {
+            seg = trim(seg);
+            if (!seg.empty()) out_chain->push_back(seg);
+        }
+    } else {
+        out_chain->push_back(rest);
+    }
+    if (out_chain->empty()) return false;
+    for (const auto& seg : *out_chain) {
+        if (KeyBindings::parseCommand(seg) != KeyAction::NONE) continue;
+        if (!CommandBus::parse(seg).ok) return false;
+    }
+    return true;
+}
+
+// 键侧规格：单键（可能带修饰键）或 '>' 连接的多键序列（最多 4 段）。
+bool parseBindingSequence(
+    const std::string& spec,
+    std::vector<std::pair<jishi::platform::MnpKey, unsigned>>* out) {
+    out->clear();
+    size_t start = 0;
+    for (;;) {
+        const size_t pos = spec.find('>', start);
+        const std::string part =
+            (pos == std::string::npos) ? spec.substr(start)
+                                       : spec.substr(start, pos - start);
+        jishi::platform::MnpKey k = jishi::platform::MnpKey::Unknown;
+        unsigned mods = 0;
+        if (!KeyBindings::parseBindingSpec(part, &k, &mods)) return false;
+        out->push_back({k, mods});
+        if (pos == std::string::npos) break;
+        if (out->size() >= 4) return false;  // 序列上限 4 段
+        start = pos + 1;
+    }
+    return !out->empty() && out->size() <= 4;
+}
+
 }  // namespace
 
 jishi::platform::MnpKey KeyBindings::parseKeyName(const std::string& name) {
@@ -178,19 +229,59 @@ bool KeyBindings::load(const std::string& path) {
         std::getline(iss, rest);
         // 命令原文保留参数与空格（`seek_by 30`、`screenshot png video`）
         rest = trim(rest);
-        jishi::platform::MnpKey key = jishi::platform::MnpKey::Unknown;
-        unsigned mods = 0;
-        if (rest.empty() || !parseBindingSpec(key_name, &key, &mods)) {
+        // 鼠标手势绑定：`GESTURE_UP volume_up` / `GESTURE_LEFT seek_by -10`
+        // （方向名不分大小写；命令侧与普通键绑定共用动作/命令链解析）。
+        if (key_name.size() > 8 && toUpper(key_name.substr(0, 8)) == "GESTURE_") {
+            const std::string dir = toUpper(key_name.substr(8));
+            if (dir != "UP" && dir != "DOWN" && dir != "LEFT" && dir != "RIGHT") {
+                MNP_LOGW_ERR("Input", "binding.ignored key=%s reason=bad_gesture",
+                             key_name.c_str());
+                continue;
+            }
+            KeyAction gact = KeyAction::NONE;
+            std::vector<std::string> gsegs;
+            if (rest.empty() || !parseBindingRest(rest, &gact, &gsegs)) {
+                MNP_LOGW_ERR("Input", "binding.ignored key=%s reason=invalid_command cmd=%s",
+                             key_name.c_str(), rest.c_str());
+                continue;
+            }
+            SeqBinding gb;
+            gb.action = gact;
+            if (gact == KeyAction::NONE) gb.chain = std::move(gsegs);
+            gesture_map_[dir] = std::move(gb);
+            bound++;
+            continue;
+        }
+        std::vector<std::pair<jishi::platform::MnpKey, unsigned>> parts;
+        if (rest.empty() || !parseBindingSequence(key_name, &parts)) {
             MNP_LOGW_ERR("Input", "binding.ignored key=%s cmd=%s",
                          key_name.c_str(), rest.c_str());
             continue;
         }
-        const unsigned id = bindingId(key, mods);
-
         KeyAction act = KeyAction::NONE;
         std::vector<std::string> segs;
-        const bool is_chain = rest.find(';') != std::string::npos;
-        if (!is_chain) act = parseCommand(rest);
+        if (!parseBindingRest(rest, &act, &segs)) {
+            MNP_LOGW_ERR("Input", "binding.ignored key=%s reason=invalid_command cmd=%s",
+                         key_name.c_str(), rest.c_str());
+            continue;
+        }
+        if (parts.size() > 1) {
+            // 多键序列：`g>g seek 0`（与单键绑定独立存放）
+            std::vector<unsigned> seq_ids;
+            seq_ids.reserve(parts.size());
+            for (const auto& p : parts) seq_ids.push_back(bindingId(p.first, p.second));
+            if (seq_map_.count(seq_ids)) {
+                MNP_LOGW_ERR("Input", "binding.conflict key=%s old=seq new_cmd=%s",
+                             key_name.c_str(), rest.c_str());
+            }
+            SeqBinding sb;
+            sb.action = act;
+            if (act == KeyAction::NONE) sb.chain = std::move(segs);
+            seq_map_[std::move(seq_ids)] = std::move(sb);
+            bound++;
+            continue;
+        }
+        const unsigned id = bindingId(parts[0].first, parts[0].second);
         if (act != KeyAction::NONE) {
             // 旧路径：单动作绑定
             auto it = map_.find(id);
@@ -199,38 +290,13 @@ bool KeyBindings::load(const std::string& path) {
                              key_name.c_str(), static_cast<int>(it->second),
                              static_cast<int>(act));
             }
+            if (chains_.count(id)) {
+                MNP_LOGW_ERR("Input", "binding.conflict key=%s old=chain new_cmd=%s",
+                             key_name.c_str(), rest.c_str());
+            }
             map_[id] = act;
             chains_.erase(id);   // last-wins：动作覆盖旧命令链
             bound++;
-            continue;
-        }
-        // 命令链（';' 分隔）或带参数的单条命令：每段须为动作名或命令总线合法命令
-        if (is_chain) {
-            std::stringstream ss(rest);
-            std::string seg;
-            while (std::getline(ss, seg, ';')) {
-                seg = trim(seg);
-                if (!seg.empty()) segs.push_back(seg);
-            }
-        } else {
-            segs.push_back(rest);
-        }
-        if (segs.empty()) {
-            MNP_LOGW_ERR("Input", "binding.ignored key=%s reason=empty_chain",
-                         key_name.c_str());
-            continue;
-        }
-        bool all_ok = true;
-        for (const auto& seg : segs) {
-            if (parseCommand(seg) != KeyAction::NONE) continue;
-            if (!CommandBus::parse(seg).ok) {
-                all_ok = false;
-                break;
-            }
-        }
-        if (!all_ok) {
-            MNP_LOGW_ERR("Input", "binding.ignored key=%s reason=invalid_command cmd=%s",
-                         key_name.c_str(), rest.c_str());
             continue;
         }
         if (map_.count(id) || chains_.count(id)) {
@@ -260,6 +326,28 @@ const std::vector<std::string>* KeyBindings::chainFor(
     jishi::platform::MnpKey key, unsigned mods) const {
     auto it = chains_.find(bindingId(key, mods));
     return (it == chains_.end()) ? nullptr : &it->second;
+}
+
+const KeyBindings::SeqBinding* KeyBindings::seqFor(
+    const std::vector<unsigned>& ids) const {
+    auto it = seq_map_.find(ids);
+    return (it == seq_map_.end()) ? nullptr : &it->second;
+}
+
+bool KeyBindings::isSeqPrefix(const std::vector<unsigned>& ids) const {
+    if (ids.empty() || seq_map_.empty()) return false;
+    for (const auto& kv : seq_map_) {
+        const auto& k = kv.first;
+        if (k.size() <= ids.size()) continue;
+        if (std::equal(ids.begin(), ids.end(), k.begin())) return true;
+    }
+    return false;
+}
+
+const KeyBindings::SeqBinding* KeyBindings::gestureFor(
+    const std::string& dir) const {
+    auto it = gesture_map_.find(dir);
+    return (it == gesture_map_.end()) ? nullptr : &it->second;
 }
 
 bool KeyBindings::parseBindingSpec(const std::string& spec,

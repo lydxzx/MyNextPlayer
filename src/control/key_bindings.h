@@ -1,6 +1,7 @@
 #ifndef JISHI_KEY_BINDINGS_H
 #define JISHI_KEY_BINDINGS_H
 
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -63,7 +64,28 @@ public:
     const std::vector<std::string>* chainFor(jishi::platform::MnpKey key,
                                              unsigned mods) const;
 
-    size_t size() const { return map_.size() + chains_.size(); }
+    // 多键序列（input.conf：`g>g seek 0`、`Ctrl+K>Ctrl+C quit`；最多 4 段）。
+    struct SeqBinding {
+        KeyAction action = KeyAction::NONE;
+        std::vector<std::string> chain;
+    };
+    // 把 (key,mods) 编码成序列元素 id（与单键绑定编码一致）
+    static unsigned bindingIdFor(jishi::platform::MnpKey key, unsigned mods) {
+        return bindingId(key, mods);
+    }
+    // 序列完全命中（未命中返回 nullptr）
+    const SeqBinding* seqFor(const std::vector<unsigned>& ids) const;
+    // ids 是否为某个更长序列的前缀（用于决定是否延迟执行单键）
+    bool isSeqPrefix(const std::vector<unsigned>& ids) const;
+    size_t seqCount() const { return seq_map_.size(); }
+
+    // 鼠标手势自定义（input.conf：`GESTURE_RIGHT seek_by 10`）；
+    // dir 为大写 UP/DOWN/LEFT/RIGHT；未绑定返回 nullptr（由调用方用内置默认）。
+    const SeqBinding* gestureFor(const std::string& dir) const;
+
+    size_t size() const {
+        return map_.size() + chains_.size() + seq_map_.size() + gesture_map_.size();
+    }
     const std::string& path() const { return path_; }
 
     // 名称解析（供测试/诊断）
@@ -80,6 +102,8 @@ private:
     }
     std::unordered_map<unsigned, KeyAction> map_;
     std::unordered_map<unsigned, std::vector<std::string>> chains_;
+    std::map<std::vector<unsigned>, SeqBinding> seq_map_;
+    std::unordered_map<std::string, SeqBinding> gesture_map_;
     std::string path_;
 };
 

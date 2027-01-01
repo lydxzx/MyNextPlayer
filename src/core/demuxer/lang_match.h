@@ -81,6 +81,38 @@ inline bool langTagMatches(const std::string& sys, const char* raw_tag) {
     return tag.size() >= 2 && tag.compare(0, sys.size(), sys) == 0;
 }
 
+// 首选语言项（如 "zh" / "chi" / "zh-Hans" / "zh_CN"）是否匹配容器语言标签：
+// 大小写不敏感；"und"/"mis" 不匹配；带地区子标签时同主语言且含同地区子串
+// 也算命中；其余回落 langTagMatches(主语言, raw_tag)。
+inline bool langPrefMatches(const std::string& pref, const char* raw_tag) {
+    if (pref.empty() || !raw_tag || !*raw_tag) return false;
+    auto lower = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            out.push_back((c >= 'A' && c <= 'Z')
+                              ? static_cast<char>(c - 'A' + 'a')
+                              : c);
+        }
+        return out;
+    };
+    const std::string p = lower(pref);
+    const std::string tag = lower(raw_tag);
+    if (tag == "und" || tag == "mis") return false;
+    if (tag == p) return true;
+    const size_t sep = p.find_first_of("-_");
+    std::string primary = p;
+    if (sep != std::string::npos) {
+        const std::string region = p.substr(sep + 1);
+        primary = p.substr(0, sep);
+        if (tag.compare(0, primary.size(), primary) == 0 &&
+            tag.find(region) != std::string::npos) {
+            return true;
+        }
+    }
+    return langTagMatches(primary, raw_tag);
+}
+
 }  // namespace mnp_demux
 
 #endif  // MNP_DEMUX_LANG_MATCH_H

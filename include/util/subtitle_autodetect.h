@@ -18,9 +18,25 @@ inline std::vector<std::string> findAutoSubtitleCandidates(const std::string& vi
     const size_t last_dot = video_path.find_last_of('.');
     if (last_dot == std::string::npos) return out;
     const std::string base_path = video_path.substr(0, last_dot);
-    const char* subtitle_exts[] = {".srt", ".ass", ".ssa", ".sub", ".vtt"};
+    // .idx 是外挂 VobSub（.idx + 同名 .sub）的索引；同基名存在 .idx 时跳过
+    // 裸 .sub（那是位图二进制，已由 .idx 候选统一承载），避免重复加载。
+    bool has_vobsub_idx = false;
+    {
+        const std::string idx = base_path + ".idx";
+        FILE* f = openCFileUtf8(idx, "r");
+        if (f) {
+            fclose(f);
+            has_vobsub_idx = true;
+        }
+    }
+    const char* subtitle_exts[] = {".srt", ".ass", ".ssa", ".sub", ".vtt", ".idx"};
     for (const char* ext : subtitle_exts) {
         std::string candidate = base_path + ext;
+        if (candidate.size() >= 4 &&
+            candidate.compare(candidate.size() - 4, 4, ".sub") == 0 &&
+            has_vobsub_idx) {
+            continue;
+        }
         FILE* f = openCFileUtf8(candidate, "r");
         if (f) {
             fclose(f);

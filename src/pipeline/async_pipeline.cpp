@@ -332,6 +332,8 @@ AsyncPipeline::~AsyncPipeline() {
 bool AsyncPipeline::load(const std::string& path) {
     // 会话级状态复位（停止闩/ABR/DASH/seek/暂停两段显示/渲染器会话态）。
     resetSessionForLoad();
+    // 换源：外挂 VobSub 位图字幕属于上一个片的辅助轨，随会话清除
+    clearExternalBitmapSubtitle();
 
     // HLS/DASH 清单预解析、初始选档（结果写入 open_url）。
     const std::string open_url = prepareStreamUrl(path);
@@ -791,13 +793,96 @@ void AsyncPipeline::wait() {
 // 字幕
 // ===================================================================
 
+namespace {
+
+// 路径扩展名（小写，含点）；无扩展名返回空串。
+std::string lowerExtOf(const std::string& p) {
+    const size_t slash = p.find_last_of("/\\");
+    const size_t dot = p.find_last_of('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
+        return std::string();
+    }
+    std::string e = p.substr(dot);
+    for (char& c : e) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return e;
+}
+
+bool fileExistsUtf8(const std::string& p) {
+    FILE* f = jishi::util::openCFileUtf8(p, "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
+}
+
+// .idx 直接是 VobSub 索引；.sub 若同目录有同名 .idx 也按 VobSub 处理。
+std::string vobSubIdxFor(const std::string& path) {
+    const std::string ext = lowerExtOf(path);
+    if (ext == ".idx") return path;
+    if (ext == ".sub" && path.size() > 4) {
+        const std::string idx = path.substr(0, path.size() - 4) + ".idx";
+        if (fileExistsUtf8(idx)) return idx;
+    }
+    return std::string();
+}
+
+}  // namespace
+
+bool AsyncPipeline::loadExternalBitmapSubtitle(const std::string& idx_path) {
+    std::vector<jishi::subtitle::BitmapSubEvent> evs;
+    if (!jishi::subtitle::decodeVobSubFile(idx_path, &evs)) {
+        MNP_LOGW_ERR("Subtitle", "vobsub.open_failed path=%s", idx_path.c_str());
+        return false;
+    }
+    auto track = std::make_unique<jishi::subtitle::BitmapSubtitleTrack>();
+    for (auto& ev : evs) track->push(std::move(ev));
+    const size_t count = track->size();
+    external_bitmap_track_ = std::move(track);
+    external_bitmap_path_ = idx_path;
+    bitmap_sub_canvas_gen_ = 0;
+    bitmap_sub_canvas_dirty_ = true;
+    bitmap_sub_canvas_ext_ = false;
+    subtitle_renderer_.setSubtitlesVisible(true);
+    MNP_LOGI_OUT("Subtitle", "vobsub.loaded events=%zu path=%s", count,
+                 idx_path.c_str());
+    return true;
+}
+
+void AsyncPipeline::clearExternalBitmapSubtitle() {
+    if (external_bitmap_track_) {
+        MNP_LOGI_OUT("Subtitle", "vobsub.cleared path=%s",
+                     external_bitmap_path_.c_str());
+    }
+    external_bitmap_track_.reset();
+    external_bitmap_path_.clear();
+    bitmap_sub_canvas_gen_ = 0;
+    bitmap_sub_canvas_dirty_ = true;
+    bitmap_sub_canvas_ext_ = false;
+}
+
 bool AsyncPipeline::loadSubtitle(const std::string& filepath) {
+    // 外挂 VobSub（.idx 或带同名 .idx 的 .sub）：预解码为位图事件表。
+    const std::string idx = vobSubIdxFor(filepath);
+    if (!idx.empty()) {
+        if (loadExternalBitmapSubtitle(idx)) return true;
+        // .idx 解码失败直接报错；.sub 保留按文本字幕（MicroDVD/SRT）尝试的机会
+        if (lowerExtOf(filepath) == ".idx") return false;
+    }
     // OSD 渲染器已在构造函数里接线；这里只管字幕文件本身。
+    // MicroDVD 帧号字幕需要视频帧率换算时间；每次加载前刷新（换片/重开后可变化）。
+    subtitle_renderer_.setVideoFps(demuxer_.getVideoFps());
     return subtitle_renderer_.loadSubtitleFile(filepath);
 }
 
 // 注册外挂字幕（不激活；供多字幕场景先收集后加载）
 bool AsyncPipeline::addSubtitle(const std::string& filepath) {
+    const std::string idx = vobSubIdxFor(filepath);
+    if (!idx.empty()) {
+        if (loadExternalBitmapSubtitle(idx)) return true;
+        if (lowerExtOf(filepath) == ".idx") return false;
+    }
+    subtitle_renderer_.setVideoFps(demuxer_.getVideoFps());
     return subtitle_renderer_.addSubtitleFile(filepath);
 }
 
@@ -1147,7 +1232,30 @@ void AsyncPipeline::setupBitmapSubtitles() {
     const char* env = mnp_env("MNP_BITMAP_SUB");
     bitmap_sub_enabled_ = !(env && env[0] == '0');
     if (!bitmap_sub_enabled_) return;
-    const int idx = demuxer_.findBitmapSubtitleStream();
+    // 内嵌位图字幕语言优先级：配置 subtitle.language（逗号/空格分隔，如
+    // "zh,en"）；未配置时 demuxer 用系统语言；都不命中则 disposition.default
+    // 优先，最后回落第一个位图字幕流。
+    std::vector<std::string> preferred;
+    {
+        jishi::config::ConfigManager& cfg =
+            jishi::config::ConfigManager::getInstance();
+        if (cfg.isLoaded()) {
+            const std::string raw = cfg.getString("subtitle.language", "");
+            std::string cur;
+            for (char c : raw) {
+                if (c == ',' || c == ';' || c == ' ' || c == '\t') {
+                    if (!cur.empty()) {
+                        preferred.push_back(cur);
+                        cur.clear();
+                    }
+                } else {
+                    cur.push_back(c);
+                }
+            }
+            if (!cur.empty()) preferred.push_back(cur);
+        }
+    }
+    const int idx = demuxer_.findPreferredBitmapSubtitleStream(preferred);
     if (idx < 0) return;
     jishi::core::Demuxer::SessionView sess = demuxer_.lockSession();
     if (!sess) return;
@@ -1192,7 +1300,9 @@ void AsyncPipeline::handleBitmapSubtitlePacket(AVPacket* pkt) {
 }
 
 void AsyncPipeline::composeBitmapSubtitleLayer() {
-    if (bitmap_sub_stream_ < 0 || !bitmap_sub_enabled_) return;
+    const bool has_ext = external_bitmap_track_ != nullptr;
+    const bool has_int = bitmap_sub_stream_ >= 0 && bitmap_sub_enabled_;
+    if (!has_ext && !has_int) return;
     if (!subtitlesVisible()) return;
     // 文本字幕优先：libass 当前帧有图元时不叠位图字幕（同层互斥，避免互相覆盖）
     if (subtitle_renderer_.getAssImageList() != nullptr) return;
@@ -1202,14 +1312,22 @@ void AsyncPipeline::composeBitmapSubtitleLayer() {
     // 位图字幕时间轴与文本字幕同轴：受字幕延迟（X/Z）影响
     const double t = getCurrentTime() - subtitle_renderer_.getSubtitleDelay();
     jishi::subtitle::BitmapSubEvent ev;
-    if (!bitmap_sub_track_.activeAt(t, &ev)) return;
+    bool use_ext = false;
+    if (has_ext) {
+        // 外挂 VobSub 存在时独占位图层：当前时刻无事件则不回落内嵌，避免叠加
+        if (!external_bitmap_track_->activeAt(t, &ev)) return;
+        use_ext = true;
+    } else {
+        if (!bitmap_sub_track_.activeAt(t, &ev)) return;
+    }
     const int sw = sub_coded_w_ > 0 ? sub_coded_w_ : dw;
     const int sh = sub_coded_h_ > 0 ? sub_coded_h_ : dh;
-    if (ev.generation != bitmap_sub_canvas_gen_ || dw != bitmap_sub_canvas_w_ ||
-        dh != bitmap_sub_canvas_h_) {
+    if (ev.generation != bitmap_sub_canvas_gen_ || use_ext != bitmap_sub_canvas_ext_ ||
+        dw != bitmap_sub_canvas_w_ || dh != bitmap_sub_canvas_h_) {
         jishi::subtitle::composeBitmapSubtitle(ev, sw, sh, dw, dh,
                                                &bitmap_sub_canvas_);
         bitmap_sub_canvas_gen_ = ev.generation;
+        bitmap_sub_canvas_ext_ = use_ext;
         bitmap_sub_canvas_w_ = dw;
         bitmap_sub_canvas_h_ = dh;
         bitmap_sub_canvas_dirty_ = true;
@@ -2205,6 +2323,37 @@ void AsyncPipeline::setSkipLoopFilterNonRef(bool on) {
 // 渲染循环子方法
 // ===================================================================
 
+bool AsyncPipeline::handleMouseGesture(const jishi::platform::MnpEvent& event) {
+    if (event.type == jishi::platform::MnpEventType::MouseButtonDown &&
+        event.mouse_button == 3) {
+        gesture_active_ = true;
+        gesture_x0_ = gesture_cur_x_ = event.mouse_x;
+        gesture_y0_ = gesture_cur_y_ = event.mouse_y;
+        return true;
+    }
+    if (!gesture_active_) return false;
+    if (event.type == jishi::platform::MnpEventType::MouseMove) {
+        gesture_cur_x_ = event.mouse_x;
+        gesture_cur_y_ = event.mouse_y;
+        return true;
+    }
+    if (event.type == jishi::platform::MnpEventType::MouseButtonUp &&
+        event.mouse_button == 3) {
+        gesture_active_ = false;
+        const float dx = gesture_cur_x_ - gesture_x0_;
+        const float dy = gesture_cur_y_ - gesture_y0_;
+        const float ax = std::fabs(dx);
+        const float ay = std::fabs(dy);
+        constexpr float kThreshold = 24.0f;  // 小于阈值视为右键单击，不触发手势
+        if (ax < kThreshold && ay < kThreshold) return true;
+        const char* dir = (ax >= ay) ? (dx < 0 ? "LEFT" : "RIGHT")
+                                     : (dy < 0 ? "UP" : "DOWN");
+        if (controller_) controller_->executeGesture(dir);
+        return true;
+    }
+    return false;
+}
+
 bool AsyncPipeline::handleEvents() {
     // 事件统一 MnpEvent 流：注入队列（seek 压测）+ 窗口系统
     // （原生/SDL 兜底/SW 直译）+ 插件命令队列 + C ABI 控制命令。
@@ -2234,9 +2383,18 @@ bool AsyncPipeline::handleEvents() {
             default:
                 break;
         }
+        // 手势进行中：鼠标移动/松开先交给手势状态机（避免移入控制栏区域
+        // 被控制栏 hover/拖动逻辑抢走）；未激活时在控制栏处理之后再启动，
+        // 保证控制栏内的右键菜单优先。
+        if (gesture_active_ && handleMouseGesture(event)) {
+            continue;
+        }
         bool bar_quit = false;
         if (handleControlBarEvent(event, &bar_quit)) {
             if (bar_quit) return true;
+            continue;
+        }
+        if (handleMouseGesture(event)) {
             continue;
         }
         if (controller_) {

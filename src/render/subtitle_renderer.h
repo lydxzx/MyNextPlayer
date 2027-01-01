@@ -98,6 +98,10 @@ public:
     void setSubtitleDelay(double sec) { subtitle_delay_ = sec; }
     double getSubtitleDelay() const { return subtitle_delay_; }
 
+    // 视频帧率（0=未知）：MicroDVD 帧号字幕按此换算时间；未设置时默认 25fps。
+    void setVideoFps(double fps) { video_fps_ = (fps > 0.0 && fps <= 240.0) ? fps : 0.0; }
+    double videoFps() const { return video_fps_; }
+
     // 性能统计文本（顶栏右侧按需显示；空串表示隐藏，i 键由上层切换）
     void setStatsText(const std::string& text) {
         std::lock_guard<std::recursive_mutex> lk(osd_mu_);
@@ -291,6 +295,9 @@ private:
     // 字幕延迟（秒）：正=字幕延后，负=提前（z/x 键 ±0.5s）
     double subtitle_delay_ = 0.0;
 
+    // 视频帧率（0=未知）：MicroDVD 帧号字幕换算时间用
+    double video_fps_ = 0.0;
+
     // 运行时样式覆盖（受 sub_mu_ 保护；负倍率/空串表示未覆盖）
     struct RuntimeSubtitleStyle {
         std::string font;
@@ -433,6 +440,11 @@ std::string srtToAssText(const std::string& srt);
 // 纯 WebVTT → SRT 文本转换：剥离 WEBVTT 头/NOTE/STYLE/REGION 块与 cue settings，
 // 短时间格式补小时段；产物交给 srtToAssText 完成后续（内联标签由其统一清洗）。
 std::string vttToSrtText(const std::string& vtt);
+
+// MicroDVD（.sub，`{起始帧}{结束帧}文本`）→ SRT 文本：帧号按 fps 换算时间，
+// `|` 转行分隔，`{Y:b/i/u}`/`{y:b/i/u}` 等样式开关映射为 <b>/<i>/<u>，其余
+// `{...}` 指令丢弃；无任何有效条目时返回空串。fps<=0 时按 25fps。
+std::string microdvdToSrtText(const std::string& text, double fps);
 
 }}
 

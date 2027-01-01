@@ -2,8 +2,10 @@
 #define PLAYER_CONTROLLER_H
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <string>
+#include <vector>
 
 // 前向声明，避免循环依赖
 #include "common/i_pipeline.h"
@@ -98,6 +100,10 @@ namespace jishi { namespace control {
         bool executeCommandText(const std::string& cmd);
         bool executeCommand(const ParsedCommand& cmd);
 
+        // 鼠标手势动作（dir：UP/DOWN/LEFT/RIGHT，大小写不敏感）：
+        // input.conf 的 GESTURE_* 绑定优先，否则内置默认（左右 ±10s、上下音量 ±5）。
+        bool executeGesture(const std::string& dir);
+
         // 状态查询（插件 query_state 落地处；未知 key 返回空串）
         std::string queryState(const std::string& key);
 
@@ -122,6 +128,10 @@ namespace jishi { namespace control {
 
         // 键位绑定表（~/.jishi_player_input.conf，未配置则全默认）
         KeyBindings bindings_;
+        // 多键序列（input.conf `g>g ...`）的未完成前缀与超时点：超过 1.2s
+        // 无后续键即丢弃该前缀，避免残留状态吞掉后续按键。
+        std::vector<unsigned> key_seq_;
+        std::chrono::steady_clock::time_point key_seq_deadline_{};
         // KeyDown 触发 seek 累积时的 (key,mods)：KeyUp 时修饰键可能已先松开，
         // 结算必须按按下时的绑定判定，避免漏结算或误判成无修饰默认键。
         bool seek_key_held_ = false;

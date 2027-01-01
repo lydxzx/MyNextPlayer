@@ -589,6 +589,11 @@ private:
     bool handleEvents() override;          // 经 ILoopServices
     // 事件处理分段（ui_events.cpp，原样迁出）
     bool handleControlBarEvent(const jishi::platform::MnpEvent& event, bool* quit);
+    // 鼠标手势（视频区域右键按住拖动 → 松开按主方向触发 gesture 动作）
+    bool handleMouseGesture(const jishi::platform::MnpEvent& event);
+    bool gesture_active_ = false;
+    float gesture_x0_ = 0.0f, gesture_y0_ = 0.0f;
+    float gesture_cur_x_ = 0.0f, gesture_cur_y_ = 0.0f;
     bool drainExternalCommands();
     void handleSeekingState() override;    // 
     void handlePausedState() override;     // 
@@ -888,6 +893,12 @@ private:
     void resetBitmapSubtitleState();
     void handleBitmapSubtitlePacket(AVPacket* pkt);
     void composeBitmapSubtitleLayer();
+    // 外挂 VobSub（.idx/.sub）：一次性解码成位图事件表；存在时独占位图层
+    bool loadExternalBitmapSubtitle(const std::string& idx_path);
+    void clearExternalBitmapSubtitle();
+    std::unique_ptr<jishi::subtitle::BitmapSubtitleTrack> external_bitmap_track_;
+    std::string external_bitmap_path_;
+    bool bitmap_sub_canvas_ext_ = false;   // 画布缓存来自外挂位图（代际命名空间隔离）
     std::unique_ptr<jishi::subtitle::BitmapSubtitleDecoder> bitmap_sub_decoder_;
     int bitmap_sub_stream_ = -1;
     jishi::subtitle::BitmapSubtitleTrack bitmap_sub_track_;

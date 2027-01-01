@@ -112,6 +112,11 @@ inline bool bitmapSubEventFromAVSubtitle(const AVSubtitle& sub, double base_sec,
     return true;
 }
 
+// 外挂 VobSub（.idx + 同名 .sub）：用 FFmpeg vobsub demuxer 打开 .idx，
+// 把全部 dvdsub 包一次性解码成位图事件（按 start 升序），供外挂位图字幕轨使用。
+// 成功返回 true（事件可为空，例如空字幕文件）；打开/无字幕流/解码失败返回 false。
+bool decodeVobSubFile(const std::string& idx_path, std::vector<BitmapSubEvent>* out);
+
 }}  // namespace jishi::subtitle
 
 #endif  // JISHI_SUBTITLE_BITMAP_DECODER_H
