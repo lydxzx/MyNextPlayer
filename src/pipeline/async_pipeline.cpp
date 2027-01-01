@@ -2905,6 +2905,10 @@ bool AsyncPipeline::hasPlaylistSource() {
 bool AsyncPipeline::playlistSource(std::vector<std::string>* titles, int* cur) {
     return playlist_source_(titles, cur);
 }
+std::vector<std::string> AsyncPipeline::customMenuLabels() {
+    return controller_ ? controller_->customMenuLabels()
+                       : std::vector<std::string>();
+}
 
 // handlePausedState() 定义已迁至 pause_ui.cpp（行为不变）。
 

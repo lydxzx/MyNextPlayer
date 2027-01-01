@@ -57,7 +57,8 @@ struct ControlBarAction {
         NextSubtitle,     // 循环切换字幕轨（右键菜单）
         NextAudio,        // 循环切换音轨（右键菜单）
         AbLoop,           // A-B 循环标记/清除（右键菜单）
-        DiagExport        // 导出脱敏诊断报告（右键菜单）
+        DiagExport,       // 导出脱敏诊断报告（右键菜单）
+        CustomMenu        // 右键菜单自定义项（index = 自定义菜单项下标，见 input.conf MENU）
     };
     Type type = None;
     double value = 0.0;   // Seek: 目标秒；SetVolume: 0..150；SetSpeed: 倍率
@@ -106,6 +107,8 @@ public:
 
     // 轨道菜单数据（只在变化时置脏，避免每帧重绘）
     void setTracks(const ControlBarTracks& tracks);
+    // 右键上下文菜单自定义项标签（input.conf MENU；追加在默认项之后）
+    void setCustomMenuLabels(std::vector<std::string> labels);
     // 播放列表快照（面板打开时即时刷新）
     void setPlaylist(const ControlBarPlaylist& playlist);
     // 拖动预览缩略图（RGBA，拷贝一份；由管线在拖动期间喂）
@@ -251,6 +254,7 @@ private:
     int menu_row_h_ = 26;
     int menu_pad_ = 8;
     ControlBarTracks tracks_;
+    std::vector<std::string> custom_menu_labels_;   // 右键菜单自定义项（宿主推送）
     ControlBarPlaylist playlist_;   // 
     int playlist_text_w_ = -1;     // 当前字号下全部标题的实测宽度
     int playlist_scroll_ = 0;       // 面板滚动起点（行）

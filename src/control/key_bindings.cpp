@@ -229,6 +229,36 @@ bool KeyBindings::load(const std::string& path) {
         std::getline(iss, rest);
         // 命令原文保留参数与空格（`seek_by 30`、`screenshot png video`）
         rest = trim(rest);
+        // 右键上下文菜单自定义项：`MENU 标签 :: 命令`（标签可含空格；
+        // `::` 右侧为动作名/命令总线命令/';' 命令链；最多 12 项防菜单过长）。
+        if (toUpper(key_name) == "MENU") {
+            const size_t sep = rest.find("::");
+            if (sep == std::string::npos) {
+                MNP_LOGW_ERR("Input", "binding.ignored key=MENU reason=missing_separator");
+                continue;
+            }
+            std::string label = trim(rest.substr(0, sep));
+            const std::string cmd = trim(rest.substr(sep + 2));
+            if (label.empty() || cmd.empty()) {
+                MNP_LOGW_ERR("Input", "binding.ignored key=MENU reason=empty_label_or_cmd");
+                continue;
+            }
+            if (label.size() > 120) label.resize(120);
+            KeyAction mact = KeyAction::NONE;
+            std::vector<std::string> msegs;
+            if (!parseBindingRest(cmd, &mact, &msegs)) {
+                MNP_LOGW_ERR("Input", "binding.ignored key=MENU reason=invalid_command cmd=%s",
+                             cmd.c_str());
+                continue;
+            }
+            if (menu_items_.size() >= 12) {
+                MNP_LOGW_ERR("Input", "binding.ignored key=MENU reason=menu_limit");
+                continue;
+            }
+            menu_items_.push_back({std::move(label), cmd});
+            bound++;
+            continue;
+        }
         // 鼠标手势绑定：`GESTURE_UP volume_up` / `GESTURE_LEFT seek_by -10`
         // （方向名不分大小写；命令侧与普通键绑定共用动作/命令链解析）。
         if (key_name.size() > 8 && toUpper(key_name.substr(0, 8)) == "GESTURE_") {

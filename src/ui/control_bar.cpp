@@ -177,6 +177,17 @@ void ControlBar::setTracks(const ControlBarTracks& tracks) {
     dirty_ = true;
 }
 
+// 右键上下文菜单自定义项标签（input.conf MENU）：追加在默认动作行之后；
+// 变化时保存，菜单正开着则重排重绘。
+void ControlBar::setCustomMenuLabels(std::vector<std::string> labels) {
+    if (labels == custom_menu_labels_) return;
+    custom_menu_labels_ = std::move(labels);
+    if (menu_ == kMenuContext) {
+        layoutCanvas();
+    }
+    dirty_ = true;
+}
+
 // 播放列表快照：面板打开时即时刷新（含当前项绿点）
 void ControlBar::setPlaylist(const ControlBarPlaylist& playlist) {
     const bool titles_changed = playlist.titles != playlist_.titles;

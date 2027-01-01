@@ -104,6 +104,10 @@ namespace jishi { namespace control {
         // input.conf 的 GESTURE_* 绑定优先，否则内置默认（左右 ±10s、上下音量 ±5）。
         bool executeGesture(const std::string& dir);
 
+        // 右键上下文菜单自定义项（input.conf MENU 标签 :: 命令）
+        std::vector<std::string> customMenuLabels() const;
+        bool runCustomMenuItem(int index);
+
         // 状态查询（插件 query_state 落地处；未知 key 返回空串）
         std::string queryState(const std::string& key);
 

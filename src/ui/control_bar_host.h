@@ -45,6 +45,8 @@ public:
         // 播放列表快照（宿主媒体层提供；内核不持有列表）
         virtual bool hasPlaylistSource() = 0;
         virtual bool playlistSource(std::vector<std::string>* titles, int* cur) = 0;
+        // 右键菜单自定义项标签（input.conf MENU；默认空=仅默认菜单）
+        virtual std::vector<std::string> customMenuLabels() { return {}; }
     };
 
     ControlBarHost() = default;

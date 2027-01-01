@@ -800,6 +800,34 @@ bool PlayerController::executeGesture(const std::string& dir) {
     return false;
 }
 
+std::vector<std::string> PlayerController::customMenuLabels() const {
+    std::vector<std::string> out;
+    const auto& items = bindings_.menuItems();
+    out.reserve(items.size());
+    for (const auto& it : items) out.push_back(it.label);
+    return out;
+}
+
+bool PlayerController::runCustomMenuItem(int index) {
+    const auto& items = bindings_.menuItems();
+    if (index < 0 || static_cast<size_t>(index) >= items.size()) return false;
+    // 与键位命令链同一套执行语义：';' 分隔，每段先试动作名再走命令总线。
+    const std::string& cmd = items[static_cast<size_t>(index)].command;
+    bool any = false;
+    std::stringstream ss(cmd);
+    std::string seg;
+    while (std::getline(ss, seg, ';')) {
+        const size_t a = seg.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) continue;
+        const size_t b = seg.find_last_not_of(" \t\r\n");
+        seg = seg.substr(a, b - a + 1);
+        const KeyAction act = KeyBindings::parseCommand(seg);
+        if (act != KeyAction::NONE) any = executeAction(act) || any;
+        else any = executeCommandText(seg) || any;
+    }
+    return any;
+}
+
 bool PlayerController::executeCommand(const ParsedCommand& pc) {
     if (!pipeline_) return false;
 

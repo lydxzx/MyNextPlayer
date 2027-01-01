@@ -804,6 +804,7 @@ private:
     int  currentAudioTrack() override;
     double speed() override;
     bool hasPlaylistSource() override;
+    std::vector<std::string> customMenuLabels() override;
     bool playlistSource(std::vector<std::string>* titles, int* cur) override;
 
     // 确定性 vsync 节拍的状态（默认关，见 paceSleep）。

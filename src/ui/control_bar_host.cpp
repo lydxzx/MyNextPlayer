@@ -49,6 +49,8 @@ bool ControlBarHost::tick(Host& host, bool paused, double cur, double dur,
         t.active_audio = host.currentAudioTrack();
         t.speed = host.speed();
         control_bar_.setTracks(t);
+        // 右键菜单自定义项（与轨道快照同 250ms 节流推送；内部仅在变化时重排）
+        control_bar_.setCustomMenuLabels(host.customMenuLabels());
     }
     // 播放列表快照（宿主媒体层提供；内核不持有列表）
     if (host.hasPlaylistSource() && ui_now - playlist_push_ms_ >= 250) {

@@ -83,8 +83,17 @@ public:
     // dir 为大写 UP/DOWN/LEFT/RIGHT；未绑定返回 nullptr（由调用方用内置默认）。
     const SeqBinding* gestureFor(const std::string& dir) const;
 
+    // 右键上下文菜单自定义项（input.conf：`MENU 标签 :: 命令`），按出现顺序追加在
+    // 默认菜单项之后；command 可为动作名、命令总线命令或 ';' 命令链。
+    struct MenuItem {
+        std::string label;
+        std::string command;
+    };
+    const std::vector<MenuItem>& menuItems() const { return menu_items_; }
+
     size_t size() const {
-        return map_.size() + chains_.size() + seq_map_.size() + gesture_map_.size();
+        return map_.size() + chains_.size() + seq_map_.size() +
+               gesture_map_.size() + menu_items_.size();
     }
     const std::string& path() const { return path_; }
 
@@ -104,6 +113,7 @@ private:
     std::unordered_map<unsigned, std::vector<std::string>> chains_;
     std::map<std::vector<unsigned>, SeqBinding> seq_map_;
     std::unordered_map<std::string, SeqBinding> gesture_map_;
+    std::vector<MenuItem> menu_items_;
     std::string path_;
 };
 

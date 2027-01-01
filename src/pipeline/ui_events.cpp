@@ -125,6 +125,10 @@ bool AsyncPipeline::handleControlBarEvent(const jishi::platform::MnpEvent& event
                     case jishi::ui::ControlBarAction::DiagExport:
                         if (controller_) controller_->exportDiagnosticReport();
                         break;
+                    case jishi::ui::ControlBarAction::CustomMenu:
+                        // input.conf MENU 自定义项：index = 自定义菜单项下标
+                        if (controller_) controller_->runCustomMenuItem(act.index);
+                        break;
                     default:
                         break;
                 }

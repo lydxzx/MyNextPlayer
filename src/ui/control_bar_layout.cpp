@@ -234,6 +234,13 @@ void ControlBar::buildMenu() {
             r.index = it.code;
             menu_rows_.push_back(r);
         }
+        // 自定义项（input.conf MENU）：index = 100 + 下标，与默认动作码区分
+        for (size_t i = 0; i < custom_menu_labels_.size(); ++i) {
+            MenuRow r;
+            r.text = menuLabel(custom_menu_labels_[i], 40);
+            r.index = 100 + static_cast<int>(i);
+            menu_rows_.push_back(r);
+        }
     }
 }
 
@@ -333,6 +340,12 @@ void ControlBar::layoutCanvas() {
     } else if (menu_ == kMenuContext) {
         // 右键上下文菜单：锚定在鼠标点附近，贴边时向另一侧翻转/收拢
         buildMenu();
+        // 默认项 + 自定义项过多时按窗口高度裁剪，避免菜单画到窗口外
+        const int max_rows = std::max(
+            1, (win_h_ - px(16) - 2 * menu_pad_) / std::max(1, menu_row_h_));
+        if (static_cast<int>(menu_rows_.size()) > max_rows) {
+            menu_rows_.resize(static_cast<size_t>(max_rows));
+        }
         int widest = 0;
         for (const auto& r : menu_rows_) {
             widest = std::max(widest, stringWidth(r.text, textPx()));

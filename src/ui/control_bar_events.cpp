@@ -302,18 +302,23 @@ bool ControlBar::handleMouseButtonDown(double dur, long long now_ms,
                 }
                 menu_ = kMenuNone;
             } else if (menu_ == kMenuContext) {
-                // 右键上下文菜单：r.index 为动作码（与 buildMenu 的 kItems 对齐）
+                // 右键上下文菜单：r.index 为动作码（0..7 默认项；>=100 自定义项）
                 if (out) {
-                    switch (r.index) {
-                        case 0: out->type = ControlBarAction::TogglePlay; break;
-                        case 1: out->type = ControlBarAction::ToggleSubtitle; break;
-                        case 2: out->type = ControlBarAction::NextSubtitle; break;
-                        case 3: out->type = ControlBarAction::NextAudio; break;
-                        case 4: out->type = ControlBarAction::AbLoop; break;
-                        case 5: out->type = ControlBarAction::Screenshot; break;
-                        case 6: out->type = ControlBarAction::ToggleFullscreen; break;
-                        case 7: out->type = ControlBarAction::DiagExport; break;
-                        default: break;
+                    if (r.index >= 100) {
+                        out->type = ControlBarAction::CustomMenu;
+                        out->index = r.index - 100;
+                    } else {
+                        switch (r.index) {
+                            case 0: out->type = ControlBarAction::TogglePlay; break;
+                            case 1: out->type = ControlBarAction::ToggleSubtitle; break;
+                            case 2: out->type = ControlBarAction::NextSubtitle; break;
+                            case 3: out->type = ControlBarAction::NextAudio; break;
+                            case 4: out->type = ControlBarAction::AbLoop; break;
+                            case 5: out->type = ControlBarAction::Screenshot; break;
+                            case 6: out->type = ControlBarAction::ToggleFullscreen; break;
+                            case 7: out->type = ControlBarAction::DiagExport; break;
+                            default: break;
+                        }
                     }
                 }
                 menu_ = kMenuNone;
