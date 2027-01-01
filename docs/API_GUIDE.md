@@ -5,7 +5,7 @@
 - 内核 ABI：`MNP_PLAYER_ABI_VERSION = 1`
 - 渲染 ABI：`MNP_RENDER_ABI_VERSION = 3`
 - 媒体层 ABI：`MNP_MEDIA_ABI_VERSION = 1`
-- IPC：行文本协议（UTF-8，一行请求/一行应答）
+- IPC：行文本协议（UTF-8，一行请求/一行应答），同一端口兼容 mpv 风格 JSON 模式
 - 开关/环境变量：[SWITCHES.md](SWITCHES.md)（取值、默认值、0/1 语义与外部语言设置方式）
 - 更新日期：2026-12-30
 
@@ -192,6 +192,34 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 - 推送行 `CHANGE <key> <value>` 与命令应答共用同一连接流，客户端要按行前缀区分；
   值的 CR/LF 会被替换为空格、截断到 4096 字节以保持单行协议。
 - 订阅按连接隔离，断开连接自动清理；同一 key 的值未变化时不推送。
+
+### 2.0.1 JSON IPC 模式（mpv 风格）
+
+同一端口支持 JSON IPC：客户端**首次发送以 `{` 开头的行**即锁定该连接的 JSON 模式，此后请求应答与异步事件全部为单行 JSON；发送普通文本行的连接保持行协议，两者可并存（同一连接不混用）。
+
+```json
+{"command": ["get_property", "time-pos"], "request_id": 1}
+← {"data": 12.345, "error": "success", "request_id": 1}
+{"command": ["set_property", "sub-delay", 1.25], "request_id": 2}
+← {"error": "success", "request_id": 2}
+{"command": ["observe_property", 10, "volume"], "request_id": 3}
+← {"error": "success", "request_id": 3}
+← {"event": "property-change", "id": 10, "name": "volume", "data": 100}
+```
+
+支持的 `command` 数组：
+
+| 命令 | 说明 |
+|---|---|
+| `get_property <name>` | 按属性类型返回数值 / 布尔 / 内嵌 JSON 对象 / 字符串 |
+| `get_property_string <name>` | 始终把原始值以字符串返回 |
+| `set_property <name> <value>` | 只走播放参数白名单（或 `pause` 布尔值）；返回 `success` 或错误 |
+| `observe_property <id> <name>` / `unobserve_property <id>` | 属性订阅，`id` 为非负整数，周期 200ms，单连接上限 32 |
+| 其他命令总线命令 | 参数数组按空格拼成文本命令，经 `CommandBus::parse` 校验后入队 |
+
+`error` 取值：`success`、`invalid JSON`、`invalid parameter`、`property unavailable`、`command not found`、`queue full`。`request_id` 若存在则原样回传（支持数字或字符串）。
+
+属性名映射（`time-pos`→`pos`、`duration`→`dur`、`pause`→`paused`、`audio-delay`→`audio_delay`、`sub-delay`→`sub_delay`、`track-list`→`track_list`、`audio-device`→`audio_device`；另支持 `volume`、`speed`、`width`、`height`、`eof`、`playlist`、`chapters`、`meta`、`streams`、`diag`、`sub-scale`、`sub-outline`、`sub-color`、`sub-font` 及下划线别名）。数值属性以 JSON 数字返回，`playlist`/`track-list` 等 JSON 状态以内嵌对象返回；`get_property` 对未知键或不可解析数值返回 `property unavailable`。安全边界与行协议一致：状态快照键不可通过 `set_property` 伪造。
 
 ### 2.1 命令表
 

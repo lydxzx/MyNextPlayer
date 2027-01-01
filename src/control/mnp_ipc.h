@@ -2,7 +2,7 @@
 #define JISHI_MNP_IPC_H
 
 // =====================================================================
-// 跨进程控制通道（行文本协议 over TCP/Unix socket）
+// 跨进程控制通道（行文本协议 over TCP/Unix socket；兼容 mpv 风格 JSON IPC）
 //
 // 背景：C ABI（mnp_control.h）只解决"同进程/同库"调用；外部进程
 // （Python ctypes 脚本、Qt 前端、遥控器 App）需要跨进程通道。
@@ -19,6 +19,16 @@
 //   observe <key> [ms]    → "OK"（注册属性订阅；缺省 200ms，范围 50..60000）；
 //                           值变化时异步推送 "CHANGE <key> <value>"
 //   unobserve [key]       → "OK"（取消单键订阅；无参清空本连接全部订阅）
+//
+// JSON 模式（同一端口自动识别，客户端首次发送以 '{' 开头的行即锁定 JSON 模式）：
+//   {"command":["get_property","time-pos"],"request_id":1}
+//   {"command":["get_property_string","volume"],"request_id":2}
+//   {"command":["set_property","sub-delay",1.25],"request_id":3}
+//   {"command":["observe_property",10,"volume"],"request_id":4}
+//   {"command":["unobserve_property",10],"request_id":5}
+//   {"command":["seek",12],"request_id":6}
+//   响应：{"data":...,"error":"success","request_id":...}；
+//   订阅事件：{"event":"property-change","id":10,"name":"volume","data":...}
 // 安全：TCP 仅绑定 127.0.0.1；Unix socket 文件权限收紧为 0600（仅属主可连）。
 // 默认不启用（需 MNP_IPC_PORT / MNP_IPC_SOCK）。
 // =====================================================================
@@ -56,12 +66,15 @@ private:
         long long next_due_ms = 0;
         std::string last_value;
         bool has_last = false;
+        int json_id = 0;                 // 0 = 行协议订阅；>0 = JSON property-change 的 id
+        std::string json_name;           // 订阅时使用的 mpv 属性名（事件回显）
     };
     struct Client {
         int fd;
         std::string input;
         std::string output;
         std::vector<Observe> observes;   // 本连接的属性订阅（断开即随对象销毁）
+        bool json_mode = false;          // 首次发送 JSON 行后锁定，响应/事件统一 JSON
     };
 
     void acceptNew();
@@ -70,6 +83,9 @@ private:
     bool flushClient(int fd);
     void service(int fd);
     std::string handleLine(const std::string& line);
+    std::string handleJsonLine(int fd, const std::string& line);
+    // set <key> <value> 的共用实现（行协议 set 与 JSON set_property 共用）
+    std::string handleSetProperty(const std::string& key, const std::string& val);
     // observe/unobserve 需要连接上下文（订阅表挂在 Client 上）
     std::string handleObserve(int fd, const std::string& line, bool remove);
     void pushObserves();

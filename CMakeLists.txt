@@ -778,6 +778,11 @@ mnp_add_test(test_ipc logic tests/test_ipc.cpp
 if(WIN32)
     target_link_libraries(test_ipc ws2_32)
 endif()
+# JSON IPC 解析/序列化纯逻辑单测（无外部依赖）
+mnp_add_test(test_ipc_json logic tests/test_ipc_json.cpp)
+if(WIN32)
+    target_link_libraries(test_ipc_json ws2_32)
+endif()
 # 内核外列表：CRUD/上下曲/循环/排序/随机/持久化/恢复
 mnp_add_test(test_media_list logic tests/test_media_list.cpp
     src/media/mnp_media.cpp)

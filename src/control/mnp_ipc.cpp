@@ -36,6 +36,8 @@ extern "C" {
 
 #include "util/log.h"
 #include "control/diag_report.h"
+#include "control/ipc_json.h"
+#include "core/plugin/command_bus.h"
 
 namespace jishi {
 namespace control {
@@ -406,39 +408,7 @@ std::string IpcServer::handleLine(const std::string& line) {
     if (line.rfind("set ", 0) == 0) {
         size_t sp = line.find(' ', 4);
         if (sp == std::string::npos) return "ERR arg";
-        std::string key = line.substr(4, sp - 4);
-        std::string val = line.substr(sp + 1);
-        // 播放参数属性写入（白名单 → 命令总线执行，与 mpv set_property 对齐）。
-        // 必须走命令总线而非 set_state：后者只写状态缓存，会伪造 pos/volume 等快照。
-        struct PropCmd { const char* prop; const char* cmd; bool allow_reset; };
-        static const PropCmd kProps[] = {
-            {"audio-delay", "audio_delay", false},
-            {"sub-delay",   "sub_delay",   false},
-            {"sub-scale",   "sub_scale",   true},
-            {"sub-outline", "sub_outline", true},
-            {"sub-color",   "sub_color",   true},
-            {"sub-font",    "sub_font",    true},
-            {"volume",      "volume",      false},
-            {"speed",       "speed",       false},
-        };
-        for (const auto& p : kProps) {
-            if (key != p.prop) continue;
-            if (val.empty() || val.size() > 256) return "ERR arg";
-            for (unsigned char ch : val) {
-                if (ch < 0x20 || ch == 0x7f) return "ERR arg";
-            }
-            if (!p.allow_reset && (val == "reset" || val == "default")) return "ERR arg";
-            const std::string cmd = std::string(p.cmd) + " " + val;
-            const int rc = mnp_ctl_command(mnp_ctl_default(), cmd.c_str());
-            return rc == 0 ? "OK" : (rc == -3 ? "ERR full" : "ERR arg");
-        }
-        // 内核状态快照字段只允许宿主本地写入；外部 IPC 客户端写这些键会伪造
-        // 无 provider 回退时的 pos/dur/volume 等状态。自定义键仍按原协议开放。
-        if (jishi::control::isReservedStateKey(key.c_str())) {
-            return "ERR reserved_state";
-        }
-        return mnp_ctl_set_state(mnp_ctl_default(), key.c_str(), val.c_str()) == 0
-                   ? "OK" : "ERR set";
+        return handleSetProperty(line.substr(4, sp - 4), line.substr(sp + 1));
     }
     if (line == "poll") {
         int ev = 0;
@@ -458,6 +428,177 @@ std::string IpcServer::handleLine(const std::string& line) {
     if (rc == -3) return "ERR full";
     return "ERR parse";
 }
+
+std::string IpcServer::handleSetProperty(const std::string& key,
+                                         const std::string& val) {
+    // 播放参数属性写入（白名单 → 命令总线执行，与 mpv set_property 对齐）。
+    // 必须走命令总线而非 set_state：后者只写状态缓存，会伪造 pos/volume 等快照。
+    struct PropCmd { const char* prop; const char* cmd; bool allow_reset; };
+    static const PropCmd kProps[] = {
+        {"audio-delay", "audio_delay", false},
+        {"sub-delay",   "sub_delay",   false},
+        {"sub-scale",   "sub_scale",   true},
+        {"sub-outline", "sub_outline", true},
+        {"sub-color",   "sub_color",   true},
+        {"sub-font",    "sub_font",    true},
+        {"volume",      "volume",      false},
+        {"speed",       "speed",       false},
+    };
+    for (const auto& p : kProps) {
+        if (key != p.prop) continue;
+        if (val.empty() || val.size() > 256) return "ERR arg";
+        for (unsigned char ch : val) {
+            if (ch < 0x20 || ch == 0x7f) return "ERR arg";
+        }
+        if (!p.allow_reset && (val == "reset" || val == "default")) return "ERR arg";
+        const std::string cmd = std::string(p.cmd) + " " + val;
+        const int rc = mnp_ctl_command(mnp_ctl_default(), cmd.c_str());
+        return rc == 0 ? "OK" : (rc == -3 ? "ERR full" : "ERR arg");
+    }
+    // 内核状态快照字段只允许宿主本地写入；外部 IPC 客户端写这些键会伪造
+    // 无 provider 回退时的 pos/dur/volume 等状态。自定义键仍按原协议开放。
+    if (jishi::control::isReservedStateKey(key.c_str())) {
+        return "ERR reserved_state";
+    }
+    return mnp_ctl_set_state(mnp_ctl_default(), key.c_str(), val.c_str()) == 0
+               ? "OK" : "ERR set";
+}
+
+namespace {
+
+// mpv 风格属性名 → 现有 state 键与 JSON 值类型映射。
+enum class IpcPropKind { Number, Bool, RawJson, String };
+struct IpcPropMap {
+    const char* mpv;
+    const char* state;
+    IpcPropKind kind;
+};
+const IpcPropMap kIpcProps[] = {
+    {"time-pos", "pos", IpcPropKind::Number},
+    {"pos", "pos", IpcPropKind::Number},
+    {"duration", "dur", IpcPropKind::Number},
+    {"dur", "dur", IpcPropKind::Number},
+    {"volume", "volume", IpcPropKind::Number},
+    {"speed", "speed", IpcPropKind::Number},
+    {"audio-delay", "audio_delay", IpcPropKind::Number},
+    {"audio_delay", "audio_delay", IpcPropKind::Number},
+    {"sub-delay", "sub_delay", IpcPropKind::Number},
+    {"sub_delay", "sub_delay", IpcPropKind::Number},
+    {"width", "width", IpcPropKind::Number},
+    {"height", "height", IpcPropKind::Number},
+    {"pause", "paused", IpcPropKind::Bool},
+    {"paused", "paused", IpcPropKind::Bool},
+    {"eof", "eof", IpcPropKind::Bool},
+    {"audio-device", "audio_device", IpcPropKind::String},
+    {"audio_device", "audio_device", IpcPropKind::String},
+    {"track-list", "track_list", IpcPropKind::RawJson},
+    {"track_list", "track_list", IpcPropKind::RawJson},
+    {"playlist", "playlist", IpcPropKind::RawJson},
+    {"chapters", "chapters", IpcPropKind::RawJson},
+    {"meta", "meta", IpcPropKind::RawJson},
+    {"streams", "streams", IpcPropKind::RawJson},
+};
+
+const IpcPropMap* findIpcProp(const std::string& name) {
+    for (const auto& p : kIpcProps) {
+        if (name == p.mpv) return &p;
+    }
+    return nullptr;
+}
+
+using ipcjson::Value;
+
+Value jsonString(const std::string& s) {
+    Value v;
+    v.type = Value::Type::String;
+    v.str = s;
+    return v;
+}
+Value jsonNumber(double n) {
+    Value v;
+    v.type = Value::Type::Number;
+    v.num = n;
+    return v;
+}
+Value jsonBool(bool b) {
+    Value v;
+    v.type = Value::Type::Bool;
+    v.b = b;
+    return v;
+}
+
+// 把 state 原始值按属性类型转为 JSON 值；无法解析的数值/JSON 视作不可用。
+bool typedStateValue(const std::string& state_key, const std::string& raw,
+                     IpcPropKind kind, Value* out) {
+    if (raw.empty()) return false;
+    switch (kind) {
+        case IpcPropKind::Number: {
+            char* end = nullptr;
+            const double d = std::strtod(raw.c_str(), &end);
+            if (end == raw.c_str() || *end != '\0' || !std::isfinite(d)) return false;
+            *out = jsonNumber(d);
+            return true;
+        }
+        case IpcPropKind::Bool:
+            *out = jsonBool(raw == "1" || raw == "true");
+            return true;
+        case IpcPropKind::RawJson:
+            if (ipcjson::parse(raw, out)) return true;
+            *out = jsonString(raw);
+            return true;
+        case IpcPropKind::String:
+            *out = jsonString(raw);
+            return true;
+    }
+    return false;
+}
+
+// mpv 命令数组参数 → CommandBus 文本命令；仅允许解析层认可的命令。
+// 字符串参数若含空白，只允许出现在原文参数类命令中（避免任意命令注入）。
+bool jsonCommandToText(const std::vector<Value>& args, std::string* out) {
+    if (args.empty() || !args[0].isString()) return false;
+    const std::string name = args[0].str;
+    const size_t sp = name.find(' ');
+    if (sp != std::string::npos) return false;
+    const bool raw_arg_cmd =
+        name == "osd" || name == "audio_device" || name == "loadfile" ||
+        name == "playlist_add" || name == "playlist_load" ||
+        name == "playlist_insert" || name == "playlist_save" ||
+        name == "sub_font" || name == "sub_color" ||
+        name == "sub_scale" || name == "sub_outline";
+    std::string text = name;
+    for (size_t i = 1; i < args.size(); ++i) {
+        std::string tok;
+        switch (args[i].type) {
+            case Value::Type::String: tok = args[i].str; break;
+            case Value::Type::Number: tok = ipcjson::numberToString(args[i].num); break;
+            case Value::Type::Bool:   tok = args[i].b ? "true" : "false"; break;
+            default: return false;
+        }
+        if (tok.empty() || tok.find_first_of("\r\n\t") != std::string::npos) return false;
+        const bool has_space = tok.find(' ') != std::string::npos;
+        if (has_space && !raw_arg_cmd) return false;
+        text.push_back(' ');
+        text += tok;
+    }
+    if (!jishi::control::CommandBus::parse(text).ok) return false;
+    *out = text;
+    return true;
+}
+
+std::string jsonReply(const Value& req, const char* error,
+                      const Value* data = nullptr) {
+    Value rep;
+    rep.type = Value::Type::Object;
+    if (data) rep.obj.emplace_back("data", *data);
+    rep.obj.emplace_back("error", jsonString(error));
+    if (const Value* rid = req.find("request_id")) {
+        rep.obj.emplace_back("request_id", *rid);
+    }
+    return ipcjson::dump(rep);
+}
+
+}  // namespace
 
 namespace {
 
@@ -529,6 +670,127 @@ std::string IpcServer::handleObserve(int fd, const std::string& line, bool remov
     return "OK";
 }
 
+std::string IpcServer::handleJsonLine(int fd, const std::string& line) {
+    Value req;
+    if (!ipcjson::parse(line, &req) || req.type != Value::Type::Object) {
+        return "{\"error\":\"invalid JSON\"}";
+    }
+    const Value* cmd = req.find("command");
+    if (!cmd || !cmd->isArray() || cmd->arr.empty() || !cmd->arr[0].isString()) {
+        return jsonReply(req, "invalid parameter");
+    }
+    const std::string name = cmd->arr[0].str;
+    const size_t n = cmd->arr.size();
+
+    if (name == "get_property" || name == "get_property_string") {
+        if (n != 2 || !cmd->arr[1].isString()) return jsonReply(req, "invalid parameter");
+        const std::string prop = cmd->arr[1].str;
+        if (prop == "diag") {
+            const std::string raw = buildDiagReportLine();
+            Value d;
+            if (!ipcjson::parse(raw, &d)) return jsonReply(req, "property unavailable");
+            const Value out = (name == "get_property_string") ? jsonString(raw) : d;
+            return jsonReply(req, "success", &out);
+        }
+        const IpcPropMap* p = findIpcProp(prop);
+        if (!p) return jsonReply(req, "property unavailable");
+        std::string raw;
+        if (queryStateValue(p->state, &raw) <= 0) return jsonReply(req, "property unavailable");
+        Value v;
+        if (name == "get_property_string") {
+            v = jsonString(raw);
+        } else if (!typedStateValue(p->state, raw, p->kind, &v)) {
+            return jsonReply(req, "property unavailable");
+        }
+        return jsonReply(req, "success", &v);
+    }
+
+    if (name == "set_property") {
+        if (n < 3 || !cmd->arr[1].isString()) return jsonReply(req, "invalid parameter");
+        const std::string prop = cmd->arr[1].str;
+        const Value& val = cmd->arr[2];
+        if (prop == "pause" || prop == "paused") {
+            bool pause = false;
+            if (val.isBool()) pause = val.b;
+            else if (val.isNumber() && (val.num == 0 || val.num == 1)) pause = (val.num != 0);
+            else return jsonReply(req, "invalid parameter");
+            const std::string text = pause ? "pause" : "play";
+            const int rc = mnp_ctl_command(mnp_ctl_default(), text.c_str());
+            return jsonReply(req, rc == 0 ? "success"
+                                          : (rc == -3 ? "queue full" : "invalid parameter"));
+        }
+        const IpcPropMap* p = findIpcProp(prop);
+        if (!p) return jsonReply(req, "property unavailable");
+        std::string raw;
+        switch (val.type) {
+            case Value::Type::String: raw = val.str; break;
+            case Value::Type::Number: raw = ipcjson::numberToString(val.num); break;
+            case Value::Type::Bool:   raw = val.b ? "true" : "false"; break;
+            default: return jsonReply(req, "invalid parameter");
+        }
+        std::string prop_key = prop;
+        for (char& ch : prop_key) {
+            if (ch == '_') ch = '-';
+        }
+        const std::string rep = handleSetProperty(prop_key, raw);
+        if (rep == "OK") return jsonReply(req, "success");
+        if (rep == "ERR reserved_state" || rep == "ERR unknown")
+            return jsonReply(req, "property unavailable");
+        return jsonReply(req, "invalid parameter");
+    }
+
+    if (name == "observe_property" || name == "unobserve_property") {
+        Client* cl = nullptr;
+        for (auto& c : clients_) {
+            if (c.fd == fd) { cl = &c; break; }
+        }
+        if (!cl || n < 2 || !cmd->arr[1].isNumber()) return jsonReply(req, "invalid parameter");
+        const double idv = cmd->arr[1].num;
+        if (idv < 0 || idv > 1000000 || idv != std::floor(idv)) {
+            return jsonReply(req, "invalid parameter");
+        }
+        const int id = static_cast<int>(idv);
+        if (name == "unobserve_property") {
+            for (auto it = cl->observes.begin(); it != cl->observes.end(); ++it) {
+                if (it->json_id == id) { cl->observes.erase(it); break; }
+            }
+            return jsonReply(req, "success");
+        }
+        if (n != 3 || !cmd->arr[2].isString()) return jsonReply(req, "invalid parameter");
+        const std::string prop = cmd->arr[2].str;
+        const IpcPropMap* p = findIpcProp(prop);
+        if (!p || queryStateValue(p->state, nullptr) <= 0) {
+            return jsonReply(req, "property unavailable");
+        }
+        for (auto& ob : cl->observes) {
+            if (ob.json_id == id) {
+                ob.key = p->state;
+                ob.json_name = prop;
+                ob.interval_ms = 200;
+                ob.next_due_ms = ipcSteadyMs();
+                ob.has_last = false;
+                return jsonReply(req, "success");
+            }
+        }
+        if (cl->observes.size() >= 32) return jsonReply(req, "queue full");
+        Observe ob;
+        ob.key = p->state;
+        ob.json_id = id;
+        ob.json_name = prop;
+        ob.interval_ms = 200;
+        ob.next_due_ms = ipcSteadyMs();
+        cl->observes.push_back(std::move(ob));
+        return jsonReply(req, "success");
+    }
+
+    std::string text;
+    if (!jsonCommandToText(cmd->arr, &text)) return jsonReply(req, "command not found");
+    const int rc = mnp_ctl_command(mnp_ctl_default(), text.c_str());
+    if (rc == 0) return jsonReply(req, "success");
+    if (rc == -3) return jsonReply(req, "queue full");
+    return jsonReply(req, "invalid parameter");
+}
+
 void IpcServer::pushObserves() {
     if (clients_.empty()) return;
     struct Out {
@@ -558,7 +820,22 @@ void IpcServer::pushObserves() {
             if (ob.has_last && val == ob.last_value) continue;  // 值未变不推
             ob.last_value = val;
             ob.has_last = true;
-            outs.push_back({c.fd, "CHANGE " + ob.key + " " + val});
+            if (c.json_mode && ob.json_id > 0) {
+                Value ev;
+                ev.type = Value::Type::Object;
+                ev.obj.emplace_back("event", jsonString("property-change"));
+                ev.obj.emplace_back("id", jsonNumber(ob.json_id));
+                ev.obj.emplace_back("name", jsonString(ob.json_name));
+                const IpcPropMap* p = findIpcProp(ob.json_name);
+                Value data;
+                if (!p || !typedStateValue(ob.key, val, p->kind, &data)) {
+                    data = jsonString(val);
+                }
+                ev.obj.emplace_back("data", data);
+                outs.push_back({c.fd, ipcjson::dump(ev)});
+            } else {
+                outs.push_back({c.fd, "CHANGE " + ob.key + " " + val});
+            }
         }
     }
     // 统一在迭代外入队/冲刷：queueReply 满缓冲时会 dropClient（erase），
@@ -591,9 +868,15 @@ void IpcServer::service(int fd) {
                 std::string line = client->input.substr(0, pos);
                 client->input.erase(0, pos + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
+                // 首次发送 '{' 开头的行即锁定 JSON 模式；同一连接不混用两种协议。
+                if (!client->json_mode && !line.empty() && line[0] == '{') {
+                    client->json_mode = true;
+                }
                 // observe/unobserve 需要连接上下文（订阅表挂在 Client 上）
                 std::string reply;
-                if (line.rfind("unobserve", 0) == 0 &&
+                if (client->json_mode) {
+                    reply = handleJsonLine(fd, line);
+                } else if (line.rfind("unobserve", 0) == 0 &&
                     (line.size() == 9 || line[9] == ' ' || line[9] == '\t')) {
                     reply = handleObserve(fd, line, true);
                 } else if (line.rfind("observe", 0) == 0 &&
