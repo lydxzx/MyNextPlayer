@@ -27,8 +27,14 @@
 //   {"command":["observe_property",10,"volume"],"request_id":4}
 //   {"command":["unobserve_property",10],"request_id":5}
 //   {"command":["seek",12],"request_id":6}
+//   {"command":["client_name"]}                       → {"data":"ipc-1",...}
+//   {"command":["script-message","hello","world"]}    → 广播 client-message 事件
+//   {"command":["script-message-to","ipc-2","hi"]}    → 定向给指定客户端
 //   响应：{"data":...,"error":"success","request_id":...}；
 //   订阅事件：{"event":"property-change","id":10,"name":"volume","data":...}
+//   客户端消息事件：{"event":"client-message","args":["hello","world"]}
+//   （行协议连接也可发送 script-message / script-message-to 文本行广播给 JSON
+//   连接；行协议本身没有事件通道，不接收 client-message 事件）
 // 安全：TCP 仅绑定 127.0.0.1；Unix socket 文件权限收紧为 0600（仅属主可连）。
 // 默认不启用（需 MNP_IPC_PORT / MNP_IPC_SOCK）。
 // =====================================================================
@@ -75,6 +81,14 @@ private:
         std::string output;
         std::vector<Observe> observes;   // 本连接的属性订阅（断开即随对象销毁）
         bool json_mode = false;          // 首次发送 JSON 行后锁定，响应/事件统一 JSON
+        std::string name;                // 连接名 ipc-N（client_name / script-message-to）
+    };
+    // 待广播的 client-message 事件：target 为空 = 所有 JSON 连接，
+    // 否则仅发给同名连接。先收集、后在 service 中冲刷，保证"先回复后事件"且
+    // 不在遍历 clients_ 时因 queueReply 溢出 dropClient 踩失效迭代器。
+    struct PendingCast {
+        std::string target;
+        std::string line;
     };
 
     void acceptNew();
@@ -88,6 +102,10 @@ private:
     std::string handleSetProperty(const std::string& key, const std::string& val);
     // observe/unobserve 需要连接上下文（订阅表挂在 Client 上）
     std::string handleObserve(int fd, const std::string& line, bool remove);
+    // script-message / script-message-to：校验参数并挂起广播；返回错误串（空=成功）
+    std::string queueClientMessage(const std::string& target,
+                                   const std::vector<std::string>& args);
+    void flushPendingCasts();
     void pushObserves();
 
     int listen_fd_ = -1;
@@ -99,6 +117,8 @@ private:
     unsigned long long bound_ino_ = 0;
     bool bound_unix_valid_ = false;
     std::vector<Client> clients_;
+    unsigned next_client_seq_ = 0;       // 连接名 ipc-N 的自增序号
+    std::vector<PendingCast> pending_casts_;
 };
 
 }  // namespace control

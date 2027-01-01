@@ -215,7 +215,12 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `get_property_string <name>` | 始终把原始值以字符串返回 |
 | `set_property <name> <value>` | 只走播放参数白名单（或 `pause` 布尔值）；返回 `success` 或错误 |
 | `observe_property <id> <name>` / `unobserve_property <id>` | 属性订阅，`id` 为非负整数，周期 200ms，单连接上限 32 |
+| `client_name` | 返回本连接的客户端名 `ipc-N`（`data` 为字符串） |
+| `script-message <arg...>`（别名 `client-message`） | 向所有 JSON 连接（含发送者）广播 `client-message` 事件 |
+| `script-message-to <client_name> <arg...>` | 仅向指定客户端名广播同一事件；目标不存在返回 `invalid parameter` |
 | 其他命令总线命令 | 参数数组按空格拼成文本命令，经 `CommandBus::parse` 校验后入队 |
+
+`client-message` 事件格式：`{"event":"client-message","args":["arg1","arg2"]}`。参数只接受字符串/数字/布尔（数字与布尔转成字符串），最多 32 个、单个 ≤4096 字节、总长 ≤8192 字节，含控制字符或非标量（对象/数组/null）返回 `invalid parameter`。发送者先收到命令回执（`{"error":"success",...}`），随后才收到事件；行协议连接没有事件通道、不接收该事件，但同样可以发送 `script-message <arg...>` / `script-message-to <client_name> <arg...>` 文本行（参数按空白分隔，只回 `OK` 或 `ERR`）。
 
 `error` 取值：`success`、`invalid JSON`、`invalid parameter`、`property unavailable`、`command not found`、`queue full`。`request_id` 若存在则原样回传（支持数字或字符串）。
 

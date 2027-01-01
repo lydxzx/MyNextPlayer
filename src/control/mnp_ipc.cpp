@@ -294,7 +294,10 @@ void IpcServer::acceptNew() {
             continue;
         }
         setNonBlock(c);
-        clients_.push_back({c, {}, {}});
+        Client client{};
+        client.fd = c;
+        client.name = "ipc-" + std::to_string(++next_client_seq_);
+        clients_.push_back(std::move(client));
     }
 }
 
@@ -391,6 +394,28 @@ std::string buildDiagReportLine() {
 
 std::string IpcServer::handleLine(const std::string& line) {
     if (line.empty()) return "ERR empty";
+    // 客户端消息广播（mpv script-message 语义）：行协议连接也可触发，
+    // 事件只推给 JSON 模式连接（行协议本身没有事件通道）。
+    if (line == "script-message" || line.rfind("script-message ", 0) == 0 ||
+        line == "client-message" || line.rfind("client-message ", 0) == 0) {
+        std::istringstream iss(line);
+        std::string cmd, tok;
+        iss >> cmd;
+        std::vector<std::string> args;
+        while (iss >> tok) args.push_back(tok);
+        const std::string err = queueClientMessage(std::string(), args);
+        return err.empty() ? std::string("OK") : err;
+    }
+    if (line == "script-message-to" || line.rfind("script-message-to ", 0) == 0) {
+        std::istringstream iss(line);
+        std::string cmd, target, tok;
+        iss >> cmd >> target;
+        if (target.empty()) return "ERR arg";
+        std::vector<std::string> args;
+        while (iss >> tok) args.push_back(tok);
+        const std::string err = queueClientMessage(target, args);
+        return err.empty() ? std::string("OK") : err;
+    }
     if (line == "diag") {
         return buildDiagReportLine();
     }
@@ -598,6 +623,23 @@ std::string jsonReply(const Value& req, const char* error,
     return ipcjson::dump(rep);
 }
 
+// client-message 广播参数上限：防止单条消息放大成对全部连接的输出洪泛。
+constexpr size_t kMaxClientMessageArgs = 32;
+constexpr size_t kMaxClientMessageArgLen = 4096;
+constexpr size_t kMaxClientMessageBytes = 8192;
+
+std::string buildClientMessageLine(const std::vector<std::string>& args) {
+    Value ev;
+    ev.type = Value::Type::Object;
+    ev.obj.emplace_back("event", jsonString("client-message"));
+    Value arr;
+    arr.type = Value::Type::Array;
+    arr.arr.reserve(args.size());
+    for (const auto& a : args) arr.arr.push_back(jsonString(a));
+    ev.obj.emplace_back("args", std::move(arr));
+    return ipcjson::dump(ev);
+}
+
 }  // namespace
 
 namespace {
@@ -681,6 +723,43 @@ std::string IpcServer::handleJsonLine(int fd, const std::string& line) {
     }
     const std::string name = cmd->arr[0].str;
     const size_t n = cmd->arr.size();
+
+    if (name == "client_name") {
+        std::string cname;
+        for (const auto& c : clients_) {
+            if (c.fd == fd) { cname = c.name; break; }
+        }
+        if (cname.empty()) return jsonReply(req, "invalid parameter");
+        Value out = jsonString(cname);
+        return jsonReply(req, "success", &out);
+    }
+
+    // client-message 广播：script-message 发给所有 JSON 连接；
+    // script-message-to <client_name> 定向；client-message 作为等价别名。
+    if (name == "script-message" || name == "client-message" ||
+        name == "script-message-to") {
+        size_t first_arg = 1;
+        std::string target;
+        if (name == "script-message-to") {
+            if (n < 2 || !cmd->arr[1].isString()) return jsonReply(req, "invalid parameter");
+            target = cmd->arr[1].str;
+            first_arg = 2;
+        }
+        std::vector<std::string> args;
+        args.reserve(n > first_arg ? n - first_arg : 0);
+        for (size_t i = first_arg; i < n; ++i) {
+            const Value& a = cmd->arr[i];
+            switch (a.type) {
+                case Value::Type::String: args.push_back(a.str); break;
+                case Value::Type::Number: args.push_back(ipcjson::numberToString(a.num)); break;
+                case Value::Type::Bool:   args.push_back(a.b ? "true" : "false"); break;
+                default: return jsonReply(req, "invalid parameter");
+            }
+        }
+        const std::string err = queueClientMessage(target, args);
+        if (!err.empty()) return jsonReply(req, "invalid parameter");
+        return jsonReply(req, "success");
+    }
 
     if (name == "get_property" || name == "get_property_string") {
         if (n != 2 || !cmd->arr[1].isString()) return jsonReply(req, "invalid parameter");
@@ -846,6 +925,53 @@ void IpcServer::pushObserves() {
     }
 }
 
+std::string IpcServer::queueClientMessage(const std::string& target,
+                                          const std::vector<std::string>& args) {
+    if (args.size() > kMaxClientMessageArgs) return "ERR arg";
+    size_t total = 0;
+    for (const auto& a : args) {
+        if (a.size() > kMaxClientMessageArgLen) return "ERR arg";
+        total += a.size();
+        if (total > kMaxClientMessageBytes) return "ERR arg";
+        for (unsigned char ch : a) {
+            if (ch < 0x20 || ch == 0x7f) return "ERR arg";
+        }
+    }
+    if (!target.empty()) {
+        bool found = false;
+        for (const auto& c : clients_) {
+            if (c.name == target) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return "ERR unknown-client";
+    }
+    pending_casts_.push_back({target, buildClientMessageLine(args)});
+    return std::string();
+}
+
+void IpcServer::flushPendingCasts() {
+    if (pending_casts_.empty()) return;
+    // 先取出再发：queueReply 溢出可能 dropClient（erase clients_），
+    // 不能在遍历 clients_ 期间修改它。
+    std::vector<PendingCast> casts;
+    casts.swap(pending_casts_);
+    for (const auto& cast : casts) {
+        std::vector<int> targets;
+        for (const auto& c : clients_) {
+            if (!c.json_mode) continue;  // 行协议连接没有事件通道
+            if (!cast.target.empty() && c.name != cast.target) continue;
+            if (c.output.size() > kMaxPendingOutputBytes / 2) continue;  // 慢客户端保护
+            targets.push_back(c.fd);
+        }
+        for (int fd : targets) {
+            queueReply(fd, cast.line);
+            flushClient(fd);
+        }
+    }
+}
+
 void IpcServer::service(int fd) {
     char buf[1024];
     for (;;) {
@@ -886,6 +1012,9 @@ void IpcServer::service(int fd) {
                     reply = handleLine(line);
                 }
                 queueReply(fd, reply);
+                // 回复先入队再冲刷 client-message 广播，保证发送者先收到
+                // 命令回执、再收到事件（同一 output FIFO）。
+                flushPendingCasts();
                 if (std::none_of(clients_.begin(), clients_.end(),
                                  [fd](const Client& c) { return c.fd == fd; })) {
                     return;
