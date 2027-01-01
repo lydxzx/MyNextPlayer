@@ -640,6 +640,73 @@ std::string buildClientMessageLine(const std::vector<std::string>& args) {
     return ipcjson::dump(ev);
 }
 
+// 整数字段的 JSON 回复：不经 double 中转，避免 %.17g 对 15 位以上微秒数
+// 输出多余小数位或丢精度。
+std::string jsonReplyInt(const Value& req, long long value) {
+    std::string out = "{\"data\":" + std::to_string(value) + ",\"error\":\"success\"";
+    if (const Value* rid = req.find("request_id")) {
+        out += ",\"request_id\":";
+        out += ipcjson::dump(*rid);
+    }
+    out += "}";
+    return out;
+}
+
+// request_log_messages 级别映射：mpv 字符串 → 仓库 Level 数字
+// （-2=no 关闭；-3=非法）。
+int parseLogRequestLevel(const std::string& name) {
+    if (name == "no") return -2;
+    if (name == "fatal" || name == "error") return static_cast<int>(jishi::log::Level::Error);
+    if (name == "warn" || name == "warning") return static_cast<int>(jishi::log::Level::Warn);
+    if (name == "info") return static_cast<int>(jishi::log::Level::Info);
+    if (name == "v" || name == "verbose" || name == "debug" || name == "trace") {
+        return static_cast<int>(jishi::log::Level::Debug);
+    }
+    return -3;
+}
+
+const char* logLevelWireName(int lv) {
+    switch (lv) {
+        case 0: return "error";
+        case 1: return "warn";
+        case 2: return "info";
+        default: return "debug";
+    }
+}
+
+// 日志行形如 "[Tag] text"（emitText 统一加前缀）；无前缀时 prefix 为空。
+void splitLogLine(const std::string& line, std::string* prefix, std::string* text) {
+    prefix->clear();
+    *text = line;
+    if (line.size() >= 4 && line[0] == '[') {
+        const size_t close = line.find(']');
+        if (close != std::string::npos && close > 1 && close + 1 < line.size() &&
+            line[close + 1] == ' ') {
+            *prefix = line.substr(1, close - 1);
+            *text = line.substr(close + 2);
+        }
+    }
+}
+
+std::string buildLogEventLine(const jishi::log::Entry& e) {
+    std::string prefix, text;
+    splitLogLine(e.line, &prefix, &text);
+    Value ev;
+    ev.type = Value::Type::Object;
+    ev.obj.emplace_back("event", jsonString("log-message"));
+    ev.obj.emplace_back("prefix", jsonString(prefix));
+    ev.obj.emplace_back("level", jsonString(logLevelWireName(static_cast<int>(e.level))));
+    ev.obj.emplace_back("text", jsonString(text));
+    ev.obj.emplace_back("terminal", jsonBool(false));
+    return ipcjson::dump(ev);
+}
+
+unsigned long long latestLogSeq() {
+    std::lock_guard<std::mutex> lk(jishi::log::mutexRef());
+    const auto& ring = jishi::log::ringRef();
+    return ring.empty() ? 0ULL : ring.back().seq;
+}
+
 }  // namespace
 
 namespace {
@@ -734,6 +801,67 @@ std::string IpcServer::handleJsonLine(int fd, const std::string& line) {
         return jsonReply(req, "success", &out);
     }
 
+    if (name == "get_time_us") {
+        // 单调时钟微秒（任意 offset，用于客户端测时差/心跳），整数直出。
+        const long long us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+        return jsonReplyInt(req, us);
+    }
+
+    if (name == "get_version") {
+        // 本实现不是 mpv：返回自身 JSON IPC 协议版本（1），避免被误当 mpv 版本号。
+        return jsonReplyInt(req, 1);
+    }
+
+    if (name == "request_log_messages") {
+        if (n != 2 || !cmd->arr[1].isString()) return jsonReply(req, "invalid parameter");
+        const int lv = parseLogRequestLevel(cmd->arr[1].str);
+        if (lv == -3) return jsonReply(req, "invalid parameter");
+        Client* cl = nullptr;
+        for (auto& c : clients_) {
+            if (c.fd == fd) { cl = &c; break; }
+        }
+        if (!cl) return jsonReply(req, "invalid parameter");
+        cl->log_level = (lv == -2) ? -1 : lv;
+        cl->last_log_seq = latestLogSeq();  // 只推请求之后产生的新日志
+        return jsonReply(req, "success");
+    }
+
+    if (name == "enable_event" || name == "disable_event") {
+        if (n != 2 || !cmd->arr[1].isString()) return jsonReply(req, "invalid parameter");
+        const std::string ev = cmd->arr[1].str;
+        const bool on = (name == "enable_event");
+        if (ev != "all" && ev != "property-change" && ev != "client-message" &&
+            ev != "log-message") {
+            return jsonReply(req, "invalid parameter");
+        }
+        Client* cl = nullptr;
+        for (auto& c : clients_) {
+            if (c.fd == fd) { cl = &c; break; }
+        }
+        if (!cl) return jsonReply(req, "invalid parameter");
+        if (ev == "all" || ev == "property-change") {
+            const bool was = cl->ev_property_change;
+            cl->ev_property_change = on;
+            if (on && !was) {
+                // 重新启用：让已有订阅立即按当前值推一次
+                for (auto& ob : cl->observes) {
+                    if (ob.json_id > 0) {
+                        ob.has_last = false;
+                        ob.next_due_ms = ipcSteadyMs();
+                    }
+                }
+            }
+        }
+        if (ev == "all" || ev == "client-message") cl->ev_client_message = on;
+        if (ev == "all" || ev == "log-message") {
+            cl->ev_log_message = on;
+            if (on) cl->last_log_seq = latestLogSeq();
+        }
+        return jsonReply(req, "success");
+    }
+
     // client-message 广播：script-message 发给所有 JSON 连接；
     // script-message-to <client_name> 定向；client-message 作为等价别名。
     if (name == "script-message" || name == "client-message" ||
@@ -784,7 +912,7 @@ std::string IpcServer::handleJsonLine(int fd, const std::string& line) {
         return jsonReply(req, "success", &v);
     }
 
-    if (name == "set_property") {
+    if (name == "set_property" || name == "set_property_string") {
         if (n < 3 || !cmd->arr[1].isString()) return jsonReply(req, "invalid parameter");
         const std::string prop = cmd->arr[1].str;
         const Value& val = cmd->arr[2];
@@ -818,7 +946,8 @@ std::string IpcServer::handleJsonLine(int fd, const std::string& line) {
         return jsonReply(req, "invalid parameter");
     }
 
-    if (name == "observe_property" || name == "unobserve_property") {
+    if (name == "observe_property" || name == "observe_property_string" ||
+        name == "unobserve_property") {
         Client* cl = nullptr;
         for (auto& c : clients_) {
             if (c.fd == fd) { cl = &c; break; }
@@ -836,6 +965,7 @@ std::string IpcServer::handleJsonLine(int fd, const std::string& line) {
             return jsonReply(req, "success");
         }
         if (n != 3 || !cmd->arr[2].isString()) return jsonReply(req, "invalid parameter");
+        const bool string_data = (name == "observe_property_string");
         const std::string prop = cmd->arr[2].str;
         const IpcPropMap* p = findIpcProp(prop);
         if (!p || queryStateValue(p->state, nullptr) <= 0) {
@@ -848,6 +978,7 @@ std::string IpcServer::handleJsonLine(int fd, const std::string& line) {
                 ob.interval_ms = 200;
                 ob.next_due_ms = ipcSteadyMs();
                 ob.has_last = false;
+                ob.json_string_data = string_data;
                 return jsonReply(req, "success");
             }
         }
@@ -856,6 +987,7 @@ std::string IpcServer::handleJsonLine(int fd, const std::string& line) {
         ob.key = p->state;
         ob.json_id = id;
         ob.json_name = prop;
+        ob.json_string_data = string_data;
         ob.interval_ms = 200;
         ob.next_due_ms = ipcSteadyMs();
         cl->observes.push_back(std::move(ob));
@@ -900,6 +1032,7 @@ void IpcServer::pushObserves() {
             ob.last_value = val;
             ob.has_last = true;
             if (c.json_mode && ob.json_id > 0) {
+                if (!c.ev_property_change) continue;  // 禁用期间不推（水位已更新）
                 Value ev;
                 ev.type = Value::Type::Object;
                 ev.obj.emplace_back("event", jsonString("property-change"));
@@ -907,7 +1040,9 @@ void IpcServer::pushObserves() {
                 ev.obj.emplace_back("name", jsonString(ob.json_name));
                 const IpcPropMap* p = findIpcProp(ob.json_name);
                 Value data;
-                if (!p || !typedStateValue(ob.key, val, p->kind, &data)) {
+                if (ob.json_string_data) {
+                    data = jsonString(val);
+                } else if (!p || !typedStateValue(ob.key, val, p->kind, &data)) {
                     data = jsonString(val);
                 }
                 ev.obj.emplace_back("data", data);
@@ -961,6 +1096,7 @@ void IpcServer::flushPendingCasts() {
         std::vector<int> targets;
         for (const auto& c : clients_) {
             if (!c.json_mode) continue;  // 行协议连接没有事件通道
+            if (!c.ev_client_message) continue;  // disable_event client-message
             if (!cast.target.empty() && c.name != cast.target) continue;
             if (c.output.size() > kMaxPendingOutputBytes / 2) continue;  // 慢客户端保护
             targets.push_back(c.fd);
@@ -969,6 +1105,61 @@ void IpcServer::flushPendingCasts() {
             queueReply(fd, cast.line);
             flushClient(fd);
         }
+    }
+}
+
+void IpcServer::pushLogMessages() {
+    bool any = false;
+    unsigned long long min_last = ~0ULL;
+    for (const auto& c : clients_) {
+        if (!c.json_mode || c.log_level < 0 || !c.ev_log_message) continue;
+        any = true;
+        if (c.last_log_seq < min_last) min_last = c.last_log_seq;
+    }
+    if (!any) return;
+
+    // 持日志锁取增量副本（ring 尾部 seq > min_last 的部分）；倒扫到水位即停，
+    // 平时每 tick 只碰 0~1 条，不会全量复制 8192 条 ring。
+    std::vector<jishi::log::Entry> tail;
+    unsigned long long latest = 0;
+    {
+        std::lock_guard<std::mutex> lk(jishi::log::mutexRef());
+        const auto& ring = jishi::log::ringRef();
+        if (ring.empty()) return;
+        latest = ring.back().seq;
+        if (latest <= min_last) return;
+        for (auto it = ring.rbegin(); it != ring.rend(); ++it) {
+            if (it->seq <= min_last) break;
+            tail.push_back(*it);
+        }
+        std::reverse(tail.begin(), tail.end());
+    }
+
+    struct Out {
+        int fd;
+        std::string line;
+    };
+    std::vector<Out> outs;
+    constexpr size_t kMaxLogEventsPerTick = 64;
+    for (auto& c : clients_) {
+        if (!c.json_mode || c.log_level < 0 || !c.ev_log_message) continue;
+        if (c.output.size() > kMaxPendingOutputBytes / 2) {
+            c.last_log_seq = latest;  // 慢客户端丢日志，避免下轮无限重扫
+            continue;
+        }
+        size_t sent = 0;
+        for (const auto& e : tail) {
+            if (e.seq <= c.last_log_seq) continue;
+            if (static_cast<int>(e.level) > c.log_level) continue;
+            if (sent >= kMaxLogEventsPerTick) break;  // 日志事件可丢，防单 tick 洪泛
+            outs.push_back({c.fd, buildLogEventLine(e)});
+            ++sent;
+        }
+        c.last_log_seq = latest;
+    }
+    for (const auto& o : outs) {
+        queueReply(o.fd, o.line);
+        flushClient(o.fd);
     }
 }
 
@@ -1071,6 +1262,7 @@ void IpcServer::tick() {
     }
 #endif
     pushObserves();
+    pushLogMessages();
 }
 
 }  // namespace control

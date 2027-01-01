@@ -51,6 +51,9 @@ struct Entry {
     Level level;
     Sink sink;
     std::string line;
+    // 单调递增序号（受 mutexRef 保护）：供 IPC request_log_messages 增量拉取，
+    // 避免按时间戳比较在同行时间精度下重复/漏推。
+    unsigned long long seq = 0;
 };
 
 inline constexpr size_t kRingCap = 8192;
@@ -81,6 +84,7 @@ inline bool& errorDumpFailNotifiedRef() { static bool v = false; return v; }
 inline bool& stallDumpFailNotifiedRef() { static bool v = false; return v; }
 inline std::mutex& mutexRef() { static std::mutex m; return m; }
 inline std::deque<Entry>& ringRef() { static std::deque<Entry> r; return r; }
+inline unsigned long long& seqRef() { static unsigned long long v = 0; return v; }
 inline std::ofstream& fileRef() { static std::ofstream f; return f; }
 inline std::string& filePathRef() { static std::string p; return p; }
 inline std::string& fileHeaderRef() { static std::string h; return h; }
@@ -300,7 +304,7 @@ inline void storeLine(Level lv, Sink sink, std::string&& line) {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutexRef());
     if (ringEnabledRef().load(std::memory_order_relaxed)) {
-        ringRef().push_back(Entry{now, lv, sink, line});
+        ringRef().push_back(Entry{now, lv, sink, line, ++seqRef()});
         while (ringRef().size() > kRingCap) ringRef().pop_front();
     }
     if (fileRef().is_open()) {

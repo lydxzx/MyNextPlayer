@@ -30,9 +30,15 @@
 //   {"command":["client_name"]}                       → {"data":"ipc-1",...}
 //   {"command":["script-message","hello","world"]}    → 广播 client-message 事件
 //   {"command":["script-message-to","ipc-2","hi"]}    → 定向给指定客户端
+//   {"command":["set_property_string","volume","40"]} → set_property 别名
+//   {"command":["observe_property_string",11,"volume"]} → 事件 data 恒为字符串
+//   {"command":["get_time_us"]} / {"command":["get_version"]} → 整数
+//   {"command":["request_log_messages","info"]}       → 之后推 log-message 事件
+//   {"command":["enable_event","client-message"]} / disable_event → 事件开关
 //   响应：{"data":...,"error":"success","request_id":...}；
 //   订阅事件：{"event":"property-change","id":10,"name":"volume","data":...}
 //   客户端消息事件：{"event":"client-message","args":["hello","world"]}
+//   日志事件：{"event":"log-message","prefix":"Tag","level":"info","text":"...","terminal":false}
 //   （行协议连接也可发送 script-message / script-message-to 文本行广播给 JSON
 //   连接；行协议本身没有事件通道，不接收 client-message 事件）
 // 安全：TCP 仅绑定 127.0.0.1；Unix socket 文件权限收紧为 0600（仅属主可连）。
@@ -74,6 +80,7 @@ private:
         bool has_last = false;
         int json_id = 0;                 // 0 = 行协议订阅；>0 = JSON property-change 的 id
         std::string json_name;           // 订阅时使用的 mpv 属性名（事件回显）
+        bool json_string_data = false;   // observe_property_string：data 恒为字符串
     };
     struct Client {
         int fd;
@@ -82,6 +89,12 @@ private:
         std::vector<Observe> observes;   // 本连接的属性订阅（断开即随对象销毁）
         bool json_mode = false;          // 首次发送 JSON 行后锁定，响应/事件统一 JSON
         std::string name;                // 连接名 ipc-N（client_name / script-message-to）
+        // request_log_messages：-1=关闭；否则最低日志级别（0=Error..3=Debug）
+        int log_level = -1;
+        unsigned long long last_log_seq = 0;   // 已推/已跳过的日志序号水位
+        bool ev_property_change = true;        // enable_event/disable_event 开关
+        bool ev_client_message = true;
+        bool ev_log_message = true;
     };
     // 待广播的 client-message 事件：target 为空 = 所有 JSON 连接，
     // 否则仅发给同名连接。先收集、后在 service 中冲刷，保证"先回复后事件"且
@@ -107,6 +120,8 @@ private:
                                    const std::vector<std::string>& args);
     void flushPendingCasts();
     void pushObserves();
+    // request_log_messages 增量推送 log-message 事件（按 ring entry seq 水位）
+    void pushLogMessages();
 
     int listen_fd_ = -1;
     uint16_t port_ = 0;

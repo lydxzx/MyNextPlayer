@@ -214,11 +214,19 @@ MNP_IPC_SOCK=/tmp/mnp.sock ./build/jishi_player /media/test.mkv
 | `get_property <name>` | 按属性类型返回数值 / 布尔 / 内嵌 JSON 对象 / 字符串 |
 | `get_property_string <name>` | 始终把原始值以字符串返回 |
 | `set_property <name> <value>` | 只走播放参数白名单（或 `pause` 布尔值）；返回 `success` 或错误 |
+| `set_property_string <name> <value>` | `set_property` 的别名（同样接受字符串/数字/布尔值） |
 | `observe_property <id> <name>` / `unobserve_property <id>` | 属性订阅，`id` 为非负整数，周期 200ms，单连接上限 32 |
+| `observe_property_string <id> <name>` | 同 `observe_property`，但事件 `data` 恒为字符串 |
 | `client_name` | 返回本连接的客户端名 `ipc-N`（`data` 为字符串） |
+| `get_time_us` | 返回单调时钟微秒数（整数，任意起点，用于测时差/心跳） |
+| `get_version` | 返回本实现 JSON IPC 协议版本（当前为 `1`，不是 mpv 版本号） |
+| `request_log_messages <level>` | 开启 `log-message` 事件推送；`level` 为 `no`/`fatal`/`error`/`warn`/`info`/`v`/`debug`/`trace`，`no` 关闭 |
+| `enable_event <name>` / `disable_event <name>` | 事件开关，`name` 为 `all`/`property-change`/`client-message`/`log-message`；未知事件返回 `invalid parameter` |
 | `script-message <arg...>`（别名 `client-message`） | 向所有 JSON 连接（含发送者）广播 `client-message` 事件 |
 | `script-message-to <client_name> <arg...>` | 仅向指定客户端名广播同一事件；目标不存在返回 `invalid parameter` |
 | 其他命令总线命令 | 参数数组按空格拼成文本命令，经 `CommandBus::parse` 校验后入队 |
+
+`log-message` 事件格式：`{"event":"log-message","prefix":"Tag","level":"info","text":"...","terminal":false}`。`request_log_messages` 只推送**请求之后**新产生的日志（不回溯历史）；`prefix` 取自日志行的 `[Tag]`，`level` 为 `error`/`warn`/`info`/`debug`（`fatal` 归入 `error`，`v`/`trace` 归入 `debug`）。每连接每轮最多推 64 条、输出积压过半的慢客户端跳过本轮日志（日志事件允许丢弃）；`disable_event log-message` 与 `request_log_messages no` 都会停止推送，重新启用后不补发禁用期间的日志。`enable_event property-change` 在从禁用恢复时会让已有订阅立即按当前值推一次。
 
 `client-message` 事件格式：`{"event":"client-message","args":["arg1","arg2"]}`。参数只接受字符串/数字/布尔（数字与布尔转成字符串），最多 32 个、单个 ≤4096 字节、总长 ≤8192 字节，含控制字符或非标量（对象/数组/null）返回 `invalid parameter`。发送者先收到命令回执（`{"error":"success",...}`），随后才收到事件；行协议连接没有事件通道、不接收该事件，但同样可以发送 `script-message <arg...>` / `script-message-to <client_name> <arg...>` 文本行（参数按空白分隔，只回 `OK` 或 `ERR`）。
 
