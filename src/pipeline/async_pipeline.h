@@ -155,14 +155,15 @@ public:
     void requestImmediateRender();
 
     // ========== 字幕 ==========
-    // 外挂字幕文件接口（字幕注册表 subtitle_files_，不含封装内嵌字幕轨）。
-    // switchSubtitle(i) 按外挂字幕下标激活，i<0 关闭字幕；失败保留原轨道。
+    // 外挂字幕文件接口（字幕注册表 subtitle_files_ + 可选外挂 VobSub 虚拟轨）。
+    // switchSubtitle(i) 按统一字幕轨下标激活（文本轨在前、外挂 VobSub 在末尾），
+    // i<0 关闭字幕；失败保留原轨道。
     bool loadSubtitle(const std::string& filepath);
     void switchSubtitle(int track_index) override;
     void toggleSubtitle(bool show);
     bool subtitlesVisible() const override { return subtitle_renderer_.subtitlesVisible(); }
-    int getCurrentTrackIndex() const { return subtitle_renderer_.activeSubtitleIndex(); }
-    size_t getSubtitleTrackCount() const override { return subtitle_renderer_.subtitleFileCount(); }
+    int getCurrentTrackIndex() const { return getActiveSubtitleIndex(); }
+    size_t getSubtitleTrackCount() const override;
 
     // ========== 状态查询 ==========
     bool isRunning() const { return running_; }
@@ -893,11 +894,14 @@ private:
     void resetBitmapSubtitleState();
     void handleBitmapSubtitlePacket(AVPacket* pkt);
     void composeBitmapSubtitleLayer();
-    // 外挂 VobSub（.idx/.sub）：一次性解码成位图事件表；存在时独占位图层
-    bool loadExternalBitmapSubtitle(const std::string& idx_path);
+    // 外挂 VobSub（.idx/.sub）：一次性解码成位图事件表；存在时独占位图层。
+    // 作为统一字幕轨表中的最后一条虚拟轨（文本轨之后），activate=false 时
+    // 仅注册不选中（addSubtitle）。
+    bool loadExternalBitmapSubtitle(const std::string& idx_path, bool activate);
     void clearExternalBitmapSubtitle();
     std::unique_ptr<jishi::subtitle::BitmapSubtitleTrack> external_bitmap_track_;
     std::string external_bitmap_path_;
+    bool external_bitmap_selected_ = false;  // 外挂 VobSub 是否为当前选中字幕轨
     bool bitmap_sub_canvas_ext_ = false;   // 画布缓存来自外挂位图（代际命名空间隔离）
     std::unique_ptr<jishi::subtitle::BitmapSubtitleDecoder> bitmap_sub_decoder_;
     int bitmap_sub_stream_ = -1;

@@ -829,7 +829,8 @@ std::string vobSubIdxFor(const std::string& path) {
 
 }  // namespace
 
-bool AsyncPipeline::loadExternalBitmapSubtitle(const std::string& idx_path) {
+bool AsyncPipeline::loadExternalBitmapSubtitle(const std::string& idx_path,
+                                               bool activate) {
     std::vector<jishi::subtitle::BitmapSubEvent> evs;
     if (!jishi::subtitle::decodeVobSubFile(idx_path, &evs)) {
         MNP_LOGW_ERR("Subtitle", "vobsub.open_failed path=%s", idx_path.c_str());
@@ -843,9 +844,15 @@ bool AsyncPipeline::loadExternalBitmapSubtitle(const std::string& idx_path) {
     bitmap_sub_canvas_gen_ = 0;
     bitmap_sub_canvas_dirty_ = true;
     bitmap_sub_canvas_ext_ = false;
-    subtitle_renderer_.setSubtitlesVisible(true);
-    MNP_LOGI_OUT("Subtitle", "vobsub.loaded events=%zu path=%s", count,
-                 idx_path.c_str());
+    if (activate) {
+        // 成为当前字幕轨：停文本轨（activateSubtitleIndex(-1) 只释放文本轨，
+        // 不改 subtitles_visible_，外挂位图仍可见）。
+        subtitle_renderer_.activateSubtitleIndex(-1);
+        external_bitmap_selected_ = true;
+        subtitle_renderer_.setSubtitlesVisible(true);
+    }
+    MNP_LOGI_OUT("Subtitle", "vobsub.loaded events=%zu path=%s selected=%d",
+                 count, idx_path.c_str(), external_bitmap_selected_ ? 1 : 0);
     return true;
 }
 
@@ -856,19 +863,21 @@ void AsyncPipeline::clearExternalBitmapSubtitle() {
     }
     external_bitmap_track_.reset();
     external_bitmap_path_.clear();
+    external_bitmap_selected_ = false;
     bitmap_sub_canvas_gen_ = 0;
     bitmap_sub_canvas_dirty_ = true;
     bitmap_sub_canvas_ext_ = false;
 }
 
 bool AsyncPipeline::loadSubtitle(const std::string& filepath) {
-    // 外挂 VobSub（.idx 或带同名 .idx 的 .sub）：预解码为位图事件表。
+    // 外挂 VobSub（.idx 或带同名 .idx 的 .sub）：预解码为位图事件表并选中。
     const std::string idx = vobSubIdxFor(filepath);
     if (!idx.empty()) {
-        if (loadExternalBitmapSubtitle(idx)) return true;
+        if (loadExternalBitmapSubtitle(idx, true)) return true;
         // .idx 解码失败直接报错；.sub 保留按文本字幕（MicroDVD/SRT）尝试的机会
         if (lowerExtOf(filepath) == ".idx") return false;
     }
+    external_bitmap_selected_ = false;
     // OSD 渲染器已在构造函数里接线；这里只管字幕文件本身。
     // MicroDVD 帧号字幕需要视频帧率换算时间；每次加载前刷新（换片/重开后可变化）。
     subtitle_renderer_.setVideoFps(demuxer_.getVideoFps());
@@ -879,27 +888,84 @@ bool AsyncPipeline::loadSubtitle(const std::string& filepath) {
 bool AsyncPipeline::addSubtitle(const std::string& filepath) {
     const std::string idx = vobSubIdxFor(filepath);
     if (!idx.empty()) {
-        if (loadExternalBitmapSubtitle(idx)) return true;
+        if (loadExternalBitmapSubtitle(idx, false)) return true;
         if (lowerExtOf(filepath) == ".idx") return false;
     }
     subtitle_renderer_.setVideoFps(demuxer_.getVideoFps());
     return subtitle_renderer_.addSubtitleFile(filepath);
 }
 
+// 统一字幕轨表：文本外挂字幕在前（SubtitleRenderer 注册表），
+// 外挂 VobSub（若已加载）作为最后一条虚拟轨。
+size_t AsyncPipeline::getSubtitleTrackCount() const {
+    return subtitle_renderer_.subtitleFileCount() +
+           (external_bitmap_track_ ? 1u : 0u);
+}
+
+std::string AsyncPipeline::getSubtitleTrackName(int index) const {
+    if (index < 0) return std::string();
+    const size_t text_count = subtitle_renderer_.subtitleFileCount();
+    if (static_cast<size_t>(index) < text_count) {
+        return subtitle_renderer_.subtitleFileName(static_cast<size_t>(index));
+    }
+    if (external_bitmap_track_ && static_cast<size_t>(index) == text_count) {
+        const std::string& p = external_bitmap_path_;
+        const size_t slash = p.find_last_of("/\\");
+        return (slash == std::string::npos) ? p : p.substr(slash + 1);
+    }
+    return std::string();
+}
+
+int AsyncPipeline::getActiveSubtitleIndex() const {
+    const int text_active = subtitle_renderer_.activeSubtitleIndex();
+    if (text_active >= 0) return text_active;
+    if (external_bitmap_track_ && external_bitmap_selected_) {
+        return static_cast<int>(subtitle_renderer_.subtitleFileCount());
+    }
+    return -1;
+}
+
 // 循环切换外挂字幕（T 键；OSD 显示文件名）
 void AsyncPipeline::nextSubtitleTrack() {
-    subtitle_renderer_.nextSubtitleTrack();
-    showOsd("字幕: " + subtitle_renderer_.currentSubtitleName(), 1500, 1);
+    const size_t total = getSubtitleTrackCount();
+    if (total == 0) {
+        MNP_LOGI_OUT("Subtitle", "no external subtitle to switch");
+        return;
+    }
+    const int cur = getActiveSubtitleIndex();
+    const int next =
+        (cur < 0) ? 0 : static_cast<int>((static_cast<size_t>(cur) + 1) % total);
+    switchSubtitle(next);
+    showOsd("字幕: " + getSubtitleTrackName(next), 1500, 1);
 }
 
 void AsyncPipeline::switchSubtitle(int track_index) {
-    // 字幕唯一数据源是实际参与渲染的 SubtitleRenderer 注册表；Legacy
-    // subtitle_manager_ 在生产管线从未加载文件，读写它会得到恒空/无效切换。
-    subtitle_renderer_.activateSubtitleIndex(track_index);
+    const size_t text_count = subtitle_renderer_.subtitleFileCount();
+    if (track_index < 0) {
+        // 关闭字幕：停文本轨、取消外挂位图选中并隐藏全部字幕
+        external_bitmap_selected_ = false;
+        subtitle_renderer_.activateSubtitleIndex(-1);
+        subtitle_renderer_.setSubtitlesVisible(false);
+        return;
+    }
+    if (static_cast<size_t>(track_index) < text_count) {
+        external_bitmap_selected_ = false;
+        subtitle_renderer_.setSubtitlesVisible(true);
+        subtitle_renderer_.activateSubtitleIndex(track_index);
+        return;
+    }
+    if (external_bitmap_track_ && static_cast<size_t>(track_index) == text_count) {
+        // 选中外挂 VobSub：停文本轨（不关可见性），独占位图层
+        subtitle_renderer_.activateSubtitleIndex(-1);
+        external_bitmap_selected_ = true;
+        subtitle_renderer_.setSubtitlesVisible(true);
+        return;
+    }
+    // 越界：保持原选择
 }
 
 void AsyncPipeline::toggleSubtitle(bool show) {
-    // 字幕开关落到真正渲染字幕的那一层。
+    // 字幕开关落到真正渲染字幕的那一层（文本与位图共用 visible 标志）。
     subtitle_renderer_.setSubtitlesVisible(show);
 }
 
@@ -1217,15 +1283,6 @@ std::string AsyncPipeline::getAudioTrackName(int index) const {
     return demuxer_.getAudioTrackInfo(index);
 }
 
-std::string AsyncPipeline::getSubtitleTrackName(int index) const {
-    if (index < 0) return std::string();
-    return subtitle_renderer_.subtitleFileName(static_cast<size_t>(index));
-}
-
-int AsyncPipeline::getActiveSubtitleIndex() const {
-    return subtitle_renderer_.activeSubtitleIndex();
-}
-
 // ---------------- 位图字幕（PGS/VobSub 等内嵌图形字幕） ----------------
 void AsyncPipeline::setupBitmapSubtitles() {
     teardownBitmapSubtitles();
@@ -1300,8 +1357,11 @@ void AsyncPipeline::handleBitmapSubtitlePacket(AVPacket* pkt) {
 }
 
 void AsyncPipeline::composeBitmapSubtitleLayer() {
-    const bool has_ext = external_bitmap_track_ != nullptr;
-    const bool has_int = bitmap_sub_stream_ >= 0 && bitmap_sub_enabled_;
+    // 外挂 VobSub 存在时按"被选中的字幕轨"决定是否绘制：选中它才画外挂位图，
+    // 未选中（当前是文本轨或关闭）则不画位图；没有外挂 VobSub 时内嵌位图照旧。
+    const bool has_ext = external_bitmap_track_ != nullptr && external_bitmap_selected_;
+    const bool has_int = external_bitmap_track_ == nullptr &&
+                         bitmap_sub_stream_ >= 0 && bitmap_sub_enabled_;
     if (!has_ext && !has_int) return;
     if (!subtitlesVisible()) return;
     // 文本字幕优先：libass 当前帧有图元时不叠位图字幕（同层互斥，避免互相覆盖）
@@ -1314,7 +1374,7 @@ void AsyncPipeline::composeBitmapSubtitleLayer() {
     jishi::subtitle::BitmapSubEvent ev;
     bool use_ext = false;
     if (has_ext) {
-        // 外挂 VobSub 存在时独占位图层：当前时刻无事件则不回落内嵌，避免叠加
+        // 外挂 VobSub 选中时独占位图层：当前时刻无事件则不回落内嵌，避免叠加
         if (!external_bitmap_track_->activeAt(t, &ev)) return;
         use_ext = true;
     } else {
@@ -2742,13 +2802,13 @@ int AsyncPipeline::volume() {
     return controller_ ? controller_->getVolume() : 100;
 }
 size_t AsyncPipeline::subtitleTrackCount() {
-    return subtitle_renderer_.subtitleFileCount();
+    return getSubtitleTrackCount();
 }
 std::string AsyncPipeline::subtitleTrackName(size_t i) {
-    return subtitle_renderer_.subtitleFileName(i);
+    return getSubtitleTrackName(static_cast<int>(i));
 }
 int AsyncPipeline::activeSubtitleIndex() {
-    return subtitle_renderer_.activeSubtitleIndex();
+    return getActiveSubtitleIndex();
 }
 int AsyncPipeline::audioTrackCount() {
     return demuxer_.getAudioTrackCount();

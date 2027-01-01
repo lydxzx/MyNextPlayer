@@ -88,13 +88,15 @@ bool AsyncPipeline::handleControlBarEvent(const jishi::platform::MnpEvent& event
                         switchAudioTrack(act.index);
                         break;
                     case jishi::ui::ControlBarAction::SetSubtitleTrack:
+                        // 统一字幕轨表：文本轨 + 外挂 VobSub 虚拟轨（末尾）
+                        switchSubtitle(act.index);
                         if (act.index < 0) {
-                            subtitle_renderer_.disableSubtitle();
                             showOsd("字幕: 关闭", 1200, 1);
-                        } else if (subtitle_renderer_.activateSubtitleFile(
-                                       (size_t)act.index)) {
-                            showOsd("字幕: " + subtitle_renderer_.currentSubtitleName(),
-                                    1500, 1);
+                        } else {
+                            const std::string sub_name = getSubtitleTrackName(act.index);
+                            if (!sub_name.empty()) {
+                                showOsd("字幕: " + sub_name, 1500, 1);
+                            }
                         }
                         break;
                     // 上一/下一频道（媒体边界：交给宿主/媒体层）
