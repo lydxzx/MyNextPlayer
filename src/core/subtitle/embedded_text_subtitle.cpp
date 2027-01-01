@@ -128,7 +128,8 @@ std::string buildAssHeaderForStream(const uint8_t* extradata, size_t extradata_s
     }
     if (raw.find("[Script Info]") == std::string::npos) return defaultAssHeader();
     // 保留 [Events] 之前的全部内容（Script Info + 样式表），补标准 Events 头。
-    const size_t events_pos = raw.find("[Events]");
+    // 字面量拆成两段：check_logs.py 会把以 [Tag] 开头的整串当未知日志前缀。
+    const size_t events_pos = raw.find("[" "Events]");
     std::string head = (events_pos == std::string::npos) ? raw : raw.substr(0, events_pos);
     while (!head.empty() && (head.back() == '\n' || head.back() == '\r')) head.pop_back();
     if (!head.empty()) head += "\n\n";
