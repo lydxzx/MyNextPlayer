@@ -232,7 +232,7 @@ Windows CMD 读中文先 `chcp 65001`，或直接看 `MNP_LOG_FILE`。
 `http_headers`、`http_referer`、`http_user_agent`、`history_0..9`。优先级通常是 **CLI > env > 配置**（具体键见
 `src/core/config/config.cpp` 与启动代码）。历史/续播文件独立在 `~/.mnp_media_history`。
 
-`subtitle.language`：内嵌位图字幕流（PGS/VobSub-dvdsub/DVB 等）的语言优先级列表，逗号/空格分隔（如 `zh,en` 或 `zh-Hans,en`，匹配规则同音轨语言匹配并支持地区子标签）；未配置用系统语言，无命中时 `disposition.default` 优先、最后回落第一个位图字幕流。`subtitle.fps`：MicroDVD（`.sub` 帧号字幕）时间换算帧率（0/缺省 = 用视频帧率，视频帧率未知时 25fps）。
+`subtitle.language`：内嵌位图字幕流（PGS/VobSub-dvdsub/DVB 等）与内嵌文本字幕（容器内 SRT/ASS/SSA/WebVTT/MOV_TEXT 等，仅本地文件）的语言优先级列表，逗号/空格分隔（如 `zh,en` 或 `zh-Hans,en`，匹配规则同音轨语言匹配并支持地区子标签）；未配置用系统语言，无命中时 `disposition.default` 优先、最后回落首条对应类型字幕流。内嵌文本字幕在加载时用独立打开文件提取成 ASS（不干扰主 demux 线程；网络 URL 不提取），作为统一字幕轨表末尾虚拟轨（`内嵌: <lang> (<codec>)`），默认仅在没有外挂字幕时选中（外挂字幕优先）。`subtitle.fps`：MicroDVD（`.sub` 帧号字幕）时间换算帧率（0/缺省 = 用视频帧率，视频帧率未知时 25fps）。
 
 `subtitle_scale` 是已弃用的兼容别名（仅当 `subtitle.font_scale` 缺省时生效，命中告警），
 新配置请只写 `subtitle.font_scale`。

@@ -38,8 +38,14 @@ public:
         sdl_renderer_ = renderer;
     }
     
-    // 加载字幕文件（支持 SRT/ASS/SSA）
+    // 加载字幕文件（支持 SRT/ASS/SSA/VTT/MicroDVD）
     bool loadSubtitleFile(const std::string& filepath);
+
+    // 从内存文本加载字幕（内嵌文本字幕合成 ASS 后走同一解析/渲染路径）：
+    // content 支持 ASS/SRT/VTT/MicroDVD（与文件路径同一套格式判定与候选回退）；
+    // display_name 为轨道显示名（不进入外挂文件注册表）。
+    bool loadSubtitleMemory(const std::string& content,
+                            const std::string& display_name);
     
     // 添加 OSD 文本（返回 event ID，用于后续清除）
     // position: 0=字幕上方中央（音量/Seek），1=左下角（播放/暂停）
@@ -428,6 +434,11 @@ private:
     // 键：subtitle.font|font_scale|color|outline；env：MNP_SUB_FONT|FONTSCALE|COLOR|OUTLINE
     // 颜色格式："RRGGBB" 或原生 ASS "&HAABBGGRR"；无覆盖项时零开销直返
     void applyStyleOverrides(ASS_Track* track);
+
+    // 字幕文本 → ASS 候选列表（锁外调用；SRT/VTT/MicroDVD 归一 + ASS 回退）
+    std::vector<std::string> buildSubtitleCandidates(const std::string& content) const;
+    // 在 sub_mu_ 内解析候选为 ASS_Track（成功返回新轨，调用方负责接管/释放）
+    ASS_Track* parseAssCandidatesLocked(const std::vector<std::string>& candidates) const;
 
     // BGRA 合成缓冲复用：字幕变化帧合成时 0 分配（容量按需增长不缩容）
     std::vector<uint8_t> ass_compose_buffer_;

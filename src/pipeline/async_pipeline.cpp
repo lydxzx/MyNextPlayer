@@ -9,6 +9,7 @@
 #include "pipeline/startup_probe.h"
 #include "pipeline/sync_windows.h"
 #include "subtitle/osd_manager.h"
+#include "core/subtitle/embedded_text_subtitle.h"
 
 // 【启动分段计时】C 编译单元（gl_renderer.c）的打点入口，与 C++ 侧共享原点
 //（须 extern "C"：gl_renderer.c 按 C 符号引用，缺了会 undefined reference）
@@ -25,6 +26,7 @@ extern "C" int mnp_startup_c_enabled(void) { return mnpStartupProbeEnabled() ? 1
 // 控制命令文本上限（mnp_ctl_pump 缓冲区大小）
 #define MNP_CTL_CMD_MAX 256
 #include <iostream>
+#include <chrono>
 #include <iomanip>
 #include <sstream>
 #include <cstdlib>
@@ -332,8 +334,9 @@ AsyncPipeline::~AsyncPipeline() {
 bool AsyncPipeline::load(const std::string& path) {
     // 会话级状态复位（停止闩/ABR/DASH/seek/暂停两段显示/渲染器会话态）。
     resetSessionForLoad();
-    // 换源：外挂 VobSub 位图字幕属于上一个片的辅助轨，随会话清除
+    // 换源：外挂 VobSub 位图字幕与内嵌文本字幕属于上一个片的辅助轨，随会话清除
     clearExternalBitmapSubtitle();
+    clearEmbeddedTextSubtitle();
 
     // HLS/DASH 清单预解析、初始选档（结果写入 open_url）。
     const std::string open_url = prepareStreamUrl(path);
@@ -343,6 +346,7 @@ bool AsyncPipeline::load(const std::string& path) {
     }
     mnpStartupProbeTick("demux_open");
     setupBitmapSubtitles();   // 内嵌位图字幕流（PGS/VobSub）
+    setupEmbeddedTextSubtitles(path);   // 内嵌文本字幕（本地文件，合成 ASS）
 
     video_stream_index_ = demuxer_.getVideoStreamIndex();
     // 【复审重构】整个 load 期间持有会话快照（句柄续命），同步 init 都用它
@@ -827,6 +831,27 @@ std::string vobSubIdxFor(const std::string& path) {
     return std::string();
 }
 
+// 配置 subtitle.language（逗号/分号/空白分隔）→ 首选语言列表
+std::vector<std::string> subtitleLanguagePrefs() {
+    std::vector<std::string> preferred;
+    jishi::config::ConfigManager& cfg = jishi::config::ConfigManager::getInstance();
+    if (!cfg.isLoaded()) return preferred;
+    const std::string raw = cfg.getString("subtitle.language", "");
+    std::string cur;
+    for (char c : raw) {
+        if (c == ',' || c == ';' || c == ' ' || c == '\t') {
+            if (!cur.empty()) {
+                preferred.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) preferred.push_back(cur);
+    return preferred;
+}
+
 }  // namespace
 
 bool AsyncPipeline::loadExternalBitmapSubtitle(const std::string& idx_path,
@@ -849,6 +874,7 @@ bool AsyncPipeline::loadExternalBitmapSubtitle(const std::string& idx_path,
         // 不改 subtitles_visible_，外挂位图仍可见）。
         subtitle_renderer_.activateSubtitleIndex(-1);
         external_bitmap_selected_ = true;
+        embedded_text_selected_ = false;
         subtitle_renderer_.setSubtitlesVisible(true);
     }
     MNP_LOGI_OUT("Subtitle", "vobsub.loaded events=%zu path=%s selected=%d",
@@ -877,11 +903,16 @@ bool AsyncPipeline::loadSubtitle(const std::string& filepath) {
         // .idx 解码失败直接报错；.sub 保留按文本字幕（MicroDVD/SRT）尝试的机会
         if (lowerExtOf(filepath) == ".idx") return false;
     }
-    external_bitmap_selected_ = false;
     // OSD 渲染器已在构造函数里接线；这里只管字幕文件本身。
     // MicroDVD 帧号字幕需要视频帧率换算时间；每次加载前刷新（换片/重开后可变化）。
     subtitle_renderer_.setVideoFps(demuxer_.getVideoFps());
-    return subtitle_renderer_.loadSubtitleFile(filepath);
+    const bool ok = subtitle_renderer_.loadSubtitleFile(filepath);
+    if (ok) {
+        // 外挂文本字幕优先于内嵌文本与 VobSub
+        external_bitmap_selected_ = false;
+        embedded_text_selected_ = false;
+    }
+    return ok;
 }
 
 // 注册外挂字幕（不激活；供多字幕场景先收集后加载）
@@ -895,23 +926,32 @@ bool AsyncPipeline::addSubtitle(const std::string& filepath) {
     return subtitle_renderer_.addSubtitleFile(filepath);
 }
 
-// 统一字幕轨表：文本外挂字幕在前（SubtitleRenderer 注册表），
-// 外挂 VobSub（若已加载）作为最后一条虚拟轨。
+// 统一字幕轨表（下标顺序）：
+//   0..T-1           文本外挂字幕（SubtitleRenderer 注册表）
+//   T                外挂 VobSub（若已加载）
+//   T+(ext?1:0)      内嵌文本字幕（若容器内提取成功）
 size_t AsyncPipeline::getSubtitleTrackCount() const {
     return subtitle_renderer_.subtitleFileCount() +
-           (external_bitmap_track_ ? 1u : 0u);
+           (external_bitmap_track_ ? 1u : 0u) +
+           (embedded_text_loaded_ ? 1u : 0u);
 }
 
 std::string AsyncPipeline::getSubtitleTrackName(int index) const {
     if (index < 0) return std::string();
-    const size_t text_count = subtitle_renderer_.subtitleFileCount();
-    if (static_cast<size_t>(index) < text_count) {
+    if (static_cast<size_t>(index) < subtitle_renderer_.subtitleFileCount()) {
         return subtitle_renderer_.subtitleFileName(static_cast<size_t>(index));
     }
-    if (external_bitmap_track_ && static_cast<size_t>(index) == text_count) {
-        const std::string& p = external_bitmap_path_;
-        const size_t slash = p.find_last_of("/\\");
-        return (slash == std::string::npos) ? p : p.substr(slash + 1);
+    size_t slot = subtitle_renderer_.subtitleFileCount();
+    if (external_bitmap_track_) {
+        if (static_cast<size_t>(index) == slot) {
+            const std::string& p = external_bitmap_path_;
+            const size_t slash = p.find_last_of("/\\");
+            return (slash == std::string::npos) ? p : p.substr(slash + 1);
+        }
+        ++slot;
+    }
+    if (embedded_text_loaded_ && static_cast<size_t>(index) == slot) {
+        return embedded_text_name_;
     }
     return std::string();
 }
@@ -919,13 +959,18 @@ std::string AsyncPipeline::getSubtitleTrackName(int index) const {
 int AsyncPipeline::getActiveSubtitleIndex() const {
     const int text_active = subtitle_renderer_.activeSubtitleIndex();
     if (text_active >= 0) return text_active;
-    if (external_bitmap_track_ && external_bitmap_selected_) {
-        return static_cast<int>(subtitle_renderer_.subtitleFileCount());
+    size_t slot = subtitle_renderer_.subtitleFileCount();
+    if (external_bitmap_track_) {
+        if (external_bitmap_selected_) return static_cast<int>(slot);
+        ++slot;
+    }
+    if (embedded_text_loaded_ && embedded_text_selected_) {
+        return static_cast<int>(slot);
     }
     return -1;
 }
 
-// 循环切换外挂字幕（T 键；OSD 显示文件名）
+// 循环切换外挂字幕（T 键；OSD 显示轨道名）
 void AsyncPipeline::nextSubtitleTrack() {
     const size_t total = getSubtitleTrackCount();
     if (total == 0) {
@@ -940,25 +985,38 @@ void AsyncPipeline::nextSubtitleTrack() {
 }
 
 void AsyncPipeline::switchSubtitle(int track_index) {
-    const size_t text_count = subtitle_renderer_.subtitleFileCount();
     if (track_index < 0) {
-        // 关闭字幕：停文本轨、取消外挂位图选中并隐藏全部字幕
+        // 关闭字幕：停文本轨、取消外挂位图/内嵌文本选中并隐藏全部字幕
         external_bitmap_selected_ = false;
+        embedded_text_selected_ = false;
         subtitle_renderer_.activateSubtitleIndex(-1);
         subtitle_renderer_.setSubtitlesVisible(false);
         return;
     }
-    if (static_cast<size_t>(track_index) < text_count) {
+    size_t slot = subtitle_renderer_.subtitleFileCount();
+    if (static_cast<size_t>(track_index) < slot) {
         external_bitmap_selected_ = false;
+        embedded_text_selected_ = false;
         subtitle_renderer_.setSubtitlesVisible(true);
         subtitle_renderer_.activateSubtitleIndex(track_index);
         return;
     }
-    if (external_bitmap_track_ && static_cast<size_t>(track_index) == text_count) {
+    if (external_bitmap_track_ && static_cast<size_t>(track_index) == slot) {
         // 选中外挂 VobSub：停文本轨（不关可见性），独占位图层
+        embedded_text_selected_ = false;
         subtitle_renderer_.activateSubtitleIndex(-1);
         external_bitmap_selected_ = true;
         subtitle_renderer_.setSubtitlesVisible(true);
+        return;
+    }
+    if (external_bitmap_track_) ++slot;
+    if (embedded_text_loaded_ && static_cast<size_t>(track_index) == slot) {
+        // 选中内嵌文本字幕：停外挂文本/VobSub，装载合成 ASS 轨
+        external_bitmap_selected_ = false;
+        subtitle_renderer_.activateSubtitleIndex(-1);
+        embedded_text_selected_ = true;
+        subtitle_renderer_.setSubtitlesVisible(true);
+        subtitle_renderer_.loadSubtitleMemory(embedded_text_ass_, embedded_text_name_);
         return;
     }
     // 越界：保持原选择
@@ -1292,26 +1350,7 @@ void AsyncPipeline::setupBitmapSubtitles() {
     // 内嵌位图字幕语言优先级：配置 subtitle.language（逗号/空格分隔，如
     // "zh,en"）；未配置时 demuxer 用系统语言；都不命中则 disposition.default
     // 优先，最后回落第一个位图字幕流。
-    std::vector<std::string> preferred;
-    {
-        jishi::config::ConfigManager& cfg =
-            jishi::config::ConfigManager::getInstance();
-        if (cfg.isLoaded()) {
-            const std::string raw = cfg.getString("subtitle.language", "");
-            std::string cur;
-            for (char c : raw) {
-                if (c == ',' || c == ';' || c == ' ' || c == '\t') {
-                    if (!cur.empty()) {
-                        preferred.push_back(cur);
-                        cur.clear();
-                    }
-                } else {
-                    cur.push_back(c);
-                }
-            }
-            if (!cur.empty()) preferred.push_back(cur);
-        }
-    }
+    const std::vector<std::string> preferred = subtitleLanguagePrefs();
     const int idx = demuxer_.findPreferredBitmapSubtitleStream(preferred);
     if (idx < 0) return;
     jishi::core::Demuxer::SessionView sess = demuxer_.lockSession();
@@ -1325,6 +1364,42 @@ void AsyncPipeline::setupBitmapSubtitles() {
     bitmap_sub_stream_ = idx;
     bitmap_sub_canvas_gen_ = 0;
     MNP_LOGI_OUT("Subtitle", "bitmap_sub.open stream=%d", idx);
+}
+
+// 内嵌文本字幕（容器内 SRT/ASS/WebVTT 等）：load() 时独立打开本地文件提取，
+// 合成 ASS 后作为统一字幕轨表中的一条虚拟轨（默认在外挂字幕不存在时选中）。
+void AsyncPipeline::setupEmbeddedTextSubtitles(const std::string& path) {
+    if (path.empty()) return;
+    // 仅本地文件：带 scheme 的 URL（udp://、http://、rtsp:// 等）不二次拉流
+    if (path.find("://") != std::string::npos) return;
+    jishi::subtitle::EmbeddedTextSubtitle ext;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<std::string> prefs = subtitleLanguagePrefs();
+    if (!jishi::subtitle::extractEmbeddedTextSubtitle(path, prefs, &ext)) return;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    embedded_text_loaded_ = true;
+    embedded_text_selected_ = false;
+    embedded_text_ass_ = std::move(ext.ass_text);
+    embedded_text_name_ = std::move(ext.display_name);
+    MNP_LOGI_OUT("Subtitle",
+                 "embedded_text.loaded stream=%d lang=%s codec=%s events=%zu ms=%lld",
+                 ext.stream_index, ext.language.c_str(), ext.codec.c_str(),
+                 ext.event_count, static_cast<long long>(ms));
+    // 默认选中内嵌文本轨：仅当当前没有任何外挂字幕（外挂优先，见 loadSubtitle）
+    if (subtitle_renderer_.subtitleFileCount() == 0 && !external_bitmap_track_) {
+        embedded_text_selected_ = true;
+        subtitle_renderer_.setSubtitlesVisible(true);
+        subtitle_renderer_.loadSubtitleMemory(embedded_text_ass_, embedded_text_name_);
+    }
+}
+
+void AsyncPipeline::clearEmbeddedTextSubtitle() {
+    embedded_text_loaded_ = false;
+    embedded_text_selected_ = false;
+    embedded_text_ass_.clear();
+    embedded_text_name_.clear();
 }
 
 void AsyncPipeline::teardownBitmapSubtitles() {
@@ -1360,7 +1435,9 @@ void AsyncPipeline::composeBitmapSubtitleLayer() {
     // 外挂 VobSub 存在时按"被选中的字幕轨"决定是否绘制：选中它才画外挂位图，
     // 未选中（当前是文本轨或关闭）则不画位图；没有外挂 VobSub 时内嵌位图照旧。
     const bool has_ext = external_bitmap_track_ != nullptr && external_bitmap_selected_;
+    // 内嵌位图：无外挂 VobSub 且当前未选中内嵌文本字幕时参与（文本优先）
     const bool has_int = external_bitmap_track_ == nullptr &&
+                         !embedded_text_selected_ &&
                          bitmap_sub_stream_ >= 0 && bitmap_sub_enabled_;
     if (!has_ext && !has_int) return;
     if (!subtitlesVisible()) return;

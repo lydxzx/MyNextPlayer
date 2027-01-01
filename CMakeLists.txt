@@ -1008,6 +1008,12 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_iec61937.cpp")
     mnp_add_test(test_iec61937 logic tests/test_iec61937.cpp)
 endif()
+# 内嵌文本字幕 ASS 合成纯函数（logic）
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_embedded_text_subtitle.cpp")
+    mnp_add_test(test_embedded_text_subtitle logic
+        tests/test_embedded_text_subtitle.cpp
+        src/core/subtitle/embedded_text_subtitle.cpp)
+endif()
 # 位图字幕时间轴与 RGBA 合成（纯头 subtitle/bitmap_subtitle.h；logic）
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bitmap_subtitle.cpp")
     mnp_add_test(test_bitmap_subtitle logic tests/test_bitmap_subtitle.cpp)

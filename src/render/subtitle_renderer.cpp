@@ -1197,47 +1197,10 @@ bool SubtitleRenderer::setRuntimeStyle(const std::string& key,
 }
 
 // 激活指定索引的外挂字幕（重建 ASS 轨道）
-bool SubtitleRenderer::activateSubtitleFile(size_t index) {
-    std::string filepath;
-    uint64_t gen = 0;
-    {
-        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
-        if (index >= subtitle_files_.size()) {
-            return false;
-        }
-        if (!ensureInitialized()) {
-            return false;
-        }
-        filepath = subtitle_files_[index];
-        gen = ++subtitle_request_gen_;
-    }
-
-    // 读盘、编码归一化与 SRT→ASS 文本转换都在锁外完成：它们可能耗时较长，
-    // 不能占着 sub_mu_ 拖住每帧都要进 render() 的渲染线程。
-    constexpr std::streamoff kMaxSubtitleBytes = 32LL * 1024 * 1024;
-    std::ifstream file = jishi::util::openIfstreamUtf8(filepath, std::ios::binary);
-    if (!file.is_open()) {
-        MNP_LOGE_ERR("Subtitle", "subtitle.file_open_failed path=%s", filepath.c_str());
-        return false;
-    }
-    file.seekg(0, std::ios::end);
-    const std::streamoff subtitle_size = file.tellg();
-    if (subtitle_size > kMaxSubtitleBytes) {
-        MNP_LOGW_ERR("Subtitle", "subtitle.file_too_large max_bytes=33554432 path=%s action=ignored",
-                     filepath.c_str());
-        return false;
-    }
-    file.seekg(0, std::ios::beg);
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    std::string content = normalizeSubtitleEncoding(buffer.str());
-    file.close();
-
-    if (content.empty()) {
-        MNP_LOGW_ERR("Subtitle", "subtitle.file_empty path=%s", filepath.c_str());
-        return false;
-    }
-
+// 字幕内容 → ASS 候选列表（锁外；纯转换，不碰 libass/sub_mu_）。
+// 文件加载与内存加载（内嵌文本字幕）共用同一套格式判定与回退顺序。
+std::vector<std::string> SubtitleRenderer::buildSubtitleCandidates(
+    const std::string& content) const {
     // 纯文本 SRT 转换先在锁外做；ASS/SSA 按行首 [Script Info] 节名识别。
     // 不能用正文子串（如 Dialogue: / [Events]）判 ASS：SRT 台词正文完全可能
     // 含这些词，一旦误判跳过 SRT 转换，无 SubRip 解析器的 libass 会整份拒收。
@@ -1309,16 +1272,115 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
     candidates.reserve(2);
     if (!converted.empty()) {
         candidates.push_back(std::move(converted));  // SRT 转换结果优先
-        candidates.push_back(std::move(content));    // 原始文本兜底
+        candidates.push_back(content);               // 原始文本兜底
     } else if (looks_ass) {
         // 行首 [Script Info] 可能是 SRT 台词正文（误判 ASS）：原生解析失败/空轨时
         // 回退到锁外预先算好的 SRT 转换文本。
         std::string fallback_srt = srtToAssText(content);
-        candidates.push_back(std::move(content));
+        candidates.push_back(content);
         if (!fallback_srt.empty()) candidates.push_back(std::move(fallback_srt));
     } else {
-        candidates.push_back(std::move(content));
+        candidates.push_back(content);
     }
+    return candidates;
+}
+
+// 解析候选为 libass 轨道（调用方须持 sub_mu_ 且已 ensureInitialized）。
+ASS_Track* SubtitleRenderer::parseAssCandidatesLocked(
+    const std::vector<std::string>& candidates) const {
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        ASS_Track* t = ass_read_memory(ass_library_,
+                                       const_cast<char*>(candidates[ci].c_str()),
+                                       candidates[ci].size(), "UTF-8");
+        if (!t) continue;
+        if (t->n_events == 0 && ci + 1 < candidates.size()) {
+            ass_free_track(t);
+            continue;
+        }
+        return t;
+    }
+    return nullptr;
+}
+
+// 从内存文本加载字幕（内嵌文本字幕合成 ASS 后走同一解析/渲染路径）。
+bool SubtitleRenderer::loadSubtitleMemory(const std::string& content,
+                                          const std::string& display_name) {
+    if (content.empty()) return false;
+    if (!ensureInitialized()) return false;
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        gen = ++subtitle_request_gen_;
+    }
+    const std::vector<std::string> candidates = buildSubtitleCandidates(content);
+    size_t kept_events = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        if (gen != subtitle_request_gen_) return false;
+        ASS_Track* new_track = parseAssCandidatesLocked(candidates);
+        if (!new_track) {
+            MNP_LOGE_ERR("Subtitle", "subtitle.memory_parse_failed");
+            return false;
+        }
+        applyStyleOverrides(new_track);
+        if (subtitle_track_) {
+            ass_free_track(subtitle_track_);
+        }
+        subtitle_track_ = new_track;
+        // 不属于 subtitle_files_ 外挂注册表：active index 由 AsyncPipeline 统一
+        // 轨道表（内嵌文本虚拟轨）给出，这里只保留显示名与轨道本体。
+        subtitle_active_valid_ = false;
+        subtitle_active_name_ = display_name;
+        subtitles_visible_ = true;
+        kept_events = static_cast<size_t>(subtitle_track_->n_events);
+    }
+    MNP_LOGI_OUT("Subtitle", "subtitle.memory_loaded events=%zu name=%s",
+                 kept_events, display_name.c_str());
+    return true;
+}
+
+bool SubtitleRenderer::activateSubtitleFile(size_t index) {
+    std::string filepath;
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(sub_mu_);
+        if (index >= subtitle_files_.size()) {
+            return false;
+        }
+        if (!ensureInitialized()) {
+            return false;
+        }
+        filepath = subtitle_files_[index];
+        gen = ++subtitle_request_gen_;
+    }
+
+    // 读盘、编码归一化与 SRT→ASS 文本转换都在锁外完成：它们可能耗时较长，
+    // 不能占着 sub_mu_ 拖住每帧都要进 render() 的渲染线程。
+    constexpr std::streamoff kMaxSubtitleBytes = 32LL * 1024 * 1024;
+    std::ifstream file = jishi::util::openIfstreamUtf8(filepath, std::ios::binary);
+    if (!file.is_open()) {
+        MNP_LOGE_ERR("Subtitle", "subtitle.file_open_failed path=%s", filepath.c_str());
+        return false;
+    }
+    file.seekg(0, std::ios::end);
+    const std::streamoff subtitle_size = file.tellg();
+    if (subtitle_size > kMaxSubtitleBytes) {
+        MNP_LOGW_ERR("Subtitle", "subtitle.file_too_large max_bytes=33554432 path=%s action=ignored",
+                     filepath.c_str());
+        return false;
+    }
+    file.seekg(0, std::ios::beg);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    std::string content = normalizeSubtitleEncoding(buffer.str());
+    file.close();
+
+    if (content.empty()) {
+        MNP_LOGW_ERR("Subtitle", "subtitle.file_empty path=%s", filepath.c_str());
+        return false;
+    }
+
+    const std::vector<std::string> candidates = buildSubtitleCandidates(content);
 
     // 重新上锁检查请求代号：clearSubtitles/disableSubtitle/cleanup 或更新的
     // 激活请求（含并发快速切轨）一旦覆盖本次请求，丢弃解析结果，保留当前状态。
@@ -1336,19 +1398,7 @@ bool SubtitleRenderer::activateSubtitleFile(size_t index) {
         }
 
         // libass 轨道解析与替换受 sub_mu_ 保护；候选字符串已就绪，锁内只解析/安装。
-        for (size_t ci = 0; ci < candidates.size(); ++ci) {
-            ASS_Track* t = ass_read_memory(ass_library_,
-                                           const_cast<char*>(candidates[ci].c_str()),
-                                           candidates[ci].size(),
-                                           "UTF-8");
-            if (!t) continue;
-            if (t->n_events == 0 && ci + 1 < candidates.size()) {
-                ass_free_track(t);
-                continue;
-            }
-            new_track = t;
-            break;
-        }
+        new_track = parseAssCandidatesLocked(candidates);
         if (!new_track) {
             MNP_LOGE_ERR("Subtitle", "subtitle.parse_failed");
             return false;

@@ -899,6 +899,14 @@ private:
     // 仅注册不选中（addSubtitle）。
     bool loadExternalBitmapSubtitle(const std::string& idx_path, bool activate);
     void clearExternalBitmapSubtitle();
+    // 内嵌文本字幕（容器内 SRT/ASS 等）：本地文件提取合成 ASS，作为统一字幕轨
+    // 表末尾虚拟轨；默认仅在没有外挂字幕时选中。
+    void setupEmbeddedTextSubtitles(const std::string& path);
+    void clearEmbeddedTextSubtitle();
+    bool embedded_text_loaded_ = false;
+    bool embedded_text_selected_ = false;
+    std::string embedded_text_ass_;
+    std::string embedded_text_name_;
     std::unique_ptr<jishi::subtitle::BitmapSubtitleTrack> external_bitmap_track_;
     std::string external_bitmap_path_;
     bool external_bitmap_selected_ = false;  // 外挂 VobSub 是否为当前选中字幕轨
